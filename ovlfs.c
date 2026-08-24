@@ -29,7 +29,7 @@
 #define ALLOC_UNIT ((UINT64)512 * 8)
 
 /* ------------------------------------------------------------------ */
-/* 全局状态                                                            */
+/* 全局状态                                                           */
 /* ------------------------------------------------------------------ */
 
 static WCHAR g_UpperRoot[MAX_PATH];
@@ -61,7 +61,7 @@ typedef struct _OVL_DESC {
 } OVL_DESC;
 
 /* ------------------------------------------------------------------ */
-/* 小工具                                                              */
+/* 小工具                                                             */
 /* ------------------------------------------------------------------ */
 
 /* 将 Win32 错误代码转换为 NTSTATUS 状态码 */
@@ -160,7 +160,7 @@ static NTSTATUS GetFileInfoFromHandle(HANDLE h, FSP_FSCTL_FILE_INFO *Fi) {
   if (!GetFileInformationByHandle(h, &Bh))
     return W32Err(GetLastError());
   UINT64 Size = ((UINT64)Bh.nFileSizeHigh << 32) | Bh.nFileSizeLow;
-  Fi->FileAttributes = Bh.dwFileAttributes;
+  Fi->FileAttributes = Bh.dwFileAttributes & ~FILE_ATTRIBUTE_REPARSE_POINT;
   Fi->FileSize = Size;
   Fi->AllocationSize = (Size + g_AllocUnit - 1) & ~(g_AllocUnit - 1);
   Fi->CreationTime = *(UINT64 *)&Bh.ftCreationTime;
@@ -176,7 +176,7 @@ static VOID GetFileInfoFromFindData(const WIN32_FIND_DATAW *Fd,
                                     FSP_FSCTL_FILE_INFO *Fi) {
   UINT64 Size = ((UINT64)Fd->nFileSizeHigh << 32) | Fd->nFileSizeLow;
   memset(Fi, 0, sizeof *Fi);
-  Fi->FileAttributes = Fd->dwFileAttributes;
+  Fi->FileAttributes = Fd->dwFileAttributes & ~FILE_ATTRIBUTE_REPARSE_POINT;
   Fi->FileSize = Size;
   Fi->AllocationSize = (Size + g_AllocUnit - 1) & ~(g_AllocUnit - 1);
   Fi->CreationTime = *(UINT64 *)&Fd->ftCreationTime;
@@ -202,11 +202,11 @@ static HANDLE OpenUnderlying(PCWSTR Path, BOOLEAN IsDir, BOOLEAN Writable,
 }
 
 /* ------------------------------------------------------------------ */
-/* 合并视图查找 / whiteout                                             */
+/* 合并视图查找 / whiteout                                            */
 /* ------------------------------------------------------------------ */
 
 /* 在 lower 层查找指定相对路径，若存在则返回其全路径 */
-static BOOLEAN FindLowerPath(PCWSTR Rel, PWSTR *Path) {
+static BOOLEAN IsLowerExists(PCWSTR Rel, PWSTR *Path) {
   PWSTR p = StrCat2(g_LowerRoot, Rel);
   if (p && GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES) {
     *Path = p;
@@ -252,7 +252,7 @@ static BOOLEAN MergedLookup(PCWSTR Rel, PUINT32 PAttr) {
     DWORD a = GetFileAttributesW(Upper);
     free(Upper);
     if (a != INVALID_FILE_ATTRIBUTES) {
-      *PAttr = a;
+      *PAttr = a & ~FILE_ATTRIBUTE_REPARSE_POINT;
       return TRUE;
     }
   }
@@ -263,7 +263,7 @@ static BOOLEAN MergedLookup(PCWSTR Rel, PUINT32 PAttr) {
     DWORD a = GetFileAttributesW(Lower);
     free(Lower);
     if (a != INVALID_FILE_ATTRIBUTES) {
-      *PAttr = a;
+      *PAttr = a & ~FILE_ATTRIBUTE_REPARSE_POINT;
       return TRUE;
     }
   }
@@ -271,14 +271,15 @@ static BOOLEAN MergedLookup(PCWSTR Rel, PUINT32 PAttr) {
 }
 
 /* ------------------------------------------------------------------ */
-/* upper 父目录惰性 copy-up                                            */
+/* upper 父目录惰性 copy-up                                           */
 /* ------------------------------------------------------------------ */
 
 /* 复制文件的元数据 (如属性、时间戳) 从源路径到目标路径 */
 static VOID CopyFileMeta(PCWSTR Src, PCWSTR Dst) {
   DWORD A = GetFileAttributesW(Src);
   if (A != INVALID_FILE_ATTRIBUTES)
-    SetFileAttributesW(Dst, A & ~FILE_ATTRIBUTE_READONLY);
+    SetFileAttributesW(
+        Dst, A & ~(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_REPARSE_POINT));
   HANDLE Sh =
       CreateFileW(Src, FILE_READ_ATTRIBUTES,
                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
@@ -308,7 +309,7 @@ static NTSTATUS EnsureUpperDir(PCWSTR Rel) {
     return STATUS_SUCCESS;
   }
   PWSTR Lower;
-  if (!FindLowerPath(Rel, &Lower)) {
+  if (!IsLowerExists(Rel, &Lower)) {
     free(Upper);
     return STATUS_OBJECT_PATH_NOT_FOUND;
   }
@@ -344,11 +345,11 @@ static NTSTATUS EnsureUpperParents(PCWSTR Rel) {
 }
 
 /* ------------------------------------------------------------------ */
-/* copy-up 引擎 (同路径并发去重)                                       */
+/* copy-up 引擎 (同路径并发去重)                                      */
 /* ------------------------------------------------------------------ */
 
 /* 底层文件数据流复制 (用于 copy-up) */
-static NTSTATUS CopyFileRaw(PCWSTR Src, PCWSTR Dst) {
+static NTSTATUS CopyFileRaw(PCWSTR Src, DWORD SrcAttr, PCWSTR Dst) {
   NTSTATUS R = STATUS_SUCCESS;
   HANDLE Sh = CreateFileW(
       Src, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -404,25 +405,25 @@ static NTSTATUS CopyFileRaw(PCWSTR Src, PCWSTR Dst) {
   CloseHandle(Dh);
   CloseHandle(Sh);
   if (NT_SUCCESS(R)) {
-    DWORD A = GetFileAttributesW(Src);
-    if (A != INVALID_FILE_ATTRIBUTES)
-      SetFileAttributesW(Dst, A & ~FILE_ATTRIBUTE_READONLY);
+    if (SrcAttr != INVALID_FILE_ATTRIBUTES)
+      SetFileAttributesW(Dst, SrcAttr & ~(FILE_ATTRIBUTE_READONLY |
+                                          FILE_ATTRIBUTE_REPARSE_POINT));
   }
   return R;
 }
 
 /* 将单个文件或目录从 lower 层 copy-up 到 upper 层 */
 static NTSTATUS CopyUpOne(PCWSTR Lower, PCWSTR Upper) {
-  DWORD A = GetFileAttributesW(Lower);
-  if (A == INVALID_FILE_ATTRIBUTES)
+  DWORD LowerAttr = GetFileAttributesW(Lower);
+  if (LowerAttr == INVALID_FILE_ATTRIBUTES)
     return W32Err(GetLastError());
-  if (A & FILE_ATTRIBUTE_DIRECTORY) {
+  if (LowerAttr & FILE_ATTRIBUTE_DIRECTORY) {
     if (!CreateDirectoryW(Upper, 0) && GetLastError() != ERROR_ALREADY_EXISTS)
       return W32Err(GetLastError());
     CopyFileMeta(Lower, Upper);
     return STATUS_SUCCESS;
   }
-  return CopyFileRaw(Lower, Upper);
+  return CopyFileRaw(Lower, LowerAttr, Upper);
 }
 
 /* 释放 copy-up 引擎的引用计数并清理资源 */
@@ -506,7 +507,7 @@ static NTSTATUS EnsureUpperWritable(OVL_DESC *Desc) {
 }
 
 /* ------------------------------------------------------------------ */
-/* whiteout / 清理                                                     */
+/* whiteout / 清理                                                    */
 /* ------------------------------------------------------------------ */
 
 /* 创建 whiteout 文件以在 upper 层隐藏 lower 层的同名条目 */
@@ -591,8 +592,12 @@ static NTSTATUS CreateWhiteoutsRecursive(PCWSTR Rel, PCWSTR Upper,
   HANDLE F = FindFirstFileExW(Pat, FindExInfoBasic, &Fd, FindExSearchNameMatch,
                               0, FIND_FIRST_EX_LARGE_FETCH);
   free(Pat);
-  if (F == INVALID_HANDLE_VALUE)
-    return W32Err(GetLastError());
+  if (F == INVALID_HANDLE_VALUE) {
+    DWORD E = GetLastError();
+    if (E == ERROR_FILE_NOT_FOUND)
+      return STATUS_SUCCESS;
+    return W32Err(E);
+  }
 
   NTSTATUS R = STATUS_SUCCESS;
   do {
@@ -619,7 +624,7 @@ static NTSTATUS CreateWhiteoutsRecursive(PCWSTR Rel, PCWSTR Upper,
 }
 
 /* ------------------------------------------------------------------ */
-/* 名字哈希集合 (目录合并去重)                                         */
+/* 名字哈希集合 (目录合并去重)                                        */
 /* ------------------------------------------------------------------ */
 
 typedef struct _NAMESET {
@@ -692,7 +697,7 @@ static char NameSetInsert(NAMESET *Set, PCWSTR Name) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 文件系统操作实现                                                    */
+/* 文件系统操作实现                                                   */
 /* ------------------------------------------------------------------ */
 
 /* 获取卷信息 (总大小、可用空间、卷标等) */
@@ -737,7 +742,11 @@ static NTSTATUS OvlCanDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     HANDLE F = FindFirstFileExW(Pat, FindExInfoBasic, &Fd,
                                 FindExSearchNameMatch, 0, 0);
     free(Pat);
-    if (F != INVALID_HANDLE_VALUE) {
+    if (F == INVALID_HANDLE_VALUE) {
+      DWORD E = GetLastError();
+      if (E != ERROR_FILE_NOT_FOUND)
+        return W32Err(E);
+    } else {
       do {
         if (Fd.cFileName[0] == L'.' &&
             (Fd.cFileName[1] == L'\0' ||
@@ -761,7 +770,11 @@ static NTSTATUS OvlCanDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     HANDLE F = FindFirstFileExW(Pat, FindExInfoBasic, &Fd,
                                 FindExSearchNameMatch, 0, 0);
     free(Pat);
-    if (F != INVALID_HANDLE_VALUE) {
+    if (F == INVALID_HANDLE_VALUE) {
+      DWORD E = GetLastError();
+      if (E != ERROR_FILE_NOT_FOUND)
+        return W32Err(E);
+    } else {
       do {
         if (Fd.cFileName[0] == L'.' &&
             (Fd.cFileName[1] == L'\0' ||
@@ -853,7 +866,7 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   RemoveWhiteout(FileName);
 
   PWSTR Lower = 0;
-  BOOLEAN LowerExists = FindLowerPath(FileName, &Lower);
+  BOOLEAN LowerExists = IsLowerExists(FileName, &Lower);
   if (IsDir && LowerExists)
     CreateWhiteoutsRecursive(FileName, Upper, Lower);
 
@@ -894,18 +907,26 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
       free(Upper);
       return R;
     }
-    LowerExists = FindLowerPath(FileName, &Lower);
+    LowerExists = IsLowerExists(FileName, &Lower);
   } else {
     if (WhiteoutExistsAt(FileName)) {
       free(Upper);
       return STATUS_OBJECT_NAME_NOT_FOUND;
     }
-    if (!FindLowerPath(FileName, &Lower)) {
+    Lower = StrCat2(g_LowerRoot, FileName);
+    if (!Lower) {
       free(Upper);
+      return STATUS_NO_MEMORY;
+    }
+    DWORD LowerAttr = GetFileAttributesW(Lower);
+    if (LowerAttr == INVALID_FILE_ATTRIBUTES) {
+      free(Upper);
+      free(Lower);
       return STATUS_OBJECT_NAME_NOT_FOUND;
     }
     LowerExists = TRUE;
-    BOOLEAN IsDir = (GetFileAttributesW(Lower) & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    BOOLEAN IsDir = (LowerAttr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+
     if (Writable) {
       /* 写打开 => 立即 copy-up */
       R = EnsureUpperParents(FileName);
@@ -1163,9 +1184,14 @@ static NTSTATUS OvlSetFileSize(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
 
 /* 递归将 lower 层的目录树 copy-up 到 upper 层 (用于 Rename 前的准备) */
 static NTSTATUS EnsureUpperRecursive(PCWSTR Rel) {
-  PWSTR Lower = 0;
-  if (!FindLowerPath(Rel, &Lower))
+  PWSTR Lower = StrCat2(g_LowerRoot, Rel);
+  if (!Lower)
+    return STATUS_NO_MEMORY;
+  DWORD LowerAttr = GetFileAttributesW(Lower);
+  if (LowerAttr == INVALID_FILE_ATTRIBUTES) {
+    free(Lower);
     return STATUS_SUCCESS;
+  }
 
   if (WhiteoutExistsAt(Rel)) {
     free(Lower);
@@ -1177,14 +1203,7 @@ static NTSTATUS EnsureUpperRecursive(PCWSTR Rel) {
     free(Lower);
     return STATUS_NO_MEMORY;
   }
-
   DWORD UpperAttr = GetFileAttributesW(Upper);
-  DWORD LowerAttr = GetFileAttributesW(Lower);
-  if (LowerAttr == INVALID_FILE_ATTRIBUTES) {
-    free(Upper);
-    free(Lower);
-    return W32Err(GetLastError());
-  }
   if (UpperAttr == INVALID_FILE_ATTRIBUTES) {
     if (!(LowerAttr & FILE_ATTRIBUTE_DIRECTORY)) {
       NTSTATUS R = CopyUpPath(Lower, Upper);
@@ -1221,7 +1240,10 @@ static NTSTATUS EnsureUpperRecursive(PCWSTR Rel) {
   if (F == INVALID_HANDLE_VALUE) {
     free(Upper);
     free(Lower);
-    return W32Err(GetLastError());
+    DWORD E = GetLastError();
+    if (E == ERROR_FILE_NOT_FOUND)
+      return STATUS_SUCCESS;
+    return W32Err(E);
   }
 
   do {
@@ -1304,7 +1326,7 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   Desc->RelName = RelName;
 
   free(Desc->LowerPath);
-  Desc->LowerExists = FindLowerPath(Desc->RelName, &Desc->LowerPath);
+  Desc->LowerExists = IsLowerExists(Desc->RelName, &Desc->LowerPath);
   if (!Desc->LowerExists)
     Desc->LowerPath = 0;
   else if (Desc->IsDirectory)
@@ -1327,8 +1349,12 @@ static NTSTATUS OvlEnumLayer(PCWSTR DirPath, BOOLEAN IsUpper, NAMESET *Set,
   HANDLE F = FindFirstFileExW(Pat, FindExInfoBasic, &Fd, FindExSearchNameMatch,
                               0, FIND_FIRST_EX_LARGE_FETCH);
   free(Pat);
-  if (F == INVALID_HANDLE_VALUE)
-    return W32Err(GetLastError());
+  if (F == INVALID_HANDLE_VALUE) {
+    DWORD E = GetLastError();
+    if (E == ERROR_FILE_NOT_FOUND)
+      return STATUS_SUCCESS;
+    return W32Err(E);
+  }
 
   NTSTATUS R = STATUS_SUCCESS;
   do {
@@ -1464,7 +1490,7 @@ static VOID OvlDispatcherStopped(FSP_FILE_SYSTEM *Fs, BOOLEAN Normally) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 主程序                                                              */
+/* 主程序                                                             */
 /* ------------------------------------------------------------------ */
 
 /* 控制台控制事件处理函数 (处理 Ctrl+C、关闭控制台等事件) */

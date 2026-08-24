@@ -2,8 +2,7 @@ name: Build and Test OverlayFS
 
 on:
   push:
-    branches: ['**']
-    tags: ['v*']
+  pull_request:
   workflow_dispatch:
 
 env:

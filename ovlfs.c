@@ -220,7 +220,7 @@ static BOOLEAN IsLowerExists(PCWSTR Rel, PWSTR *Path) {
 static PWSTR WhiteoutPathOf(PCWSTR Rel) {
   PCWSTR Slash = wcsrchr(Rel, L'\\');
   if (!Slash)
-    return 0;
+    return StrCat2(WHITEOUT_PREFIX, Rel);
   SIZE_T ParentLen = Slash - Rel;
   PCWSTR Leaf = Slash + 1;
   SIZE_T Total = wcslen(g_UpperRoot) + ParentLen + 1 + WHITEOUT_PREFIX_LEN +
@@ -451,15 +451,19 @@ static NTSTATUS CopyUpPath(PCWSTR Lower, PCWSTR Upper) {
     }
   if (!Cu) {
     Cu = calloc(1, sizeof *Cu);
-    PWSTR Path = StrDup(Upper);
-    if (!Cu || !Path) {
-      free(Cu);
-      free(Path);
+    if (!Cu) {
       LeaveCriticalSection(&g_CopyUpCs);
       return STATUS_NO_MEMORY;
     }
-    Cu->Path = Path;
-    Cu->Event = CreateEventW(0, TRUE, FALSE, 0);
+    Cu->Path = StrDup(Upper);
+    Cu->Event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!Cu->Path || !Cu->Event) {
+      free(Cu->Path);
+      CloseHandle(Cu->Event);
+      free(Cu);
+      LeaveCriticalSection(&g_CopyUpCs);
+      return STATUS_NO_MEMORY;
+    }
     Cu->Refs = 1;
     Cu->Next = g_CopyUps;
     g_CopyUps = Cu;
@@ -511,16 +515,20 @@ static NTSTATUS EnsureUpperWritable(OVL_DESC *Desc) {
 /* ------------------------------------------------------------------ */
 
 /* 创建 whiteout 文件以在 upper 层隐藏 lower 层的同名条目 */
-static VOID MakeWhiteout(PCWSTR Rel) {
+static NTSTATUS MakeWhiteout(PCWSTR Rel) {
   PWSTR wp = WhiteoutPathOf(Rel);
   if (!wp)
-    return;
-  EnsureUpperParents(Rel);
+    return STATUS_SUCCESS;
+  NTSTATUS R = EnsureUpperParents(Rel);
+  if (!NT_SUCCESS(R))
+    return R;
   HANDLE h = CreateFileW(wp, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE,
                          0, CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN, 0);
-  if (h != INVALID_HANDLE_VALUE)
-    CloseHandle(h);
   free(wp);
+  if (h == INVALID_HANDLE_VALUE)
+    return W32Err(GetLastError());
+  CloseHandle(h);
+  return STATUS_SUCCESS;
 }
 
 /* 递归删除 upper 目录树中的所有 whiteout 文件或所有文件 */
@@ -552,8 +560,10 @@ static VOID PurgeWhiteoutsRecursive(PCWSTR DirPath, BOOLEAN All) {
     free(Full);
   } while (FindNextFileW(F, &Fd));
   FindClose(F);
-  if (All)
+  if (All) {
+    SetFileAttributesW(DirPath, FILE_ATTRIBUTE_NORMAL);
     RemoveDirectoryW(DirPath);
+  }
 }
 
 /* 移除指定路径的 whiteout 文件 */
@@ -561,13 +571,12 @@ static VOID RemoveWhiteout(PCWSTR Rel) {
   PWSTR wp = WhiteoutPathOf(Rel);
   if (!wp)
     return;
-
-  DWORD attr = GetFileAttributesW(wp);
-  if (attr == INVALID_FILE_ATTRIBUTES) {
-  } else if (attr & FILE_ATTRIBUTE_DIRECTORY) {
-    PurgeWhiteoutsRecursive(wp, TRUE);
-  } else {
-    DeleteFileW(wp);
+  DWORD a = GetFileAttributesW(wp);
+  if (a != INVALID_FILE_ATTRIBUTES) {
+    if (a & FILE_ATTRIBUTE_DIRECTORY)
+      PurgeWhiteoutsRecursive(wp, TRUE);
+    else
+      DeleteFileW(wp);
   }
   free(wp);
 }
@@ -580,8 +589,7 @@ static NTSTATUS CreateWhiteoutsRecursive(PCWSTR Rel, PCWSTR Upper,
     return W32Err(GetLastError());
   DWORD UpperAttr = GetFileAttributesW(Upper);
   if (UpperAttr == INVALID_FILE_ATTRIBUTES) {
-    MakeWhiteout(Rel);
-    return STATUS_SUCCESS;
+    return MakeWhiteout(Rel);
   } else if (!(UpperAttr & FILE_ATTRIBUTE_DIRECTORY))
     return STATUS_SUCCESS;
 
@@ -826,20 +834,39 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   (void)Fs;
   (void)GrantedAccess;
   (void)SecurityDescriptor;
-  BOOLEAN IsDir = (CreateOptions & FILE_DIRECTORY_FILE) != 0;
-  NTSTATUS R = EnsureUpperParents(FileName);
-  if (!NT_SUCCESS(R))
-    return R;
-
   PWSTR Upper = StrCat2(g_UpperRoot, FileName);
   if (!Upper)
     return STATUS_NO_MEMORY;
+  PWSTR Lower = 0;
+  BOOLEAN LowerExists = IsLowerExists(FileName, &Lower);
+  if (LowerExists || GetFileAttributesW(Upper) != INVALID_FILE_ATTRIBUTES) {
+    free(Upper);
+    if (LowerExists)
+      free(Lower);
+    return STATUS_OBJECT_NAME_COLLISION;
+  }
+
+  BOOLEAN IsDir = (CreateOptions & FILE_DIRECTORY_FILE) != 0;
+  NTSTATUS R = EnsureUpperParents(FileName);
+  if (!NT_SUCCESS(R)) {
+    free(Upper);
+    return R;
+  }
 
   HANDLE h;
   if (IsDir) {
+    if (LowerExists) {
+      R = CreateWhiteoutsRecursive(FileName, Upper, Lower);
+      if (!NT_SUCCESS(R)) {
+        free(Upper);
+        free(Lower);
+        return R;
+      }
+    }
     if (!CreateDirectoryW(Upper, 0)) {
       R = W32Err(GetLastError());
       free(Upper);
+      free(Lower);
       return R;
     }
     if (FileAttributes)
@@ -860,23 +887,26 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   if (h == INVALID_HANDLE_VALUE) {
     R = W32Err(GetLastError());
     free(Upper);
+    free(Lower);
     return R;
   }
 
   RemoveWhiteout(FileName);
-
-  PWSTR Lower = 0;
-  BOOLEAN LowerExists = IsLowerExists(FileName, &Lower);
-  if (IsDir && LowerExists)
-    CreateWhiteoutsRecursive(FileName, Upper, Lower);
 
   OVL_DESC *d = AllocDesc(FileName, Upper, Lower, h, IsDir, TRUE, LowerExists);
   if (!d) {
     CloseHandle(h);
     return STATUS_NO_MEMORY;
   }
+
+  R = GetFileInfoFromHandle(h, FileInfo);
+  if (!NT_SUCCESS(R)) {
+    FreeDesc(d);
+    return R;
+  }
+
   *PFileContext = d;
-  return GetFileInfoFromHandle(h, FileInfo);
+  return STATUS_SUCCESS;
 }
 
 /* 打开现有文件或目录 (处理只读透传和写时复制) */
@@ -969,8 +999,15 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
     CloseHandle(h);
     return STATUS_NO_MEMORY;
   }
+
+  R = GetFileInfoFromHandle(h, FileInfo);
+  if (!NT_SUCCESS(R)) {
+    FreeDesc(d);
+    return R;
+  }
+
   *PFileContext = d;
-  return GetFileInfoFromHandle(h, FileInfo);
+  return STATUS_SUCCESS;
 }
 
 /* 覆盖现有文件 (截断并可选设置属性) */
@@ -1036,8 +1073,10 @@ static VOID OvlCleanup(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName,
   if (Desc->UpperExists) {
     if (Desc->IsDirectory)
       PurgeWhiteoutsRecursive(Desc->UpperPath, TRUE);
-    else
+    else {
+      SetFileAttributesW(Desc->UpperPath, FILE_ATTRIBUTE_NORMAL);
       DeleteFileW(Desc->UpperPath);
+    }
   }
   if (Desc->LowerExists)
     MakeWhiteout(Desc->RelName);
@@ -1057,14 +1096,12 @@ static NTSTATUS OvlRead(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PVOID Buffer,
   OVERLAPPED Ov = {0};
   Ov.Offset = (DWORD)Offset;
   Ov.OffsetHigh = (DWORD)(Offset >> 32);
-  DWORD n;
-  if (!ReadFile(Desc->Handle, Buffer, Length, &n, &Ov)) {
+  if (!ReadFile(Desc->Handle, Buffer, Length, PBytesTransferred, &Ov)) {
     DWORD e = GetLastError();
     if (e == ERROR_HANDLE_EOF)
       return STATUS_END_OF_FILE;
     return W32Err(e);
   }
-  *PBytesTransferred = n;
   return STATUS_SUCCESS;
 }
 
@@ -1090,7 +1127,7 @@ static NTSTATUS OvlWrite(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PVOID Buffer,
       return W32Err(GetLastError());
     if (Offset >= (UINT64)fs.QuadPart)
       return GetFileInfoFromHandle(Desc->Handle, FileInfo);
-    if (Offset + Length > (UINT64)fs.QuadPart)
+    if (Offset > (UINT64)fs.QuadPart - Length)
       Length = (ULONG)((UINT64)fs.QuadPart - Offset);
   }
 
@@ -1098,10 +1135,8 @@ static NTSTATUS OvlWrite(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PVOID Buffer,
   memset(&Ov, 0, sizeof Ov);
   Ov.Offset = (DWORD)Offset;
   Ov.OffsetHigh = (DWORD)(Offset >> 32);
-  DWORD n;
-  if (!WriteFile(Desc->Handle, Buffer, Length, &n, &Ov))
+  if (!WriteFile(Desc->Handle, Buffer, Length, PBytesTransferred, &Ov))
     return W32Err(GetLastError());
-  *PBytesTransferred = n;
   return GetFileInfoFromHandle(Desc->Handle, FileInfo);
 }
 
@@ -1149,8 +1184,9 @@ static NTSTATUS OvlSetBasicInfo(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
       *(UINT64 *)&A = LastAccessTime;
     if (LastWriteTime)
       *(UINT64 *)&W = LastWriteTime;
-    SetFileTime(Desc->Handle, CreationTime ? &C : 0, LastAccessTime ? &A : 0,
-                LastWriteTime ? &W : 0);
+    if (!SetFileTime(Desc->Handle, CreationTime ? &C : 0,
+                     LastAccessTime ? &A : 0, LastWriteTime ? &W : 0))
+      return W32Err(GetLastError());
   }
   return GetFileInfoFromHandle(Desc->Handle, FileInfo);
 }
@@ -1289,8 +1325,12 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     return R;
 
   PWSTR NewUpper = StrCat2(g_UpperRoot, NewFileName);
-  if (!NewUpper)
+  PWSTR RelName = StrDup(NewFileName);
+  if (!NewUpper || !RelName) {
+    free(NewUpper);
+    free(RelName);
     return STATUS_NO_MEMORY;
+  }
 
   /* 先把 Lower 中混合的文件全部递归 Copy-Up 到 Upper，避免 Rename 时丢失 */
   if (Desc->LowerExists && !(Desc->UpperExists && !Desc->IsDirectory)) {
@@ -1311,7 +1351,9 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   }
 
   if (Desc->LowerExists) {
-    MakeWhiteout(Desc->RelName);
+    R = MakeWhiteout(Desc->RelName);
+    if (!NT_SUCCESS(R))
+      return R;
     PurgeWhiteoutsRecursive(NewUpper, FALSE);
   }
   RemoveWhiteout(NewFileName);
@@ -1319,9 +1361,6 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   free(Desc->UpperPath);
   Desc->UpperPath = NewUpper;
 
-  PWSTR RelName = StrDup(NewFileName);
-  if (!RelName)
-    return STATUS_NO_MEMORY;
   free(Desc->RelName);
   Desc->RelName = RelName;
 

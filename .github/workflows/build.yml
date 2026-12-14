@@ -180,9 +180,10 @@ jobs:
             $_.AccessControlType -eq 'Deny' -and ($_.FileSystemRights -band $rights)
           })) { throw 'Copy-up dropped the lower DACL deny rule' }
 
-          $sd = Get-Acl -LiteralPath $mountedAclFile
+          $mounted = [IO.FileInfo]::new($mountedAclFile)
+          $sd = [IO.FileSystemAclExtensions]::GetAccessControl($mounted, 'Access')
           $sd.RemoveAccessRuleSpecific($deny)
-          Set-Acl -LiteralPath $mountedAclFile -AclObject $sd
+          [IO.FileSystemAclExtensions]::SetAccessControl($mounted, $sd)
           if ((Get-Acl -LiteralPath $lowerAclFile).Sddl -ne $originalSddl -or
               (Get-Acl -LiteralPath $upperAclFile).Sddl -eq $upperSd.Sddl) {
             throw 'SetSecurity did not update only the upper file'

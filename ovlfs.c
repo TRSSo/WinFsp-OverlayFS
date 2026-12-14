@@ -192,7 +192,8 @@ static VOID GetFileInfoFromFindData(const WIN32_FIND_DATAW *Fd,
 /* 打开底层 NTFS 文件或目录句柄 */
 static HANDLE OpenUnderlying(PCWSTR Path, BOOLEAN IsDir, UINT32 Access,
                              UINT32 CreateOptions) {
-  DWORD Flags = 0;
+  /* A synchronous Win32 open implicitly requests SYNCHRONIZE. */
+  DWORD Flags = (Access & SYNCHRONIZE) ? 0 : FILE_FLAG_OVERLAPPED;
   if (IsDir)
     Flags |= FILE_FLAG_BACKUP_SEMANTICS;
   if (CreateOptions & FILE_WRITE_THROUGH)
@@ -1018,6 +1019,8 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_POSIX_SEMANTICS;
   if (CreateOptions & FILE_WRITE_THROUGH)
     Flags |= FILE_FLAG_WRITE_THROUGH;
+  if (!(GrantedAccess & SYNCHRONIZE))
+    Flags |= FILE_FLAG_OVERLAPPED;
   HANDLE h = CreateFileW(Upper, GrantedAccess, OVL_SHARE, &Sa, CREATE_NEW, Flags, 0);
   if (h != INVALID_HANDLE_VALUE && !IsDir && AllocationSize) {
     FILE_ALLOCATION_INFO AllocInfo;
@@ -1249,21 +1252,35 @@ static VOID OvlClose(FSP_FILE_SYSTEM *Fs, PVOID FileContext) {
   FreeDesc(FileContext);
 }
 
+/* Requests with no SYNCHRONIZE use an overlapped handle and their own event. */
+static NTSTATUS TransferData(OVL_DESC *Desc, BOOLEAN Write, PVOID Buffer,
+                             UINT64 Offset, ULONG Length, PULONG Transferred) {
+  OVERLAPPED Ov = {0};
+  Ov.Offset = (DWORD)Offset;
+  Ov.OffsetHigh = (DWORD)(Offset >> 32);
+  if (!(Desc->GrantedAccess & SYNCHRONIZE)) {
+    Ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!Ov.hEvent)
+      return W32Err(GetLastError());
+  }
+  BOOL Ok = Write ? WriteFile(Desc->Handle, Buffer, Length, Transferred, &Ov)
+                  : ReadFile(Desc->Handle, Buffer, Length, Transferred, &Ov);
+  DWORD Error = Ok ? ERROR_SUCCESS : GetLastError();
+  if (Error == ERROR_IO_PENDING) {
+    Ok = GetOverlappedResult(Desc->Handle, &Ov, Transferred, TRUE);
+    Error = Ok ? ERROR_SUCCESS : GetLastError();
+  }
+  if (Ov.hEvent)
+    CloseHandle(Ov.hEvent);
+  return W32Err(Error);
+}
+
 /* 读取文件数据 */
 static NTSTATUS OvlRead(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PVOID Buffer,
                         UINT64 Offset, ULONG Length, PULONG PBytesTransferred) {
   (void)Fs;
   OVL_DESC *Desc = FileContext;
-  OVERLAPPED Ov = {0};
-  Ov.Offset = (DWORD)Offset;
-  Ov.OffsetHigh = (DWORD)(Offset >> 32);
-  if (!ReadFile(Desc->Handle, Buffer, Length, PBytesTransferred, &Ov)) {
-    DWORD e = GetLastError();
-    if (e == ERROR_HANDLE_EOF)
-      return STATUS_END_OF_FILE;
-    return W32Err(e);
-  }
-  return STATUS_SUCCESS;
+  return TransferData(Desc, FALSE, Buffer, Offset, Length, PBytesTransferred);
 }
 
 /* 写入文件数据 */
@@ -1292,12 +1309,9 @@ static NTSTATUS OvlWrite(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PVOID Buffer,
       Length = (ULONG)((UINT64)fs.QuadPart - Offset);
   }
 
-  OVERLAPPED Ov;
-  memset(&Ov, 0, sizeof Ov);
-  Ov.Offset = (DWORD)Offset;
-  Ov.OffsetHigh = (DWORD)(Offset >> 32);
-  if (!WriteFile(Desc->Handle, Buffer, Length, PBytesTransferred, &Ov))
-    return W32Err(GetLastError());
+  NTSTATUS R = TransferData(Desc, TRUE, Buffer, Offset, Length, PBytesTransferred);
+  if (!NT_SUCCESS(R))
+    return R;
   return GetFileInfoFromHandle(Desc->Handle, FileInfo);
 }
 

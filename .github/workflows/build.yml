@@ -73,6 +73,62 @@ jobs:
         Get-Item $OUTPUT_NAME | Format-List Name, Length, LastWriteTime
         Get-FileHash $OUTPUT_NAME -Algorithm SHA256 | Format-List Hash, Path
 
+    - name: Compare native NTFS and official WinFsp passthrough ACLs
+      shell: pwsh
+      timeout-minutes: 5
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $root = Join-Path $env:RUNNER_TEMP ("acl-control-" + [guid]::NewGuid())
+        $backing = Join-Path $root 'passthrough'
+        $native = Join-Path $root 'native'
+        $sdk = Join-Path (${env:ProgramFiles(x86)}) 'WinFsp'
+        $env:PATH = "$(Join-Path $sdk 'bin');$env:PATH"
+        $server = $null
+        New-Item -ItemType Directory -Path $backing, $native | Out-Null
+        Push-Location $root
+        try {
+          Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/winfsp/winfsp/fde790d8ea41283606d1c56b557608a17e455f59/tst/passthrough/passthrough.c' -OutFile passthrough.c
+          cl /utf-8 /O2 /W3 /I (Join-Path $sdk 'inc') passthrough.c /link "/LIBPATH:$(Join-Path $sdk 'lib')" winfsp-x64.lib advapi32.lib delayimp.lib /DELAYLOAD:winfsp-x64.dll /OUT:passthrough.exe
+          if ($LASTEXITCODE -ne 0) { throw "passthrough build failed: $LASTEXITCODE" }
+
+          $archive = Join-Path $root $env:WINFSP_TESTS_NAME
+          Invoke-WebRequest -Uri "https://github.com/winfsp/winfsp/releases/download/$env:WINFSP_VER/$env:WINFSP_TESTS_NAME" -OutFile $archive
+          if ((Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:WINFSP_TESTS_SHA256) {
+            throw 'WinFsp test archive SHA256 mismatch'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $root
+          $testExe = Join-Path $root 'winfsp-tests-x64.exe'
+          function Invoke-AclControl([string] $label, [string] $dir) {
+            $stdout = Join-Path $root "$label.stdout.log"
+            $stderr = Join-Path $root "$label.stderr.log"
+            $test = Start-Process -FilePath $testExe -WorkingDirectory $dir -ArgumentList '--external', '--resilient', 'getfileattr_test' -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
+            Write-Host "=== ACL CONTROL: $label exit=$($test.ExitCode) ==="
+            Get-Content -LiteralPath $stdout, $stderr
+          }
+
+          Invoke-AclControl 'native NTFS' $native
+          if ([IO.DriveInfo]::GetDrives().Name -contains 'O:\') { throw 'O: is already in use' }
+          Set-Content -LiteralPath (Join-Path $backing '.mount-ready') -Value 'ready'
+          $arguments = '-p "{0}" -m O:' -f $backing
+          $server = Start-Process -FilePath (Join-Path $root 'passthrough.exe') -ArgumentList $arguments -PassThru
+          $deadline = (Get-Date).AddSeconds(20)
+          while (-not [IO.File]::Exists('O:\.mount-ready')) {
+            if ($server.HasExited) { throw "passthrough exited before mount: $($server.ExitCode)" }
+            if ((Get-Date) -ge $deadline) { throw 'passthrough mount timed out' }
+            Start-Sleep -Milliseconds 250
+          }
+          [IO.Directory]::CreateDirectory('O:\case') | Out-Null
+          Invoke-AclControl 'WinFsp passthrough' 'O:\case'
+        }
+        finally {
+          if ($server -and -not $server.HasExited) {
+            Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+            $null = $server.WaitForExit(5000)
+          }
+          Pop-Location
+          Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
     - name: Run WinFsp external tests and OverlayFS checks
       shell: pwsh
       timeout-minutes: 5

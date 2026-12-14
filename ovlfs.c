@@ -1131,14 +1131,18 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
     return STATUS_NO_MEMORY;
   PWSTR Lower = 0;
   BOOLEAN LowerExists = IsLowerExists(FileName, &Lower);
-  if (LowerExists || GetFileAttributesW(Upper) != INVALID_FILE_ATTRIBUTES) {
+  BOOLEAN IsDir = (CreateOptions & FILE_DIRECTORY_FILE) != 0;
+  /* A hidden lower file is not a collision, but keep tracking it so that
+     deleting its replacement creates a whiteout again. Do not resurrect
+     lower directory contents by clearing a directory whiteout here. */
+  if (GetFileAttributesW(Upper) != INVALID_FILE_ATTRIBUTES ||
+      (LowerExists && (IsDir || !WhiteoutExistsAt(FileName) ||
+                       (GetFileAttributesW(Lower) & FILE_ATTRIBUTE_DIRECTORY)))) {
     free(Upper);
-    if (LowerExists)
-      free(Lower);
+    free(Lower);
     return STATUS_OBJECT_NAME_COLLISION;
   }
 
-  BOOLEAN IsDir = (CreateOptions & FILE_DIRECTORY_FILE) != 0;
   NTSTATUS R = EnsureUpperParents(FileName);
   if (!NT_SUCCESS(R)) {
     free(Upper);

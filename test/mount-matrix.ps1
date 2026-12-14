@@ -67,7 +67,8 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label, [sw
     $added = Join-Path $mount 'upper-only.txt'
     $phases = if ($FreshOnly) { @('fresh') } else { @('write', 'remount') }
     foreach ($phase in $phases) {
-        $overlay = Start-Filesystem $overlayExe @('-l', $Lower, '-u', $Upper, '-m', $name)
+        $trace = Join-Path $root "$Label-$phase.trace"
+        $overlay = Start-Filesystem $overlayExe @('-l', $Lower, '-u', $Upper, '-m', $name, '-d', '-1', '-D', $trace)
         try {
             Wait-Path $visible $overlay
             if ($phase -ne 'remount') { Assert-Pristine $mount }
@@ -88,6 +89,19 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label, [sw
             }
             Assert-Pristine $Lower
             Write-Host "PASS $Label / $phase (lower preserved)"
+        } catch {
+            Write-Host "FAIL $Label / ${phase}: $($_.Exception.GetBaseException().Message)"
+            foreach ($file in @($Lower, $Upper, (Join-Path $Lower 'config.txt'), (Join-Path $Upper 'config.txt'), $mount, $visible)) {
+                try {
+                    $attributes = [IO.File]::GetAttributes($file)
+                    $sddl = (Get-Acl -LiteralPath $file).Sddl
+                    Write-Host "Metadata [$file] attributes=$attributes ACL=$sddl"
+                } catch {
+                    Write-Host "Metadata [$file]: $($_.Exception.GetBaseException().Message)"
+                }
+            }
+            if (Test-Path -LiteralPath $trace) { Get-Content -LiteralPath $trace -Tail 45 | Write-Host }
+            throw
         } finally {
             Stop-Filesystem $overlay
         }
@@ -132,7 +146,9 @@ try {
     $dwarfsUpper = Join-Path $root 'dwarfs-ntfs-upper'
     $null = [IO.Directory]::CreateDirectory($ntfsUpper)
     $null = [IO.Directory]::CreateDirectory($dwarfsUpper)
-    Invoke-LayerCase $seed $ntfsUpper 'ntfs-ntfs'
+    $failures = [Collections.Generic.List[string]]::new()
+    try { Invoke-LayerCase $seed $ntfsUpper 'ntfs-ntfs' }
+    catch { $failures.Add("NTFS / NTFS: $($_.Exception.GetBaseException().Message)") }
 
     $image = Join-Path $root 'fixture.dwarfs'
     & $mkdwarfsExe[0].FullName -i $seed -o $image
@@ -144,7 +160,8 @@ try {
     try {
         Wait-Path $dwarfsReady $dwarfs
         Assert-Pristine $dwarfsMount
-        Invoke-LayerCase $dwarfsMount $dwarfsUpper 'dwarfs-ntfs'
+        try { Invoke-LayerCase $dwarfsMount $dwarfsUpper 'dwarfs-ntfs' }
+        catch { $failures.Add("DwarFS / NTFS: $($_.Exception.GetBaseException().Message)") }
 
         $memUpper = Join-Path $root 'memfs-upper'
         $memReady = Join-Path $memUpper '.ready'
@@ -159,6 +176,8 @@ try {
                 if ([IO.File]::Exists((Join-Path $memUpper 'config.txt'))) { throw 'MemFS retained data after restart' }
                 [IO.File]::WriteAllText($memReady, 'ready')
                 Invoke-LayerCase $dwarfsMount $memUpper "dwarfs-memfs-$session" -FreshOnly:($session -eq 'restarted')
+            } catch {
+                $failures.Add("DwarFS / MemFS (${session}): $($_.Exception.GetBaseException().Message)")
             } finally {
                 Stop-Filesystem $memfs
             }
@@ -170,6 +189,7 @@ try {
     Wait-Path $dwarfsReady $null -Unmounted
     if ((Get-FileHash -LiteralPath $image).Hash -ne $hash) { throw 'DwarFS image changed' }
     Assert-Pristine $seed
+    if ($failures.Count) { throw "Mount matrix failures:`n$($failures -join [Environment]::NewLine)" }
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }

@@ -165,7 +165,7 @@ try {
     Wait-Path (Join-Path $restrictiveMount 'config.txt') $null -Unmounted
     if ((Get-FileHash -LiteralPath $restrictiveImage).Hash -ne $restrictiveHash) { throw 'Restrictive DwarFS image changed' }
 
-    # Build the writable test case with the actual runner as the POSIX owner.
+    # Build the writable test case with the runner's enabled admin group as owner.
     # Only this fixture's owner write bit is set, not permissions for everyone.
     Add-Type -TypeDefinition @'
 using System;
@@ -189,11 +189,17 @@ public static class MatrixWinFsp {
             $pin.Free()
         }
     }
+    # DwarFS stores 16-bit IDs; domain-account UIDs can be larger.
+    # Use the enabled Administrators SID of this elevated CI runner.
+    $admins = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     try {
-        $owner = Convert-SidToUid $identity.User
-        $groupSid = (Get-Acl -LiteralPath $seed).GetGroup([Security.Principal.SecurityIdentifier])
-        $group = Convert-SidToUid $groupSid
+        if (![Security.Principal.WindowsPrincipal]::new($identity).IsInRole($admins)) {
+            throw 'The fixture owner requires an elevated Windows CI runner'
+        }
+        $owner = Convert-SidToUid $admins
+        if ($owner -gt [uint16]::MaxValue) { throw "Fixture owner ID is out of range: $owner" }
+        $group = $owner
     } finally {
         $identity.Dispose()
     }

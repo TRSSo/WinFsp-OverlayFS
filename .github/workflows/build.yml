@@ -102,8 +102,7 @@ jobs:
             throw "Test drive already exists: $drive"
           }
           Set-Content -LiteralPath (Join-Path $lower '.mount-ready') -Value 'ready'
-          $trace = Join-Path $root 'ovlfs.trace'
-          $startArgs = '-u "{0}" -l "{1}" -m {2} -d -1 -D "{3}"' -f $upper, $lower, $drive, $trace
+          $startArgs = '-u "{0}" -l "{1}" -m {2}' -f $upper, $lower, $drive
           $overlay = Start-Process -FilePath (Join-Path $winfspBin 'ovlfs.exe') -ArgumentList $startArgs -PassThru
           $deadline = (Get-Date).AddSeconds(20)
           $ready = [IO.Path]::Combine($mount, '.mount-ready')
@@ -195,9 +194,6 @@ jobs:
           if ($overlay -and -not $overlay.HasExited) {
             Stop-Process -Id $overlay.Id -Force -ErrorAction SilentlyContinue
             $null = $overlay.WaitForExit(5000)
-          }
-          if ($failures -and $trace -and (Test-Path -LiteralPath $trace)) {
-            Select-String -LiteralPath $trace -Pattern 'getfileattr_test' -SimpleMatch -Context 0,1 | Select-Object -Last 36
           }
           Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
         }

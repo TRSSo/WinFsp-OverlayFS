@@ -38,7 +38,6 @@ static WCHAR g_Label[32] = L"OverlayFS";
 static UINT64 g_AllocUnit = ALLOC_UNIT;
 static HANDLE g_StopEvent;
 static BOOLEAN g_LowerHasAcls;
-static BOOLEAN g_TraceAcl;
 #define OVL_SEC (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)
 #define OVL_SHARE (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
 static CRITICAL_SECTION g_CopyUpCs;
@@ -906,12 +905,8 @@ static NTSTATUS QueryNamedSecurity(PCWSTR Path, BOOLEAN Lower,
                                     SIZE_T *Size) {
   BOOLEAN UseUpperPolicy = Lower && !g_LowerHasAcls;
   HANDLE H = OpenUnderlying(Path, TRUE, Size && !UseUpperPolicy ? READ_CONTROL : 0, 0);
-  if (H == INVALID_HANDLE_VALUE) {
-    DWORD Error = GetLastError();
-    if (g_TraceAcl)
-      FspDebugLog("ovl ACL %ls open: error=%lu\n", Path, Error);
-    return W32Err(Error);
-  }
+  if (H == INVALID_HANDLE_VALUE)
+    return W32Err(GetLastError());
   NTSTATUS R = STATUS_SUCCESS;
   if (Attributes) {
     BY_HANDLE_FILE_INFORMATION Info;
@@ -924,8 +919,6 @@ static NTSTATUS QueryNamedSecurity(PCWSTR Path, BOOLEAN Lower,
     R = UseUpperPolicy ? ReadPathSecurity(g_UpperRoot, Sd, Size)
                        : ReadSecurity(H, Sd, Size);
   CloseHandle(H);
-  if (g_TraceAcl)
-    FspDebugLog("ovl ACL %ls query: status=%08lx\n", Path, R);
   return R;
 }
 
@@ -1074,11 +1067,8 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
 
   HANDLE h = OpenUnderlying(Upper, TRUE, GrantedAccess, CreateOptions);
   BOOLEAN UpperExists = h != INVALID_HANDLE_VALUE;
-  DWORD ProbeError = UpperExists ? ERROR_SUCCESS : GetLastError();
-  if (g_TraceAcl)
-    FspDebugLog("ovl open %ls access=%x error=%lu\n", Upper, GrantedAccess, ProbeError);
   if (!UpperExists) {
-    DWORD Error = ProbeError;
+    DWORD Error = GetLastError();
     if (!MissingPath(Error)) {
       free(Upper);
       return W32Err(Error);
@@ -1909,8 +1899,7 @@ int wmain(int argc, wchar_t **argv) {
     return 1;
   }
   if (DebugLog)
-    g_TraceAcl = DebugLog != 0;
-  FspFileSystemSetDebugLog(FileSystem, DebugLog);
+    FspFileSystemSetDebugLog(FileSystem, DebugLog);
   R = FspFileSystemSetMountPoint(FileSystem, MountPoint);
   if (!NT_SUCCESS(R)) {
     fprintf(stderr, "挂载失败: %08lX\n", R);

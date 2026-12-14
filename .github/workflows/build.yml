@@ -151,7 +151,7 @@ jobs:
             'delete_pending_test'
             'rename_backslash_test'
             'rdwr_noncached_test'
-            'rdwr_noncached_append_test'
+            'rdwr_noncached_overlapped_test'
             'rdwr_cached_overlapped_test'
             'rdwr_writethru_append_test'
             'rdwr_mmap_test'

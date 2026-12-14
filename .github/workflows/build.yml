@@ -102,7 +102,8 @@ jobs:
             throw "Test drive already exists: $drive"
           }
           Set-Content -LiteralPath (Join-Path $lower '.mount-ready') -Value 'ready'
-          $startArgs = '-u "{0}" -l "{1}" -m {2}' -f $upper, $lower, $drive
+          $trace = Join-Path $root 'ovl.trace'
+          $startArgs = '-u "{0}" -l "{1}" -m {2} -d -1 -D "{3}"' -f $upper, $lower, $drive, $trace
           $overlay = Start-Process -FilePath (Join-Path $winfspBin 'ovlfs.exe') -ArgumentList $startArgs -PassThru
           $deadline = (Get-Date).AddSeconds(20)
           $ready = [IO.Path]::Combine($mount, '.mount-ready')
@@ -295,8 +296,8 @@ jobs:
           Marshal.Copy(new byte[size], 0, info, size);
           Marshal.WriteInt32(info, lengthOffset, name.Length);
           Marshal.Copy(name, 0, IntPtr.Add(info, nameOffset), name.Length);
-          if (!SetFileInformationByHandle(handle, 3, info, (uint)size))
-            throw new Win32Exception(Marshal.GetLastWin32Error());
+          int status = NtSetInformationFile(handle, out var io, info, (uint)size, 10);
+          if (status < 0) throw new Exception("NtSetInformationFile: NTSTATUS " + status.ToString("x8"));
                 } finally { Marshal.FreeHGlobal(info); }
               }
             }
@@ -304,7 +305,7 @@ jobs:
         }
         '@
           Add-Type -TypeDefinition $renameCode
-          [OverlayRegression.RenameCase]::Run($mergedMixed, $renamedMixed)
+          [OverlayRegression.RenameCase]::Run($mergedMixed, 'MIXED-LOWER')
           if ((Get-Content -LiteralPath (Join-Path $renamedMixed 'seed.txt')) -ne 'lower child') {
             throw 'Case-only rename lost the lower-only child'
           }
@@ -325,6 +326,9 @@ jobs:
           if ($overlay -and -not $overlay.HasExited) {
             Stop-Process -Id $overlay.Id -Force -ErrorAction SilentlyContinue
             $null = $overlay.WaitForExit(5000)
+          }
+          if ($trace -and (Test-Path -LiteralPath $trace)) {
+            Select-String -LiteralPath $trace -Pattern 'mixed-lower' -SimpleMatch -Context 0,1 | Select-Object -Last 18
           }
           Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
         }

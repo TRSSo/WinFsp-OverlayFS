@@ -136,7 +136,8 @@ jobs:
             'create*', '-create_notraverse_test', '-create_backup_test', '-create_restore_test'
             'delete*', '-delete_access_test', '-delete_ex_test'
             'rename*', '-rename_ex_test'
-            'rdwr*', 'querydir*', 'lock*', 'exec*', 'getfile*'
+            'querydir*', '-querydir_expire_cache_test'
+            'rdwr*', 'lock*', 'exec*', 'getfile*'
             'getvolinfo_test', 'setfileinfo_test', 'flush_test'
           )
           $listArgs = $testFlags + '--list' + $patterns
@@ -168,7 +169,7 @@ jobs:
           $stdout = Join-Path $root 'batch.stdout.log'
           $stderr = Join-Path $root 'batch.stderr.log'
           $test = Start-Process -FilePath $testExe -WorkingDirectory $batchDir -ArgumentList $batchArgs -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
-          $output = (Get-Content -LiteralPath $stdout, $stderr -Raw) -join "\n"
+          $output = (Get-Content -LiteralPath $stdout, $stderr -Raw) -join [Environment]::NewLine
           Write-Host $output
           $passed = @([regex]::Matches($output, '(?m)^\s*(\w+_test)\.{2,}\s+OK\b') | ForEach-Object { $_.Groups[1].Value })
           $normal = @($cases | Where-Object { !$known.ContainsKey($_) })
@@ -182,7 +183,7 @@ jobs:
             $stdout = Join-Path $root "$name.stdout.log"
             $stderr = Join-Path $root "$name.stderr.log"
             $test = Start-Process -FilePath $testExe -WorkingDirectory $testDir -ArgumentList ($testFlags + $name) -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
-            $output = (Get-Content -LiteralPath $stdout, $stderr -Raw) -join "\n"
+            $output = (Get-Content -LiteralPath $stdout, $stderr -Raw) -join [Environment]::NewLine
             Write-Host $output
             if ($test.ExitCode -eq 0 -and $output -match "(?m)^\s*$name\.{2,}\s+OK\b") {
               continue

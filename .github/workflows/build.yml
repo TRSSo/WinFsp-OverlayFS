@@ -63,7 +63,7 @@ jobs:
     - name: Build OverlayFS
       run: |
         $OUTPUT_NAME = "ovlfs-$($env:GITHUB_REF_NAME.Replace('/', '-')).exe"
-        cl /utf-8 /O2 /W3 /I "${env:ProgramFiles(x86)}\WinFsp\inc" ovlfs.c /link /LIBPATH:"${env:ProgramFiles(x86)}\WinFsp\lib" winfsp-x64.lib "/OUT:$OUTPUT_NAME"
+        cl /utf-8 /O2 /W3 /I "${env:ProgramFiles(x86)}\WinFsp\inc" ovlfs.c /link /LIBPATH:"${env:ProgramFiles(x86)}\WinFsp\lib" winfsp-x64.lib advapi32.lib "/OUT:$OUTPUT_NAME"
         if (($LASTEXITCODE -ne 0) -or (-not (Test-Path $OUTPUT_NAME))) {
           throw "Build failed with exit code $LASTEXITCODE"
         }
@@ -132,7 +132,6 @@ jobs:
           # Run from subdirectories on the isolated O: test volume. Isolate cases
           # because upstream aborts on assertion errors without cleaning up.
           $failures = @()
-          # getfileattr_test requires per-file ACLs; OverlayFS uses a NULL DACL.
           $cases = @(
             'create_test'
             'rdwr_cached_test'
@@ -140,6 +139,7 @@ jobs:
             'rename_test'
             'create_curdir_test'
             'getfileinfo_test'
+            'getfileattr_test'
             'delete_test'
             'rdwr_cached_append_test'
             'rdwr_writethru_test'
@@ -159,6 +159,35 @@ jobs:
             $failures += "$name ($($test.ExitCode))"
           }
           if ($failures.Count) { throw "WinFsp external tests failed: $($failures -join ', ')" }
+          # Test copy-up and SetSecurity separately; neither may change lower.
+          $aclFile = 'acl-copy.txt'
+          $lowerAclFile = Join-Path $lower $aclFile
+          $upperAclFile = Join-Path $upper $aclFile
+          $mountedAclFile = Join-Path $mount $aclFile
+          Set-Content -LiteralPath $lowerAclFile -Value 'lower'
+          $guests = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-546')
+          $rights = [Security.AccessControl.FileSystemRights]::Delete
+          $deny = [Security.AccessControl.FileSystemAccessRule]::new($guests, $rights, 'Deny')
+          $sd = Get-Acl -LiteralPath $lowerAclFile
+          $sd.SetAccessRule($deny)
+          Set-Acl -LiteralPath $lowerAclFile -AclObject $sd
+          $originalSddl = (Get-Acl -LiteralPath $lowerAclFile).Sddl
+          [IO.File]::AppendAllText($mountedAclFile, 'upper')
+          $upperSd = Get-Acl -LiteralPath $upperAclFile
+          $rules = $upperSd.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+          if (-not ($rules | Where-Object {
+            $_.IdentityReference.Value -eq $guests.Value -and
+            $_.AccessControlType -eq 'Deny' -and ($_.FileSystemRights -band $rights)
+          })) { throw 'Copy-up dropped the lower DACL deny rule' }
+
+          $sd = Get-Acl -LiteralPath $mountedAclFile
+          $sd.RemoveAccessRuleSpecific($deny)
+          Set-Acl -LiteralPath $mountedAclFile -AclObject $sd
+          if ((Get-Acl -LiteralPath $lowerAclFile).Sddl -ne $originalSddl -or
+              (Get-Acl -LiteralPath $upperAclFile).Sddl -eq $upperSd.Sddl) {
+            throw 'SetSecurity did not update only the upper file'
+          }
+          Write-Host 'ACL copy-up and upper-only SetSecurity passed'
         }
         finally {
           if ($overlay -and -not $overlay.HasExited) {

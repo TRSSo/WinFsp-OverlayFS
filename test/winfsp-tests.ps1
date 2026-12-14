@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)] [string] $Mount,
     [Parameter(Mandatory)] [string] $WorkDir,
-    [Parameter(Mandatory)] [string] $TestExe
+    [Parameter(Mandatory)] [string] $TestExe,
+    [Parameter(Mandatory)] [ValidateSet('Drive', 'Directory')] [string] $Mode
 )
 
 $ErrorActionPreference = 'Stop'
@@ -29,6 +30,20 @@ if ($cases.Count -ne 62 -or @($cases | Sort-Object -Unique).Count -ne 62) {
   throw 'Unexpected test selection for pinned WinFsp v2.2B4'
 }
 
+# These are differences in the upstream tests, not skipped functionality:
+# - create_test expects Win32's drive-root trailing-backslash behavior.
+# - getfileinfo[_name] expects the drive-relative name to equal the
+#   overlay volume's relative name; a directory mount introduces a prefix.
+# - create_namelen/getvolinfo obtain the root volume from the drive letter.
+#   On a directory mount these would query the host NTFS volume instead.
+$driveOnly = @('create_test', 'getfileinfo_test', 'getfileinfo_name_test',
+               'create_namelen_test', 'getvolinfo_test')
+if (@($driveOnly | Where-Object { $_ -notin $cases }).Count) {
+  throw 'A drive-only case is missing from the pinned WinFsp list'
+}
+$cases = @($cases | Where-Object { ($_ -in $driveOnly) -eq ($Mode -eq 'Drive') })
+Write-Host "$Mode group ($($cases.Count)): $($cases -join ', ')"
+
 # Stock WinFsp passthrough reproduces these exact assertions:
 # https://github.com/TRSSo/WinFsp-OverlayFS/actions/runs/49406075777
 $known = @{
@@ -38,21 +53,18 @@ $known = @{
   exec_rename_dir_test = 'exec-test.c:336:exec_rename_dir_dotest'
 }
 $failures = @()
-$expectedWarnings = @($known.Keys | Sort-Object)
-if (@($expectedWarnings | Where-Object { $_ -notin $cases }).Count) {
-  throw 'A known-failure case is missing from the pinned WinFsp list'
-}
+$expectedWarnings = @($cases | Where-Object { $known.ContainsKey($_) })
+$normal = @($cases | Where-Object { !$known.ContainsKey($_) })
 
-$batchDir = Join-Path $mount 'winfsp-tests'
+$batchDir = Join-Path $Mount 'winfsp-tests'
 [IO.Directory]::CreateDirectory($batchDir) | Out-Null
-$batchArgs = $testFlags + $patterns + @($expectedWarnings | ForEach-Object { "-$_" })
+$batchArgs = $testFlags + @($normal | ForEach-Object { "+$_" })
 $stdout = Join-Path $WorkDir 'batch.stdout.log'
 $stderr = Join-Path $WorkDir 'batch.stderr.log'
 $test = Start-Process -FilePath $testExe -WorkingDirectory $batchDir -ArgumentList $batchArgs -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
 $output = (Get-Content -LiteralPath $stdout, $stderr -Raw) -join [Environment]::NewLine
 Write-Host $output
 $passed = @([regex]::Matches($output, '(?m)^\s*(\w+_test)\.{2,}\s+OK\b') | ForEach-Object { $_.Groups[1].Value })
-$normal = @($cases | Where-Object { !$known.ContainsKey($_) })
 if ($test.ExitCode -ne 0 -or (Compare-Object $normal $passed)) {
   $failures += "regular suite ($($test.ExitCode); $($passed.Count)/$($normal.Count) passed)"
 }

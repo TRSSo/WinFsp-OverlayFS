@@ -63,12 +63,12 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
     $phases = if ($DeniedOnly) { @('denied') } elseif ($FreshOnly) { @('fresh') } else { @('write', 'remount') }
     $errors = [Collections.Generic.List[string]]::new()
     foreach ($phase in $phases) {
-        # Each full case starts on O: so the official suite queries the overlay
-        # volume rather than the host drive. Then remount the same upper by directory.
-        $runSuite = $phase -eq 'write'
+        # Exercise normal file operations through a real directory mount.
+        # Remount the same upper on O: for tests that assume a volume root.
+        $drive = $phase -eq 'remount'
         $mountPoint = "$Label-mount"
         $mount = Join-Path $root $mountPoint
-        if ($runSuite) {
+        if ($drive) {
             $mountPoint = 'O:'
             $mount = 'O:\'
             if ([IO.DriveInfo]::GetDrives().Name -contains $mount) { throw 'Test drive O: is already occupied' }
@@ -79,12 +79,13 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             Wait-Path $visible $overlay
             Test-OverlayState $mount $Upper $Lower $phase
             Write-Host "PASS $Label / $phase (lower preserved)"
-            if ($runSuite) {
-                Write-Host "=== Official WinFsp suite: $Label ==="
-                $work = Join-Path $root "$Label-suite"
+            if ($phase -in @('write', 'remount')) {
+                $mode = if ($drive) { 'Drive' } else { 'Directory' }
+                Write-Host "=== Official WinFsp suite: $Label / $mode ==="
+                $work = Join-Path $root "$Label-$mode"
                 $null = [IO.Directory]::CreateDirectory($work)
-                & (Join-Path $PSScriptRoot 'winfsp-tests.ps1') -Mount $mount -WorkDir $work -TestExe $winfspTestExe
-                if ($NtfsFixtures) { Test-NtfsFixtures $mount $Upper $Lower }
+                & (Join-Path $PSScriptRoot 'winfsp-tests.ps1') -Mount $mount -WorkDir $work -TestExe $winfspTestExe -Mode $mode
+                if ($drive -and $NtfsFixtures) { Test-NtfsFixtures $mount $Upper $Lower }
             }
         } catch {
             $errors.Add(('{0}: {1}' -f $phase, $_.Exception.GetBaseException().Message))

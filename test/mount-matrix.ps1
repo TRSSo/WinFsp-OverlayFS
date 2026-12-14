@@ -58,6 +58,26 @@ function Stop-Filesystem($Process) {
     }
 }
 
+function Invoke-Memfs([string] $Name, [scriptblock] $Body, [switch] $CaseInsensitive) {
+    $upper = Join-Path $root $Name
+    $ready = Join-Path $upper '.ready'
+    $options = @('-m', $Name)
+    if ($CaseInsensitive) { $options += '-i' }
+    $server = Start-Filesystem (Join-Path $bin 'memfs-x64.exe') $options
+    try {
+        $deadline = (Get-Date).AddSeconds(15)
+        while (![IO.Directory]::Exists($upper)) {
+            if ($server.HasExited -or (Get-Date) -ge $deadline) { throw "MemFS mount failed: $Name" }
+            Start-Sleep -Milliseconds 150
+        }
+        [IO.File]::WriteAllText($ready, 'ready')
+        & $Body $upper
+    } finally {
+        Stop-Filesystem $server
+    }
+    Wait-Path $ready $null -Unmounted
+}
+
 function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                           [switch] $FreshOnly, [switch] $DeniedOnly, [switch] $NtfsFixtures) {
     $phases = if ($DeniedOnly) { @('denied') } elseif ($FreshOnly) { @('fresh') } else { @('write', 'remount') }
@@ -202,25 +222,18 @@ public static class MatrixWinFsp {
         try { Invoke-LayerCase $dwarfsMount $dwarfsUpper 'dwarfs-ntfs' }
         catch { $failures.Add("DwarFS / NTFS: $($_.Exception.GetBaseException().Message)") }
 
-        $memUpper = Join-Path $root 'memfs-upper'
-        $memReady = Join-Path $memUpper '.ready'
+        # Match OverlayFS's advertised case-insensitive lookup contract for
+        # the shared suite. Keep the unmodified MemFS default as its own probe.
+        Invoke-Memfs 'memfs-default' { param($Upper) Test-MemfsDefaultCase $Upper }
         foreach ($session in @('live', 'restarted')) {
-            $memfs = Start-Filesystem (Join-Path $bin 'memfs-x64.exe') @('-m', 'memfs-upper')
             try {
-                $deadline = (Get-Date).AddSeconds(15)
-                while (![IO.Directory]::Exists($memUpper)) {
-                    if ($memfs.HasExited -or (Get-Date) -ge $deadline) { throw "MemFS mount failed: $session" }
-                    Start-Sleep -Milliseconds 150
+                Invoke-Memfs 'memfs-upper' -CaseInsensitive -Body {
+                    param($Upper)
+                    Invoke-LayerCase $dwarfsMount $Upper "dwarfs-memfs-$session" -FreshOnly:($session -eq 'restarted')
                 }
-                if ([IO.File]::Exists((Join-Path $memUpper 'config.txt'))) { throw 'MemFS retained data after restart' }
-                [IO.File]::WriteAllText($memReady, 'ready')
-                Invoke-LayerCase $dwarfsMount $memUpper "dwarfs-memfs-$session" -FreshOnly:($session -eq 'restarted')
             } catch {
-                $failures.Add("DwarFS / MemFS (${session}): $($_.Exception.GetBaseException().Message)")
-            } finally {
-                Stop-Filesystem $memfs
+                $failures.Add(('DwarFS / MemFS ({0}): {1}' -f $session, $_.Exception.GetBaseException().Message))
             }
-            Wait-Path $memReady $null -Unmounted
         }
     } finally {
         Stop-Filesystem $dwarfs

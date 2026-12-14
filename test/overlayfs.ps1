@@ -172,3 +172,12 @@ function Test-OverlayState([string] $Mount, [string] $Upper, [string] $Lower, [s
     }
     Assert-Pristine $Lower
 }
+
+function Test-MemfsDefaultCase([string] $Upper) {
+    $exact = Join-Path $Upper 'CaseProbe.TXT'
+    [IO.File]::WriteAllText($exact, 'case')
+    if (![IO.File]::Exists($exact) -or [IO.File]::Exists((Join-Path $Upper 'caseprobe.txt'))) {
+        throw 'Default MemFS case-sensitive lookup behavior changed'
+    }
+    Write-Host 'PASS default MemFS distinguishes different filename casing'
+}

@@ -1532,11 +1532,15 @@ static NTSTATUS OvlGetDirInfoByName(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
       return STATUS_NO_MEMORY;
     }
     F = FindFirstFileW(Lower, &Fd);
+    DWORD Error = F == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
     free(Lower);
 
     if (F == INVALID_HANDLE_VALUE) {
       free(ChildRel);
-      return W32Err(GetLastError());
+      /* The merged parent exists even if this layer has no parent directory. */
+      if (Error == ERROR_PATH_NOT_FOUND || Error == ERROR_FILE_NOT_FOUND)
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+      return W32Err(Error);
     }
   }
   free(ChildRel);

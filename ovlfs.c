@@ -204,6 +204,39 @@ static NTSTATUS GetFileInfoFromHandle(HANDLE h, FSP_FSCTL_FILE_INFO *Fi) {
   return STATUS_SUCCESS;
 }
 
+/* Without a normalized name WinFsp upcases its internal path; a later
+   lowercase-to-uppercase rename can then be mistaken for a no-op. */
+static VOID SetOpenedName(HANDLE Handle, PCWSTR Relative, FSP_FSCTL_FILE_INFO *FileInfo) {
+  FSP_FSCTL_OPEN_FILE_INFO *OpenInfo = FspFileSystemGetOpenFileInfo(FileInfo);
+  SIZE_T Length = wcslen(Relative);
+  if (!Length || Length * sizeof(WCHAR) > OpenInfo->NormalizedNameSize)
+    return;
+  PCWSTR Name = Relative;
+  WCHAR Local[MAX_PATH];
+  PWSTR Dynamic = NULL;
+  if (Length > 1) {
+    DWORD Flags = FILE_NAME_NORMALIZED | VOLUME_NAME_NONE;
+    DWORD Count = GetFinalPathNameByHandleW(Handle, Local, ARRAYSIZE(Local), Flags);
+    PWSTR Buffer = Local;
+    DWORD Capacity = ARRAYSIZE(Local);
+    if (Count >= Capacity && Count < 32768) {
+      Capacity = Count + 1;
+      Dynamic = malloc((SIZE_T)Capacity * sizeof(WCHAR));
+      if (Dynamic) {
+        Buffer = Dynamic;
+        Count = GetFinalPathNameByHandleW(Handle, Buffer, Capacity, Flags);
+      }
+    }
+    if (Count < Capacity && Count >= Length &&
+        CompareStringOrdinal(Buffer + Count - Length, (int)Length,
+                             Relative, (int)Length, TRUE) == CSTR_EQUAL)
+      Name = Buffer + Count - Length;
+  }
+  memcpy(OpenInfo->NormalizedName, Name, Length * sizeof(WCHAR));
+  OpenInfo->NormalizedNameSize = (UINT16)(Length * sizeof(WCHAR));
+  free(Dynamic);
+}
+
 /* 从 WIN32_FIND_DATAW 获取文件信息并填充到 FSP_FSCTL_FILE_INFO 结构 */
 static VOID GetFileInfoFromFindData(const WIN32_FIND_DATAW *Fd,
                                     FSP_FSCTL_FILE_INFO *Fi) {
@@ -1174,6 +1207,7 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   }
 
   d->GrantedAccess = GrantedAccess;
+  SetOpenedName(h, FileName, FileInfo);
   *PFileContext = d;
   return STATUS_SUCCESS;
 }
@@ -1277,6 +1311,7 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   }
 
   d->GrantedAccess = GrantedAccess;
+  SetOpenedName(h, FileName, FileInfo);
   *PFileContext = d;
   return STATUS_SUCCESS;
 }
@@ -1635,14 +1670,13 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
                           PCWSTR FileName, PCWSTR NewFileName,
                           BOOLEAN ReplaceIfExists) {
   (void)Fs;
-  (void)FileName;
   OVL_DESC *Desc = FileContext;
 
   if (ReservedWhiteoutPath(NewFileName))
     return STATUS_ACCESS_DENIED;
-  if (wcscmp(Desc->RelName, NewFileName) == 0)
+  if (wcscmp(FileName, NewFileName) == 0)
     return STATUS_SUCCESS;
-  BOOLEAN CaseOnly = CompareStringOrdinal(Desc->RelName, -1, NewFileName, -1,
+  BOOLEAN CaseOnly = CompareStringOrdinal(FileName, -1, NewFileName, -1,
                                            TRUE) == CSTR_EQUAL;
   UINT32 TAttr;
   if (!CaseOnly && MergedLookup(NewFileName, &TAttr)) {

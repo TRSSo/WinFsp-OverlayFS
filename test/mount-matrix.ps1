@@ -112,8 +112,14 @@ try {
         throw "WinFsp install failed: $($installer.ExitCode)"
     }
     $env:PATH = "$bin;$env:PATH"
-    & 7z e $archive dwarfs.exe mkdwarfs.exe "-o$root" -y
+    $dwarfsTools = Join-Path $root 'dwarfs-tools'
+    & 7z x $archive "-o$dwarfsTools" -y
     if ($LASTEXITCODE -ne 0) { throw "DwarFS archive extraction failed: $LASTEXITCODE" }
+    $dwarfsExe = @(Get-ChildItem -LiteralPath $dwarfsTools -Recurse -File -Filter 'dwarfs.exe')
+    $mkdwarfsExe = @(Get-ChildItem -LiteralPath $dwarfsTools -Recurse -File -Filter 'mkdwarfs.exe')
+    if ($dwarfsExe.Count -ne 1 -or $mkdwarfsExe.Count -ne 1) {
+        throw 'Expected one dwarfs.exe and one mkdwarfs.exe in the pinned archive'
+    }
     Push-Location $root
     try {
         & cl.exe /nologo /utf-8 /O2 /W3 /I (Join-Path $sdk 'inc') $source /link "/LIBPATH:$(Join-Path $sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$overlayExe"
@@ -129,12 +135,12 @@ try {
     Invoke-LayerCase $seed $ntfsUpper 'ntfs-ntfs'
 
     $image = Join-Path $root 'fixture.dwarfs'
-    & (Join-Path $root 'mkdwarfs.exe') -i $seed -o $image
+    & $mkdwarfsExe[0].FullName -i $seed -o $image
     if ($LASTEXITCODE -ne 0) { throw 'mkdwarfs failed' }
     $hash = (Get-FileHash -LiteralPath $image).Hash
     $dwarfsMount = Join-Path $root 'dwarfs-lower'
     $dwarfsReady = Join-Path $dwarfsMount 'config.txt'
-    $dwarfs = Start-Filesystem (Join-Path $root 'dwarfs.exe') @($image, 'dwarfs-lower')
+    $dwarfs = Start-Filesystem $dwarfsExe[0].FullName @($image, 'dwarfs-lower')
     try {
         Wait-Path $dwarfsReady $dwarfs
         Assert-Pristine $dwarfsMount

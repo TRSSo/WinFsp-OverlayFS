@@ -143,6 +143,22 @@ jobs:
             'delete_test'
             'rdwr_cached_append_test'
             'rdwr_writethru_test'
+            'create_fileattr_test'
+            'create_readonlydir_test'
+            'create_share_test'
+            'create_sd_test'
+            'setfileinfo_test'
+            'delete_pending_test'
+            'rename_backslash_test'
+            'rename_caseins_test'
+            'rdwr_noncached_test'
+            'rdwr_noncached_overlapped_test'
+            'rdwr_cached_overlapped_test'
+            'rdwr_writethru_append_test'
+            'rdwr_mmap_test'
+            'querydir_buffer_overflow_test'
+            'querydir_namelen_test'
+            'flush_test'
           )
           foreach ($name in $cases) {
             $testDir = Join-Path $mount $name
@@ -223,6 +239,74 @@ jobs:
           }
           Write-Host 'Restricted DACL denies data reads and permits deletion with READ_CONTROL'
           if ($failures.Count) { throw "WinFsp external tests failed: $($failures -join ', ')" }
+
+          # Both short and maximum-length lower names must use one physical directory.
+          $leaves = @('short.txt', ('x' * 255))
+          $internal = ([string][char]0xF03A) + ([string][char]0xF02E)
+          $lowerMarker = Join-Path $lower 'marker-test'
+          $mergedMarker = Join-Path $mount 'marker-test'
+          $upperMarker = Join-Path $upper 'marker-test'
+          $physicalMarkers = Join-Path $upperMarker $internal
+          New-Item -ItemType Directory -Path $lowerMarker | Out-Null
+          foreach ($leaf in $leaves) {
+            $lowerFile = [IO.Path]::Combine($lowerMarker, $leaf)
+            $mergedFile = [IO.Path]::Combine($mergedMarker, $leaf)
+            [IO.File]::WriteAllText($lowerFile, 'lower, unchanged')
+            if ([IO.File]::ReadAllText($mergedFile) -ne 'lower, unchanged') { throw 'Lower file could not be read' }
+            [IO.File]::Delete($mergedFile)
+            $marker = [IO.FileInfo]::new([IO.Path]::Combine($physicalMarkers, $leaf))
+            if (!$marker.Exists -or $marker.Length -ne 0 -or
+                !($marker.Attributes -band [IO.FileAttributes]::Hidden) -or
+                [IO.File]::Exists($mergedFile) -or [IO.File]::ReadAllText($lowerFile) -ne 'lower, unchanged') {
+              throw "Wrong marker layout or overlay visibility (name length $($leaf.Length))"
+            }
+          }
+          if ([IO.Directory]::GetFileSystemEntries($upperMarker).Length -ne 1 -or
+              [IO.Directory]::GetFileSystemEntries($physicalMarkers).Length -ne 2 -or
+              [IO.Directory]::GetFileSystemEntries($mergedMarker).Length -ne 0 -or
+              [IO.Directory]::Exists([IO.Path]::Combine($mergedMarker, $internal))) {
+            throw 'Whiteouts must share one private directory'
+          }
+          $recreated = [IO.Path]::Combine($mergedMarker, $leaves[0])
+          [IO.File]::WriteAllText($recreated, 'recreated in upper')
+          if ([IO.File]::Exists([IO.Path]::Combine($physicalMarkers, $leaves[0])) -or
+              [IO.File]::ReadAllText($recreated) -ne 'recreated in upper') {
+            throw 'Recreating a hidden lower name must remove its marker'
+          }
+          [IO.File]::Delete($recreated)
+          [IO.Directory]::Delete($mergedMarker)
+          if ([IO.Directory]::Exists($mergedMarker) -or [IO.Directory]::Exists($physicalMarkers) -or
+              ![IO.Directory]::Exists($lowerMarker)) {
+            throw 'Directory with only whiteout markers did not delete cleanly'
+          }
+
+          $lowerMixed = Join-Path $lower 'mixed-lower'
+          $mergedMixed = Join-Path $mount 'mixed-lower'
+          $renamedMixed = Join-Path $mount 'MIXED-LOWER'
+          New-Item -ItemType Directory -Path $lowerMixed | Out-Null
+          Set-Content -LiteralPath (Join-Path $lowerMixed 'seed.txt') -Value 'lower child'
+          Add-Type -Name Native -Namespace OverlayRegression -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)] public static extern bool MoveFileEx(string source, string destination, uint flags);'
+          if (-not [OverlayRegression.Native]::MoveFileEx($mergedMixed, $mergedMixed, 0)) {
+            throw "No-op rename of lower directory failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+          }
+          if (-not [OverlayRegression.Native]::MoveFileEx($mergedMixed, $renamedMixed, 0)) {
+            throw "Case-only rename of lower directory failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+          }
+          if ((Get-Content -LiteralPath (Join-Path $renamedMixed 'seed.txt')) -ne 'lower child') {
+            throw 'Case-only rename lost the lower-only child'
+          }
+          $lowerNames = [IO.Directory]::GetDirectories($lower) | Split-Path -Leaf
+          $upperNames = [IO.Directory]::GetDirectories($upper) | Split-Path -Leaf
+          if ($lowerNames -cnotcontains 'mixed-lower') { throw "Original lower spelling changed: $lowerNames" }
+          if ($upperNames -cnotcontains 'MIXED-LOWER') { throw "Upper spelling was not updated: $upperNames" }
+          $deadline = (Get-Date).AddSeconds(3)
+          do {
+            $mergedNames = [IO.Directory]::GetDirectories($mount) | Split-Path -Leaf
+            if ($mergedNames -ccontains 'MIXED-LOWER') { break }
+            Start-Sleep -Milliseconds 150
+          } while ((Get-Date) -lt $deadline)
+          if ($mergedNames -cnotcontains 'MIXED-LOWER') { throw "Merged spelling was not updated: $mergedNames" }
+          Write-Host 'Unified whiteout layout and case-only merged-directory rename passed'
         }
         finally {
           if ($overlay -and -not $overlay.HasExited) {

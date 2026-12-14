@@ -129,73 +129,49 @@ jobs:
             throw 'Whiteout did not hide the file without deleting lower'
           }
 
-          # Run from subdirectories on the isolated O: test volume. Isolate cases
-          # because upstream aborts on assertion errors without cleaning up.
-          $failures = @()
-          $cases = @(
-            'create_test'
-            'rdwr_cached_test'
-            'querydir_test'
-            'rename_test'
-            'create_curdir_test'
-            'getfileinfo_test'
-            'getfileattr_test'
-            'delete_test'
-            'rdwr_cached_append_test'
-            'rdwr_writethru_test'
-            'create_fileattr_test'
-            'create_readonlydir_test'
-            'create_share_test'
-            'create_sd_test'
-            'setfileinfo_test'
-            'delete_pending_test'
-            'rename_backslash_test'
-            'rename_caseins_test'
-            'rdwr_noncached_test'
-            'rdwr_noncached_overlapped_test'
-            'rdwr_cached_overlapped_test'
-            'rdwr_writethru_append_test'
-            'rdwr_mmap_test'
-            'querydir_buffer_overflow_test'
-            'querydir_namelen_test'
-            'flush_test'
-            'create_related_test'
-            'create_allocation_test'
-            'create_namelen_test'
-            'getfileinfo_name_test'
-            'getvolinfo_test'
-            'rdwr_writethru_overlapped_test'
-            'rdwr_mixed_test'
-            'lock_cached_test'
-            'lock_noncached_test'
-            'lock_cached_overlapped_test'
-            'lock_noncached_overlapped_test'
-            'rename_open_test'
-            'rename_standby_test'
-            'delete_mmap_test'
-            'delete_standby_test'
-            'exec_test'
-            'exec_delete_test'
-            'exec_rename_test'
+          # Discover regular tests with WinFsp filters, then give each its own
+          # directory and process so an assertion cannot abort the rest.
+          $testFlags = @('--external', '--resilient', '--case-insensitive-cmp')
+          $patterns = @(
+            'create*', '-create_notraverse_test', '-create_backup_test', '-create_restore_test'
+            'delete*', '-delete_access_test', '-delete_ex_test'
+            'rename*', '-rename_ex_test'
+            'rdwr*', 'querydir*', 'lock*', 'exec*', 'getfile*'
+            'getvolinfo_test', 'setfileinfo_test', 'flush_test'
           )
+          $listArgs = $testFlags + '--list' + $patterns
+          $listed = & $testExe @listArgs
+          if ($LASTEXITCODE -ne 0) { throw "WinFsp --list failed: $LASTEXITCODE" }
+          $cases = @($listed | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\w+_test$' })
+          Write-Host "Selected WinFsp cases ($($cases.Count)): $($cases -join ', ')"
+          if ($cases.Count -ne 47 -or @($cases | Sort-Object -Unique).Count -ne 47) {
+            throw 'Unexpected test selection for pinned WinFsp v2.2B4'
+          }
+
+          # Stock WinFsp passthrough reproduces these exact assertions:
+          # https://github.com/TRSSo/WinFsp-OverlayFS/actions/runs/49406075777
+          $known = @{
+            getfileattr_test    = 'info-test.c:94:getfileattr_dotest'
+            rename_flipflop_test = 'info-test.c:1561:rename_flipflop_dotest'
+            rename_mmap_test     = 'info-test.c:1672:rename_mmap_dotest'
+            exec_rename_dir_test = 'exec-test.c:336:exec_rename_dir_dotest'
+          }
+          $failures = @()
           foreach ($name in $cases) {
             $testDir = Join-Path $mount $name
             [IO.Directory]::CreateDirectory($testDir) | Out-Null
-            $testArgs = @('--external', '--resilient', '--case-insensitive-cmp', $name)
             $stdout = Join-Path $root "$name.stdout.log"
             $stderr = Join-Path $root "$name.stderr.log"
-            $test = Start-Process -FilePath $testExe -WorkingDirectory $testDir -ArgumentList $testArgs -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
-            $output = Get-Content -LiteralPath $stdout, $stderr -Raw
-            $output | Write-Host
-            if ($test.ExitCode -eq 0 -and ($output -join "\n") -match "(?m)^\s*$name\.{2,}\s+OK\b") {
+            $test = Start-Process -FilePath $testExe -WorkingDirectory $testDir -ArgumentList ($testFlags + $name) -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
+            $output = (Get-Content -LiteralPath $stdout, $stderr -Raw) -join "\n"
+            Write-Host $output
+            if ($test.ExitCode -eq 0 -and $output -match "(?m)^\s*$name\.{2,}\s+OK\b") {
               continue
             }
-            # WinFsp v2.2B4 stock passthrough reproduces only this failure:
-            # the backing descriptor excludes READ_CONTROL. Keep every other
-            # assertion (and missing test execution) a hard failure.
-            if ($name -eq 'getfileattr_test' -and $test.ExitCode -ne 0 -and
-                ($output -join "\n") -match 'info-test\.c:94:getfileattr_dotest \(err=c0000022:5\)') {
-              Write-Host '::warning::Known WinFsp passthrough boundary: getfileattr_test delete without backing READ_CONTROL'
+            if ($test.ExitCode -eq -1073740791 -and $known.ContainsKey($name) -and
+                $output -match "(?m)^\s*$name\.{2,}\s+KO\b" -and
+                $output -match ('(?m)^\s*ASSERT\(.+\) failed at ' + [regex]::Escape($known[$name]) + ' \(err=c0000022:5\)\r?$')) {
+              Write-Host "::warning::Known WinFsp passthrough assertion: $name at $($known[$name])"
               continue
             }
             $failures += "$name ($($test.ExitCode))"

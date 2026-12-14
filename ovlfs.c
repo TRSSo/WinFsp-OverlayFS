@@ -23,6 +23,7 @@
 #define OVL_NAME "OverlayFS v0.0.0"
 #define OVL_DISK_DEVICE_NAME L"WinFsp.Disk"
 
+#define OVL_MAX_COMPONENT 255
 #define WHITEOUT_DIR L"\uF03A\uF02E"
 #define COPY_BUF_SIZE (1024 * 1024)
 #define ALLOC_UNIT ((UINT64)512 * 8)

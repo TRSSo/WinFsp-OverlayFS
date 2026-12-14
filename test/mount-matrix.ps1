@@ -1,5 +1,10 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)] [string] $OverlayPath)
+param(
+    [Parameter(Mandatory)] [string] $OverlayPath,
+    [Parameter(Mandatory)] [string] $DwarfsVersion,
+    [Parameter(Mandatory)] [string] $DwarfsArchive,
+    [Parameter(Mandatory)] [string] $DwarfsSha256
+)
 
 $ErrorActionPreference = 'Stop'
 $overlayExe = (Resolve-Path -LiteralPath $OverlayPath).Path
@@ -126,8 +131,8 @@ try {
     [IO.File]::WriteAllText((Join-Path $seed 'config.txt'), 'seed')
     [IO.File]::WriteAllText((Join-Path $seed 'remove-me.txt'), 'lower')
 
-    $archive = Join-Path $root 'dwarfs.7z'
-    Get-PinnedFile 'https://github.com/mhx/dwarfs/releases/download/v0.15.7/dwarfs-0.15.7-Windows-AMD64.7z' $archive '42a22273df41026bf6eb6fd6001797213388430cae5a4b1b08dfaebacf5b1d61'
+    $archive = Join-Path $root $DwarfsArchive
+    Get-PinnedFile "https://github.com/mhx/dwarfs/releases/download/$DwarfsVersion/$DwarfsArchive" $archive $DwarfsSha256
     $env:PATH = "$bin;$env:PATH"
     $dwarfsTools = Join-Path $root 'dwarfs-tools'
     & 7z x $archive "-o$dwarfsTools" -y

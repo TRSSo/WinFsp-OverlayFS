@@ -11,6 +11,9 @@ env:
   WINFSP_SHA256: "2ecb5c89405488a95bbd8a01875e02c48534fd37bbdfd84488f7590464d65944"
   WINFSP_TESTS_NAME: "winfsp-tests-2.2.26215.zip"
   WINFSP_TESTS_SHA256: "b91166dc67075a3f784274af43e2c5d015c36e57c598ca74df64467fc97106e5"
+  DWARFS_VER: "v0.15.7"
+  DWARFS_NAME: "dwarfs-0.15.7-Windows-AMD64.7z"
+  DWARFS_SHA256: "42a22273df41026bf6eb6fd6001797213388430cae5a4b1b08dfaebacf5b1d61"
 
 jobs:
   build-and-test:
@@ -68,7 +71,6 @@ jobs:
           throw "Build failed with exit code $LASTEXITCODE"
         }
 
-        Copy-Item -Path "$OUTPUT_NAME" -Destination "${env:ProgramFiles(x86)}\WinFsp\bin\ovlfs.exe" -Force
         Add-Content -Path $env:GITHUB_ENV -Value "OUTPUT_NAME=$OUTPUT_NAME" -Encoding utf8NoBOM
         Get-Item $OUTPUT_NAME | Format-List Name, Length, LastWriteTime
         Get-FileHash $OUTPUT_NAME -Algorithm SHA256 | Format-List Hash, Path
@@ -94,7 +96,7 @@ jobs:
           }
           Set-Content -LiteralPath (Join-Path $lower '.mount-ready') -Value 'ready'
           $startArgs = '-u "{0}" -l "{1}" -m {2}' -f $upper, $lower, $drive
-          $overlay = Start-Process -FilePath (Join-Path $winfspBin 'ovlfs.exe') -ArgumentList $startArgs -PassThru
+          $overlay = Start-Process -FilePath (Resolve-Path -LiteralPath $env:OUTPUT_NAME).Path -ArgumentList $startArgs -PassThru
           $deadline = (Get-Date).AddSeconds(20)
           $ready = [IO.Path]::Combine($mount, '.mount-ready')
           while (-not [IO.File]::Exists($ready)) {
@@ -117,7 +119,9 @@ jobs:
     - name: Run NTFS, DwarFS, and MemFS mount matrix
       shell: pwsh
       timeout-minutes: 5
-      run: ./test/mount-matrix.ps1 -OverlayPath $env:OUTPUT_NAME
+      run: |
+        ./test/mount-matrix.ps1 -OverlayPath $env:OUTPUT_NAME `
+          -DwarfsVersion $env:DWARFS_VER -DwarfsArchive $env:DWARFS_NAME -DwarfsSha256 $env:DWARFS_SHA256
 
     - name: Upload artifact
       uses: actions/upload-artifact@v7

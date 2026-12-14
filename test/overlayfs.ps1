@@ -7,23 +7,6 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-# Generic filesystem operations are covered by WinFsp; the backing
-# directories below check copy-up and whiteout, which it cannot see.
-$copy = 'copy-up.txt'
-$hide = 'whiteout.txt'
-Set-Content -LiteralPath (Join-Path $lower $copy) -Value 'original'
-Set-Content -LiteralPath (Join-Path $lower $hide) -Value 'keep in lower'
-Set-Content -LiteralPath (Join-Path $mount $copy) -Value 'updated'
-if ((Get-Content -LiteralPath (Join-Path $upper $copy)) -ne 'updated' -or
-    (Get-Content -LiteralPath (Join-Path $lower $copy)) -ne 'original') {
-  throw 'Copy-up did not preserve the original lower file'
-}
-Remove-Item -LiteralPath (Join-Path $mount $hide)
-if ((Test-Path -LiteralPath (Join-Path $mount $hide)) -or
-    -not (Test-Path -LiteralPath (Join-Path $lower $hide))) {
-  throw 'Whiteout did not hide the file without deleting lower'
-}
-
 # Test copy-up and SetSecurity separately; neither may change lower.
 $aclFile = 'acl-copy.txt'
 $lowerAclFile = Join-Path $lower $aclFile

@@ -160,6 +160,7 @@ jobs:
             'querydir_namelen_test'
             'flush_test'
             'create_related_test'
+            'create_allocation_test'
             'create_namelen_test'
             'getfileinfo_name_test'
             'getvolinfo_test'

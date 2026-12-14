@@ -199,6 +199,13 @@ static NTSTATUS GetFileInfoFromHandle(HANDLE h, FSP_FSCTL_FILE_INFO *Fi) {
   Fi->LastWriteTime = *(UINT64 *)&Bh.ftLastWriteTime;
   Fi->ChangeTime = *(UINT64 *)&Bh.ftLastWriteTime;
   Fi->IndexNumber = ((UINT64)Bh.nFileIndexHigh << 32) | Bh.nFileIndexLow;
+  if (!(Bh.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+    FILE_STANDARD_INFO Info;
+    if (GetFileInformationByHandleEx(h, FileStandardInfo, &Info, sizeof Info) &&
+        Info.AllocationSize.QuadPart >= 0 &&
+        (UINT64)Info.AllocationSize.QuadPart >= Size)
+      Fi->AllocationSize = (UINT64)Info.AllocationSize.QuadPart;
+  }
   return STATUS_SUCCESS;
 }
 
@@ -1159,11 +1166,6 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   if (!(GrantedAccess & SYNCHRONIZE))
     Flags |= FILE_FLAG_OVERLAPPED;
   HANDLE h = CreateFileW(Upper, GrantedAccess, OVL_SHARE, &Sa, CREATE_NEW, Flags, 0);
-  if (h != INVALID_HANDLE_VALUE && !IsDir && AllocationSize) {
-    FILE_ALLOCATION_INFO AllocInfo;
-    AllocInfo.AllocationSize.QuadPart = (LONGLONG)AllocationSize;
-    SetFileInformationByHandle(h, FileAllocationInfo, &AllocInfo, sizeof AllocInfo);
-  }
   if (h == INVALID_HANDLE_VALUE) {
     R = W32Err(GetLastError());
     free(Upper);
@@ -1171,6 +1173,18 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
     return R;
   }
 
+  if (!IsDir && AllocationSize) {
+    FILE_ALLOCATION_INFO Info;
+    Info.AllocationSize.QuadPart = (LONGLONG)AllocationSize;
+    if (!SetFileInformationByHandle(h, FileAllocationInfo, &Info, sizeof Info)) {
+      R = W32Err(GetLastError());
+      CloseHandle(h);
+      DeleteFileW(Upper);
+      free(Upper);
+      free(Lower);
+      return R;
+    }
+  }
   RemoveWhiteout(FileName);
 
   OVL_DESC *d = AllocDesc(FileName, Upper, Lower, h, IsDir, TRUE, LowerExists);
@@ -1316,8 +1330,9 @@ static NTSTATUS OvlOverwrite(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   if (AllocationSize) {
     FILE_ALLOCATION_INFO AllocInfo;
     AllocInfo.AllocationSize.QuadPart = (LONGLONG)AllocationSize;
-    SetFileInformationByHandle(Desc->Handle, FileAllocationInfo, &AllocInfo,
-                               sizeof(AllocInfo));
+    if (!SetFileInformationByHandle(Desc->Handle, FileAllocationInfo, &AllocInfo,
+                                    sizeof AllocInfo))
+      return W32Err(GetLastError());
   }
 
   if (FileAttributes) {

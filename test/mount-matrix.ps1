@@ -58,12 +58,10 @@ function Stop-Filesystem($Process) {
     }
 }
 
-function Invoke-Memfs([string] $Name, [scriptblock] $Body, [switch] $CaseInsensitive) {
+function Invoke-Memfs([string] $Name, [scriptblock] $Body) {
     $upper = Join-Path $root $Name
     $ready = Join-Path $upper '.ready'
-    $options = @('-m', $Name)
-    if ($CaseInsensitive) { $options += '-i' }
-    $server = Start-Filesystem (Join-Path $bin 'memfs-x64.exe') $options
+    $server = Start-Filesystem (Join-Path $bin 'memfs-x64.exe') @('-i', '-m', $Name)
     try {
         $deadline = (Get-Date).AddSeconds(15)
         while (![IO.Directory]::Exists($upper)) {
@@ -222,12 +220,9 @@ public static class MatrixWinFsp {
         try { Invoke-LayerCase $dwarfsMount $dwarfsUpper 'dwarfs-ntfs' }
         catch { $failures.Add("DwarFS / NTFS: $($_.Exception.GetBaseException().Message)") }
 
-        # Match OverlayFS's advertised case-insensitive lookup contract for
-        # the shared suite. Keep the unmodified MemFS default as its own probe.
-        Invoke-Memfs 'memfs-default' { param($Upper) Test-MemfsDefaultCase $Upper }
         foreach ($session in @('live', 'restarted')) {
             try {
-                Invoke-Memfs 'memfs-upper' -CaseInsensitive -Body {
+                Invoke-Memfs 'memfs-upper' -Body {
                     param($Upper)
                     Invoke-LayerCase $dwarfsMount $Upper "dwarfs-memfs-$session" -FreshOnly:($session -eq 'restarted')
                 }

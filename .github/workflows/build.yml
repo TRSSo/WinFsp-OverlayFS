@@ -9,6 +9,8 @@ env:
   WINFSP_VER: "v2.2B4"
   WINFSP_NAME: "winfsp-2.2.26215.msi"
   WINFSP_SHA256: "2ecb5c89405488a95bbd8a01875e02c48534fd37bbdfd84488f7590464d65944"
+  WINFSP_TESTS_NAME: "winfsp-tests-2.2.26215.zip"
+  WINFSP_TESTS_SHA256: "b91166dc67075a3f784274af43e2c5d015c36e57c598ca74df64467fc97106e5"
 
 jobs:
   build-and-test:
@@ -183,6 +185,60 @@ jobs:
           Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
           Remove-Item -Force -Recurse -Path "C:\lower"
           Remove-Item -Force -Recurse -Path "C:\upper"
+        }
+
+    - name: Run WinFsp external tests on OverlayFS
+      shell: pwsh
+      timeout-minutes: 5
+      run: |
+        $root = Join-Path $env:RUNNER_TEMP ("ovlfs-tests-" + [guid]::NewGuid())
+        $upper = Join-Path $root 'upper'
+        $lower = Join-Path $root 'lower'
+        $suite = Join-Path $root 'suite'
+        $archive = Join-Path $root $env:WINFSP_TESTS_NAME
+        $winfspBin = Join-Path (${env:ProgramFiles(x86)}) 'WinFsp\bin'
+        $env:PATH = "$winfspBin;$env:PATH"
+        $mount = 'O:\'
+        $overlay = $null
+        New-Item -ItemType Directory -Path $upper, $lower | Out-Null
+
+        try {
+          Invoke-WebRequest -Uri "https://github.com/winfsp/winfsp/releases/download/$env:WINFSP_VER/$env:WINFSP_TESTS_NAME" -OutFile $archive
+          if ((Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:WINFSP_TESTS_SHA256) {
+            throw 'WinFsp test archive SHA256 mismatch'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $suite
+          $testExe = Join-Path $suite 'winfsp-tests-x64.exe'
+
+          if ([IO.DriveInfo]::GetDrives().Name -contains $mount) {
+            throw 'Drive O: is already in use'
+          }
+          Set-Content -LiteralPath (Join-Path $lower '.mount-ready') -Value 'ready'
+          $startArgs = '-u "{0}" -l "{1}" -m O:' -f $upper, $lower
+          $overlay = Start-Process -FilePath (Join-Path $winfspBin 'ovlfs.exe') -ArgumentList $startArgs -PassThru
+          $deadline = (Get-Date).AddSeconds(20)
+          while (-not [IO.File]::Exists('O:\.mount-ready')) {
+            if ($overlay.HasExited) { throw "OverlayFS exited before mount: $($overlay.ExitCode)" }
+            if ((Get-Date) -ge $deadline) { throw 'OverlayFS test mount timed out' }
+            Start-Sleep -Milliseconds 250
+          }
+
+          # External mode tests the volume of the process's working directory.
+          # OverlayFS intentionally does not implement every NTFS feature.
+          $testArgs = @('--external', '--resilient', '--case-insensitive-cmp',
+                        'create_test', 'rdwr_cached_test', 'querydir_test', 'rename_test')
+          $stdout = Join-Path $root 'tests.stdout.log'
+          $stderr = Join-Path $root 'tests.stderr.log'
+          $test = Start-Process -FilePath $testExe -WorkingDirectory $mount -ArgumentList $testArgs -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
+          Get-Content -LiteralPath $stdout, $stderr
+          if ($test.ExitCode -ne 0) { throw "WinFsp external tests failed: $($test.ExitCode)" }
+        }
+        finally {
+          if ($overlay -and -not $overlay.HasExited) {
+            Stop-Process -Id $overlay.Id -Force -ErrorAction SilentlyContinue
+            $null = $overlay.WaitForExit(5000)
+          }
+          Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
         }
 
     - name: Upload artifact

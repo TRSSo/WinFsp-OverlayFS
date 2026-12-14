@@ -143,15 +143,7 @@ jobs:
             if ($test.ExitCode -eq 0 -and ($output -join "\n") -match "(?m)^\s*$name\.{2,}\s+OK\b") {
               continue
             }
-            # v2.2B4: DELETE_ON_CLOSE on a nonempty directory removes the
-            # child in OverlayFS. Keep this executed and visible as an xfail,
-            # and treat any other assertion or missing case as a CI failure.
-            if ($name -eq 'create_test' -and $test.ExitCode -ne 0 -and
-                ($output -join "\n") -match 'create-test\.c:153:create_dotest \(err=c0000034:2\)') {
-              Write-Host '::warning::Known create_test failure: DELETE_ON_CLOSE on a nonempty directory (WinFsp v2.2B4)'
-            } else {
-              $failures += "$name ($($test.ExitCode))"
-            }
+            $failures += "$name ($($test.ExitCode))"
           }
           if ($failures.Count) { throw "WinFsp external tests failed: $($failures -join ', ')" }
         }

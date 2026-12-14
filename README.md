@@ -11,10 +11,11 @@
 - **读取 (Read)**: 优先从顶层读取，若顶层不存在且未被隐藏，则回退到底层读取。
 - **写入 (Write)**: 当首次以写入权限打开底层的文件时，会触发 **copy-up** 操作，将文件复制到顶层，后续的所有修改均在顶层进行。
 - **删除/重命名 (Delete/Rename)**: 若要删除或重命名底层的条目，会在顶层创建一个特殊的 `<whiteout><名字>` 文件，用于在合并视图中隐藏底层的对应条目。
-- **未实现特性**: 为了追求极致性能与简化实现，本文件系统**不实现**以下特性：ACL/安全描述符 (使用 NULL DACL)、扩展属性 (EA)、命名流 (Named Streams)、重解析点 (Reparse Points)、硬链接 (Hard Links)。
+- **未实现特性**: 为了追求极致性能与简化实现，本文件系统**不实现**以下特性：SACL / 审计规则、扩展属性 (EA)、命名流 (Named Streams)、重解析点 (Reparse Points)、硬链接 (Hard Links)。
 
 ## 环境要求
 
+- 可写层需要支持持久 ACL（例如 NTFS）。默认透传所有者、组和 DACL。若底层不提供 ACL（例如 DwarFS），使用可写层根目录的真实安全描述符作为默认策略，不使用 NULL DACL。复制到可写层时保留原权限规则，修改权限不会写到底层。挂载进程读不到底层安全描述符时返回拒绝，不自动启用备份权限，也不使用全放行描述符。仍只建议在本地单用户场景使用，不把此挂载当成跨用户安全隔离层。
 - [WinFsp](https://winfsp.dev) (推荐版本 v2.2B4 以上)
 - 编译: Visual Studio C/C++ 编译工具链
 
@@ -23,7 +24,7 @@
 请在 **Developer Command Prompt for VS** (VS 开发者命令行) 中执行以下命令：
 
 ```cmd
-cl /utf-8 /O2 /W3 /I "%ProgramFiles(x86)%\WinFsp\inc" ovlfs.c /link /LIBPATH:"%ProgramFiles(x86)%\WinFsp\lib" winfsp-x64.lib
+cl /utf-8 /O2 /W3 /I "%ProgramFiles(x86)%\WinFsp\inc" ovlfs.c /link /LIBPATH:"%ProgramFiles(x86)%\WinFsp\lib" winfsp-x64.lib advapi32.lib
 ```
 
 ## 运行与使用

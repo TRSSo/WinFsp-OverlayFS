@@ -5,7 +5,7 @@
  *   - 读: upper 优先, 其次 lower
  *   - 写: 首次以写方式打开时 copy-up 到 upper; 之后所有修改都在 upper
  *   - 删除/改名: lower 层条目用 upper 层中的 "<whiteout><名字>" 隐藏
- *   - 不实现: ACL/安全描述符(NULL DACL)、EA、命名流、重解析点、硬链接
+ *   - 不实现: SACL、安全审计、EA、命名流、重解析点、硬链接
  *
  * 编译 (VS 开发者命令行):
  *   cl /utf-8 /O2 /W3 /I "%ProgramFiles(x86)%\WinFsp\inc" ovlfs.c /link
@@ -37,6 +37,9 @@ static WCHAR g_LowerRoot[MAX_PATH];
 static WCHAR g_Label[32] = L"OverlayFS";
 static UINT64 g_AllocUnit = ALLOC_UNIT;
 static HANDLE g_StopEvent;
+static BOOLEAN g_LowerHasAcls;
+#define OVL_SEC (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)
+#define OVL_SHARE (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
 static CRITICAL_SECTION g_CopyUpCs;
 
 typedef struct _OVL_COPYUP {
@@ -58,6 +61,7 @@ typedef struct _OVL_DESC {
   BOOLEAN IsDirectory;
   BOOLEAN UpperExists;
   BOOLEAN LowerExists;
+  UINT32 GrantedAccess;
 } OVL_DESC;
 
 /* ------------------------------------------------------------------ */
@@ -186,15 +190,13 @@ static VOID GetFileInfoFromFindData(const WIN32_FIND_DATAW *Fd,
 }
 
 /* 打开底层 NTFS 文件或目录句柄 */
-static HANDLE OpenUnderlying(PCWSTR Path, BOOLEAN IsDir, BOOLEAN Writable,
+static HANDLE OpenUnderlying(PCWSTR Path, BOOLEAN IsDir, UINT32 Access,
                              UINT32 CreateOptions) {
-  DWORD Access = GENERIC_READ | READ_CONTROL | SYNCHRONIZE;
-  DWORD Flags = 0;
-  if (Writable)
-    Access |= GENERIC_WRITE;
+  /* A synchronous Win32 open implicitly requests SYNCHRONIZE. */
+  DWORD Flags = (Access & SYNCHRONIZE) ? 0 : FILE_FLAG_OVERLAPPED;
   if (IsDir)
     Flags |= FILE_FLAG_BACKUP_SEMANTICS;
-  else if (CreateOptions & FILE_WRITE_THROUGH)
+  if (CreateOptions & FILE_WRITE_THROUGH)
     Flags |= FILE_FLAG_WRITE_THROUGH;
   return CreateFileW(Path, Access,
                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
@@ -206,6 +208,87 @@ static HANDLE OpenUnderlying(PCWSTR Path, BOOLEAN IsDir, BOOLEAN Writable,
 /* ------------------------------------------------------------------ */
 
 /* 在 lower 层查找指定相对路径，若存在则返回其全路径 */
+static BOOLEAN MissingPath(DWORD Error) {
+  return Error == ERROR_FILE_NOT_FOUND || Error == ERROR_PATH_NOT_FOUND;
+}
+
+static NTSTATUS ReadSecurity(HANDLE H, PSECURITY_DESCRIPTOR Sd, SIZE_T *Size) {
+  DWORD Needed = 0;
+  BOOL Ok = GetKernelObjectSecurity(H, OVL_SEC, Sd, (DWORD)*Size, &Needed);
+  DWORD Error = Ok ? ERROR_SUCCESS : GetLastError();
+  *Size = Needed;
+  return Error == ERROR_INSUFFICIENT_BUFFER ? STATUS_BUFFER_OVERFLOW : W32Err(Error);
+}
+
+static NTSTATUS ReadPathSecurity(PCWSTR Path, PSECURITY_DESCRIPTOR Sd, SIZE_T *Size) {
+  HANDLE H = OpenUnderlying(Path, TRUE, READ_CONTROL, 0);
+  if (H == INVALID_HANDLE_VALUE)
+    return W32Err(GetLastError());
+  NTSTATUS R = ReadSecurity(H, Sd, Size);
+  CloseHandle(H);
+  return R;
+}
+
+static NTSTATUS ReadLowerSecurity(PCWSTR Path, PSECURITY_DESCRIPTOR Sd, SIZE_T *Size) {
+  return ReadPathSecurity(g_LowerHasAcls ? Path : g_UpperRoot, Sd, Size);
+}
+
+static NTSTATUS GetCopySecurity(PCWSTR Lower, SECURITY_DESCRIPTOR *Sd, PVOID *Backing) {
+  SIZE_T Size = 0;
+  NTSTATUS R = ReadLowerSecurity(Lower, NULL, &Size);
+  if (R != STATUS_BUFFER_OVERFLOW)
+    return R == STATUS_SUCCESS ? STATUS_INVALID_SECURITY_DESCR : R;
+  PSECURITY_DESCRIPTOR Original = malloc(Size);
+  if (!Original)
+    return STATUS_NO_MEMORY;
+  R = ReadLowerSecurity(Lower, Original, &Size);
+  if (NT_SUCCESS(R)) {
+    BOOL Present, Defaulted;
+    PACL Dacl;
+    PSID Owner, Group;
+    if (!InitializeSecurityDescriptor(Sd, SECURITY_DESCRIPTOR_REVISION) ||
+        !GetSecurityDescriptorOwner(Original, &Owner, &Defaulted) ||
+        !SetSecurityDescriptorOwner(Sd, Owner, FALSE) ||
+        !GetSecurityDescriptorGroup(Original, &Group, &Defaulted) ||
+        !SetSecurityDescriptorGroup(Sd, Group, FALSE) ||
+        !GetSecurityDescriptorDacl(Original, &Present, &Dacl, &Defaulted) ||
+        !SetSecurityDescriptorDacl(Sd, Present, Dacl, FALSE) ||
+        !SetSecurityDescriptorControl(Sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED))
+      R = W32Err(GetLastError());
+  }
+  if (NT_SUCCESS(R))
+    *Backing = Original;
+  else
+    free(Original);
+  return R;
+}
+
+static NTSTATUS CopyUpperDirectory(PCWSTR Lower, PCWSTR Upper) {
+  SECURITY_DESCRIPTOR Sd;
+  PVOID Backing;
+  NTSTATUS R = GetCopySecurity(Lower, &Sd, &Backing);
+  if (!NT_SUCCESS(R))
+    return R;
+  SECURITY_ATTRIBUTES Sa = {sizeof Sa, &Sd, FALSE};
+  BOOL Ok = CreateDirectoryW(Upper, &Sa);
+  DWORD Error = Ok ? ERROR_SUCCESS : GetLastError();
+  free(Backing);
+  return Error == ERROR_SUCCESS || Error == ERROR_ALREADY_EXISTS
+             ? STATUS_SUCCESS : W32Err(Error);
+}
+
+static BOOLEAN QueryPersistentAcls(PCWSTR Path, BOOLEAN *HasAcls) {
+  HANDLE H = OpenUnderlying(Path, TRUE, FILE_READ_ATTRIBUTES, 0);
+  if (H == INVALID_HANDLE_VALUE)
+    return FALSE;
+  DWORD Flags = 0;
+  BOOL Ok = GetVolumeInformationByHandleW(H, 0, 0, 0, 0, &Flags, 0, 0);
+  CloseHandle(H);
+  if (Ok)
+    *HasAcls = !!(Flags & FILE_PERSISTENT_ACLS);
+  return Ok;
+}
+
 static BOOLEAN IsLowerExists(PCWSTR Rel, PWSTR *Path) {
   PWSTR p = StrCat2(g_LowerRoot, Rel);
   if (p && GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES) {
@@ -313,16 +396,12 @@ static NTSTATUS EnsureUpperDir(PCWSTR Rel) {
     free(Upper);
     return STATUS_OBJECT_PATH_NOT_FOUND;
   }
-  if (!CreateDirectoryW(Upper, 0) && GetLastError() != ERROR_ALREADY_EXISTS) {
-    NTSTATUS R = W32Err(GetLastError());
-    free(Upper);
-    free(Lower);
-    return R;
-  }
-  CopyFileMeta(Lower, Upper);
+  NTSTATUS R = CopyUpperDirectory(Lower, Upper);
+  if (NT_SUCCESS(R))
+    CopyFileMeta(Lower, Upper);
   free(Upper);
   free(Lower);
-  return STATUS_SUCCESS;
+  return R;
 }
 
 /* 确保 upper 层存在指定路径的所有父目录 */
@@ -356,12 +435,20 @@ static NTSTATUS CopyFileRaw(PCWSTR Src, DWORD SrcAttr, PCWSTR Dst) {
       0, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, 0);
   if (Sh == INVALID_HANDLE_VALUE)
     return W32Err(GetLastError());
-  HANDLE Dh =
-      CreateFileW(Dst, GENERIC_WRITE | FILE_WRITE_ATTRIBUTES,
-                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
-                  CREATE_NEW, FILE_ATTRIBUTE_NORMAL, 0);
+  SECURITY_DESCRIPTOR Sd;
+  PVOID Backing;
+  R = GetCopySecurity(Src, &Sd, &Backing);
+  if (!NT_SUCCESS(R)) {
+    CloseHandle(Sh);
+    return R;
+  }
+  SECURITY_ATTRIBUTES Sa = {sizeof Sa, &Sd, FALSE};
+  HANDLE Dh = CreateFileW(Dst, GENERIC_WRITE | DELETE, OVL_SHARE, &Sa,
+                          CREATE_NEW, FILE_ATTRIBUTE_NORMAL, 0);
+  DWORD OpenError = Dh == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+  free(Backing);
   if (Dh == INVALID_HANDLE_VALUE) {
-    DWORD e = GetLastError();
+    DWORD e = OpenError;
     CloseHandle(Sh);
     if (e == ERROR_FILE_EXISTS || e == ERROR_ALREADY_EXISTS)
       return STATUS_SUCCESS; /* 竞争: 别人已复制 */
@@ -402,6 +489,10 @@ static NTSTATUS CopyFileRaw(PCWSTR Src, DWORD SrcAttr, PCWSTR Dst) {
       SetFileTime(Dh, &C, &A2, &W2);
   }
   free(Buf);
+  if (!NT_SUCCESS(R)) {
+    FILE_DISPOSITION_INFO Disposition = {TRUE};
+    SetFileInformationByHandle(Dh, FileDispositionInfo, &Disposition, sizeof Disposition);
+  }
   CloseHandle(Dh);
   CloseHandle(Sh);
   if (NT_SUCCESS(R)) {
@@ -418,10 +509,10 @@ static NTSTATUS CopyUpOne(PCWSTR Lower, PCWSTR Upper) {
   if (LowerAttr == INVALID_FILE_ATTRIBUTES)
     return W32Err(GetLastError());
   if (LowerAttr & FILE_ATTRIBUTE_DIRECTORY) {
-    if (!CreateDirectoryW(Upper, 0) && GetLastError() != ERROR_ALREADY_EXISTS)
-      return W32Err(GetLastError());
-    CopyFileMeta(Lower, Upper);
-    return STATUS_SUCCESS;
+    NTSTATUS R = CopyUpperDirectory(Lower, Upper);
+    if (NT_SUCCESS(R))
+      CopyFileMeta(Lower, Upper);
+    return R;
   }
   return CopyFileRaw(Lower, LowerAttr, Upper);
 }
@@ -501,7 +592,7 @@ static NTSTATUS EnsureUpperWritable(OVL_DESC *Desc) {
   R = CopyUpPath(Desc->LowerPath, Desc->UpperPath);
   if (!NT_SUCCESS(R))
     return R;
-  HANDLE Nh = OpenUnderlying(Desc->UpperPath, Desc->IsDirectory, TRUE, 0);
+  HANDLE Nh = OpenUnderlying(Desc->UpperPath, Desc->IsDirectory, Desc->GrantedAccess, 0);
   if (Nh == INVALID_HANDLE_VALUE)
     return W32Err(GetLastError());
   CloseHandle(Desc->Handle);
@@ -807,21 +898,91 @@ static NTSTATUS OvlCanDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   return STATUS_SUCCESS;
 }
 
-/* 获取文件的安全描述符和属性 (仅返回 NULL DACL) */
-static NTSTATUS OvlGetSecurityByName(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
-                                     PUINT32 PFileAttributes,
-                                     PSECURITY_DESCRIPTOR SecurityDescriptor,
-                                     SIZE_T *PSecurityDescriptorSize) {
+/* Read attributes from the same handle; a pathname attribute lookup can
+   require extra access at the backing filesystem. */
+static NTSTATUS QueryNamedSecurity(PCWSTR Path, BOOLEAN Lower,
+                                    PUINT32 Attributes, PSECURITY_DESCRIPTOR Sd,
+                                    SIZE_T *Size) {
+  BOOLEAN UseUpperPolicy = Lower && !g_LowerHasAcls;
+  HANDLE H = OpenUnderlying(Path, TRUE, Size && !UseUpperPolicy ? READ_CONTROL : 0, 0);
+  if (H == INVALID_HANDLE_VALUE)
+    return W32Err(GetLastError());
+  NTSTATUS R = STATUS_SUCCESS;
+  if (Attributes) {
+    BY_HANDLE_FILE_INFORMATION Info;
+    if (!GetFileInformationByHandle(H, &Info))
+      R = W32Err(GetLastError());
+    else
+      *Attributes = Info.dwFileAttributes & ~FILE_ATTRIBUTE_REPARSE_POINT;
+  }
+  if (NT_SUCCESS(R) && Size)
+    R = UseUpperPolicy ? ReadPathSecurity(g_UpperRoot, Sd, Size)
+                       : ReadSecurity(H, Sd, Size);
+  CloseHandle(H);
+  return R;
+}
+
+static NTSTATUS OvlGetSecurityByName(FSP_FILE_SYSTEM *Fs, PCWSTR Name,
+                                     PUINT32 Attributes, PSECURITY_DESCRIPTOR Sd,
+                                     SIZE_T *Size) {
   (void)Fs;
-  (void)SecurityDescriptor;
-  UINT32 Attr;
-  if (!MergedLookup(FileName, &Attr))
+  PWSTR Upper = StrCat2(g_UpperRoot, Name);
+  if (!Upper)
+    return STATUS_NO_MEMORY;
+  NTSTATUS R = QueryNamedSecurity(Upper, FALSE, Attributes, Sd, Size);
+  if (R != STATUS_OBJECT_NAME_NOT_FOUND && R != STATUS_OBJECT_PATH_NOT_FOUND) {
+    free(Upper);
+    return R;
+  }
+  /* A missing parent in one layer is not a missing parent in the overlay. */
+  PCWSTR Last = wcsrchr(Name, L'\\');
+  BOOLEAN UpperParentExists = FALSE;
+  if (Last) {
+    Upper[wcslen(g_UpperRoot) + (Last - Name)] = L'\0';
+    DWORD Attr = GetFileAttributesW(Upper);
+    UpperParentExists = Attr != INVALID_FILE_ATTRIBUTES && (Attr & FILE_ATTRIBUTE_DIRECTORY);
+  }
+  free(Upper);
+  PWSTR Marker = WhiteoutPathOf(Name);
+  if (!Marker)
+    return STATUS_NO_MEMORY;
+  DWORD MarkerAttr = GetFileAttributesW(Marker);
+  DWORD Error = MarkerAttr == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+  free(Marker);
+  if (Error == ERROR_SUCCESS)
     return STATUS_OBJECT_NAME_NOT_FOUND;
-  if (PFileAttributes)
-    *PFileAttributes = Attr;
-  if (PSecurityDescriptorSize)
-    *PSecurityDescriptorSize = 0;
-  return STATUS_SUCCESS;
+  if (!MissingPath(Error))
+    return W32Err(Error);
+  PWSTR Lower = StrCat2(g_LowerRoot, Name);
+  if (!Lower)
+    return STATUS_NO_MEMORY;
+  R = QueryNamedSecurity(Lower, TRUE, Attributes, Sd, Size);
+  free(Lower);
+  return R == STATUS_OBJECT_PATH_NOT_FOUND && UpperParentExists
+             ? STATUS_OBJECT_NAME_NOT_FOUND : R;
+}
+
+static NTSTATUS OvlGetSecurity(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
+                               PSECURITY_DESCRIPTOR Sd, SIZE_T *Size) {
+  (void)Fs;
+  OVL_DESC *Desc = FileContext;
+  return !Desc->UpperExists && !g_LowerHasAcls
+             ? ReadPathSecurity(g_UpperRoot, Sd, Size)
+             : ReadSecurity(Desc->Handle, Sd, Size);
+}
+
+static NTSTATUS OvlSetSecurity(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
+                               SECURITY_INFORMATION Info, PSECURITY_DESCRIPTOR Sd) {
+  (void)Fs;
+  if (Info & ~(OVL_SEC | PROTECTED_DACL_SECURITY_INFORMATION |
+               UNPROTECTED_DACL_SECURITY_INFORMATION))
+    return STATUS_NOT_SUPPORTED;
+  OVL_DESC *Desc = FileContext;
+  NTSTATUS R = EnsureUpperWritable(Desc);
+  if (!NT_SUCCESS(R))
+    return R;
+  return SetKernelObjectSecurity(Desc->Handle, Info, Sd)
+             ? STATUS_SUCCESS : W32Err(GetLastError());
 }
 
 /* 创建新文件或目录 */
@@ -832,8 +993,6 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
                           UINT64 AllocationSize, PVOID *PFileContext,
                           FSP_FSCTL_FILE_INFO *FileInfo) {
   (void)Fs;
-  (void)GrantedAccess;
-  (void)SecurityDescriptor;
   PWSTR Upper = StrCat2(g_UpperRoot, FileName);
   if (!Upper)
     return STATUS_NO_MEMORY;
@@ -853,36 +1012,20 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
     return R;
   }
 
-  HANDLE h;
-  if (IsDir) {
-    if (LowerExists) {
-      R = CreateWhiteoutsRecursive(FileName, Upper, Lower);
-      if (!NT_SUCCESS(R)) {
-        free(Upper);
-        free(Lower);
-        return R;
-      }
-    }
-    if (!CreateDirectoryW(Upper, 0)) {
-      R = W32Err(GetLastError());
-      free(Upper);
-      free(Lower);
-      return R;
-    }
-    if (FileAttributes)
-      SetFileAttributesW(Upper, FileAttributes);
-    h = OpenUnderlying(Upper, TRUE, TRUE, CreateOptions);
-  } else {
-    h = CreateFileW(Upper, GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
-                    CREATE_NEW,
-                    FileAttributes ? FileAttributes : FILE_ATTRIBUTE_NORMAL, 0);
-    if (h != INVALID_HANDLE_VALUE && AllocationSize) {
-      FILE_ALLOCATION_INFO AllocInfo;
-      AllocInfo.AllocationSize.QuadPart = (LONGLONG)AllocationSize;
-      SetFileInformationByHandle(h, FileAllocationInfo, &AllocInfo,
-                                 sizeof(AllocInfo));
-    }
+  SECURITY_ATTRIBUTES Sa = {sizeof Sa, SecurityDescriptor, FALSE};
+  DWORD Flags = FileAttributes ? FileAttributes : FILE_ATTRIBUTE_NORMAL;
+  if (IsDir)
+    Flags = (Flags & ~FILE_ATTRIBUTE_NORMAL) | FILE_ATTRIBUTE_DIRECTORY |
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_POSIX_SEMANTICS;
+  if (CreateOptions & FILE_WRITE_THROUGH)
+    Flags |= FILE_FLAG_WRITE_THROUGH;
+  if (!(GrantedAccess & SYNCHRONIZE))
+    Flags |= FILE_FLAG_OVERLAPPED;
+  HANDLE h = CreateFileW(Upper, GrantedAccess, OVL_SHARE, &Sa, CREATE_NEW, Flags, 0);
+  if (h != INVALID_HANDLE_VALUE && !IsDir && AllocationSize) {
+    FILE_ALLOCATION_INFO AllocInfo;
+    AllocInfo.AllocationSize.QuadPart = (LONGLONG)AllocationSize;
+    SetFileInformationByHandle(h, FileAllocationInfo, &AllocInfo, sizeof AllocInfo);
   }
   if (h == INVALID_HANDLE_VALUE) {
     R = W32Err(GetLastError());
@@ -905,6 +1048,7 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
     return R;
   }
 
+  d->GrantedAccess = GrantedAccess;
   *PFileContext = d;
   return STATUS_SUCCESS;
 }
@@ -916,27 +1060,26 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   (void)Fs;
   BOOLEAN Writable =
       (GrantedAccess & (FILE_WRITE_DATA | FILE_APPEND_DATA |
-                        FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA)) != 0;
+                        FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | WRITE_DAC | WRITE_OWNER)) != 0;
   PWSTR Upper = StrCat2(g_UpperRoot, FileName);
   if (!Upper)
     return STATUS_NO_MEMORY;
 
-  DWORD UpperAttr = GetFileAttributesW(Upper);
-  BOOLEAN UpperExists = UpperAttr != INVALID_FILE_ATTRIBUTES;
+  HANDLE h = OpenUnderlying(Upper, TRUE, GrantedAccess, CreateOptions);
+  BOOLEAN UpperExists = h != INVALID_HANDLE_VALUE;
+  if (!UpperExists) {
+    DWORD Error = GetLastError();
+    if (!MissingPath(Error)) {
+      free(Upper);
+      return W32Err(Error);
+    }
+  }
   PWSTR Lower = 0;
   BOOLEAN LowerExists = FALSE;
-  HANDLE h = INVALID_HANDLE_VALUE;
   BOOLEAN Copied = FALSE;
   NTSTATUS R;
 
   if (UpperExists) {
-    h = OpenUnderlying(Upper, (UpperAttr & FILE_ATTRIBUTE_DIRECTORY) != 0,
-                       Writable, CreateOptions);
-    if (h == INVALID_HANDLE_VALUE) {
-      R = W32Err(GetLastError());
-      free(Upper);
-      return R;
-    }
     LowerExists = IsLowerExists(FileName, &Lower);
   } else {
     if (WhiteoutExistsAt(FileName)) {
@@ -967,7 +1110,7 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
         free(Lower);
         return R;
       }
-      h = OpenUnderlying(Upper, IsDir, TRUE, CreateOptions);
+      h = OpenUnderlying(Upper, IsDir, GrantedAccess, CreateOptions);
       if (h == INVALID_HANDLE_VALUE) {
         R = W32Err(GetLastError());
         free(Upper);
@@ -978,7 +1121,7 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
       Copied = TRUE;
     } else {
       /* 只读打开 => 直接透传 lower 层句柄, 零拷贝 */
-      h = OpenUnderlying(Lower, IsDir, FALSE, CreateOptions);
+      h = OpenUnderlying(Lower, IsDir, GrantedAccess, CreateOptions);
       if (h == INVALID_HANDLE_VALUE) {
         R = W32Err(GetLastError());
         free(Upper);
@@ -1006,6 +1149,7 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
     return R;
   }
 
+  d->GrantedAccess = GrantedAccess;
   *PFileContext = d;
   return STATUS_SUCCESS;
 }
@@ -1020,28 +1164,13 @@ static NTSTATUS OvlOverwrite(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   OVL_DESC *Desc = FileContext;
   NTSTATUS R;
 
-  if (!Desc->UpperExists) {
-    /* 覆盖 lower-only 文件: 无需复制旧数据, 直接在 upper 建空文件 */
-    R = EnsureUpperParents(Desc->RelName);
-    if (!NT_SUCCESS(R))
-      return R;
-    HANDLE h =
-        CreateFileW(Desc->UpperPath, GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
-                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
-    if (h == INVALID_HANDLE_VALUE)
-      return W32Err(GetLastError());
-    CloseHandle(Desc->Handle);
-    Desc->Handle = h;
-    Desc->UpperExists = TRUE;
-    RemoveWhiteout(Desc->RelName);
-  } else {
-    FILE_END_OF_FILE_INFO EofInfo;
-    EofInfo.EndOfFile.QuadPart = 0;
-    if (!SetFileInformationByHandle(Desc->Handle, FileEndOfFileInfo, &EofInfo,
-                                    sizeof(EofInfo)))
-      return W32Err(GetLastError());
-  }
+  R = EnsureUpperWritable(Desc);
+  if (!NT_SUCCESS(R))
+    return R;
+  FILE_END_OF_FILE_INFO EofInfo;
+  EofInfo.EndOfFile.QuadPart = 0;
+  if (!SetFileInformationByHandle(Desc->Handle, FileEndOfFileInfo, &EofInfo, sizeof EofInfo))
+    return W32Err(GetLastError());
 
   if (AllocationSize) {
     FILE_ALLOCATION_INFO AllocInfo;
@@ -1123,21 +1252,35 @@ static VOID OvlClose(FSP_FILE_SYSTEM *Fs, PVOID FileContext) {
   FreeDesc(FileContext);
 }
 
+/* Requests with no SYNCHRONIZE use an overlapped handle and their own event. */
+static NTSTATUS TransferData(OVL_DESC *Desc, BOOLEAN Write, PVOID Buffer,
+                             UINT64 Offset, ULONG Length, PULONG Transferred) {
+  OVERLAPPED Ov = {0};
+  Ov.Offset = (DWORD)Offset;
+  Ov.OffsetHigh = (DWORD)(Offset >> 32);
+  if (!(Desc->GrantedAccess & SYNCHRONIZE)) {
+    Ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!Ov.hEvent)
+      return W32Err(GetLastError());
+  }
+  BOOL Ok = Write ? WriteFile(Desc->Handle, Buffer, Length, Transferred, &Ov)
+                  : ReadFile(Desc->Handle, Buffer, Length, Transferred, &Ov);
+  DWORD Error = Ok ? ERROR_SUCCESS : GetLastError();
+  if (Error == ERROR_IO_PENDING) {
+    Ok = GetOverlappedResult(Desc->Handle, &Ov, Transferred, TRUE);
+    Error = Ok ? ERROR_SUCCESS : GetLastError();
+  }
+  if (Ov.hEvent)
+    CloseHandle(Ov.hEvent);
+  return W32Err(Error);
+}
+
 /* 读取文件数据 */
 static NTSTATUS OvlRead(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PVOID Buffer,
                         UINT64 Offset, ULONG Length, PULONG PBytesTransferred) {
   (void)Fs;
   OVL_DESC *Desc = FileContext;
-  OVERLAPPED Ov = {0};
-  Ov.Offset = (DWORD)Offset;
-  Ov.OffsetHigh = (DWORD)(Offset >> 32);
-  if (!ReadFile(Desc->Handle, Buffer, Length, PBytesTransferred, &Ov)) {
-    DWORD e = GetLastError();
-    if (e == ERROR_HANDLE_EOF)
-      return STATUS_END_OF_FILE;
-    return W32Err(e);
-  }
-  return STATUS_SUCCESS;
+  return TransferData(Desc, FALSE, Buffer, Offset, Length, PBytesTransferred);
 }
 
 /* 写入文件数据 */
@@ -1166,12 +1309,9 @@ static NTSTATUS OvlWrite(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PVOID Buffer,
       Length = (ULONG)((UINT64)fs.QuadPart - Offset);
   }
 
-  OVERLAPPED Ov;
-  memset(&Ov, 0, sizeof Ov);
-  Ov.Offset = (DWORD)Offset;
-  Ov.OffsetHigh = (DWORD)(Offset >> 32);
-  if (!WriteFile(Desc->Handle, Buffer, Length, PBytesTransferred, &Ov))
-    return W32Err(GetLastError());
+  NTSTATUS R = TransferData(Desc, TRUE, Buffer, Offset, Length, PBytesTransferred);
+  if (!NT_SUCCESS(R))
+    return R;
   return GetFileInfoFromHandle(Desc->Handle, FileInfo);
 }
 
@@ -1367,6 +1507,7 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     return STATUS_NO_MEMORY;
   }
 
+  BOOLEAN HandleIsUpper = Desc->UpperExists;
   /* 先把 Lower 中混合的文件全部递归 Copy-Up 到 Upper，避免 Rename 时丢失 */
   if (Desc->LowerExists && !(Desc->UpperExists && !Desc->IsDirectory)) {
     R = EnsureUpperRecursive(Desc->RelName);
@@ -1406,10 +1547,13 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   else if (Desc->IsDirectory)
     CreateWhiteoutsRecursive(Desc->RelName, Desc->UpperPath, Desc->LowerPath);
 
-  CloseHandle(Desc->Handle);
-  Desc->Handle = OpenUnderlying(NewUpper, Desc->IsDirectory, TRUE, 0);
-  if (Desc->Handle == INVALID_HANDLE_VALUE)
-    return W32Err(GetLastError());
+  if (!HandleIsUpper) {
+    HANDLE H = OpenUnderlying(NewUpper, Desc->IsDirectory, Desc->GrantedAccess, 0);
+    if (H == INVALID_HANDLE_VALUE)
+      return W32Err(GetLastError());
+    CloseHandle(Desc->Handle);
+    Desc->Handle = H;
+  }
   return STATUS_SUCCESS;
 }
 
@@ -1677,6 +1821,13 @@ int wmain(int argc, wchar_t **argv) {
     return 1;
   }
 
+  BOOLEAN UpperHasAcls = FALSE;
+  if (!QueryPersistentAcls(g_UpperRoot, &UpperHasAcls) || !UpperHasAcls ||
+      !QueryPersistentAcls(g_LowerRoot, &g_LowerHasAcls)) {
+    fprintf(stderr, "Unable to determine volume ACL support, or upper lacks ACL support\n");
+    return 1;
+  }
+
   InitializeCriticalSection(&g_CopyUpCs);
   g_StopEvent = CreateEventW(0, TRUE, FALSE, 0);
 
@@ -1694,7 +1845,7 @@ int wmain(int argc, wchar_t **argv) {
   Vp.CaseSensitiveSearch = 0;
   Vp.CasePreservedNames = 1;
   Vp.UnicodeOnDisk = 1;
-  Vp.PersistentAcls = 0; /* 不做 ACL */
+  Vp.PersistentAcls = 1;
   Vp.ReparsePoints = 0;
   Vp.ReparsePointsAccessCheck = 0;
   Vp.NamedStreams = 0;
@@ -1717,6 +1868,8 @@ int wmain(int argc, wchar_t **argv) {
   Iface.GetVolumeInfo = OvlGetVolumeInfo;
   Iface.SetVolumeLabel = OvlSetVolumeLabel;
   Iface.GetSecurityByName = OvlGetSecurityByName;
+  Iface.GetSecurity = OvlGetSecurity;
+  Iface.SetSecurity = OvlSetSecurity;
   Iface.Create = OvlCreate;
   Iface.Open = OvlOpen;
   Iface.Overwrite = OvlOverwrite;

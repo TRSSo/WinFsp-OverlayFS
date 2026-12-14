@@ -63,7 +63,7 @@ jobs:
     - name: Build OverlayFS
       run: |
         $OUTPUT_NAME = "ovlfs-$($env:GITHUB_REF_NAME.Replace('/', '-')).exe"
-        cl /utf-8 /O2 /W3 /I "${env:ProgramFiles(x86)}\WinFsp\inc" ovlfs.c /link /LIBPATH:"${env:ProgramFiles(x86)}\WinFsp\lib" winfsp-x64.lib "/OUT:$OUTPUT_NAME"
+        cl /utf-8 /O2 /W3 /I "${env:ProgramFiles(x86)}\WinFsp\inc" ovlfs.c /link /LIBPATH:"${env:ProgramFiles(x86)}\WinFsp\lib" winfsp-x64.lib advapi32.lib "/OUT:$OUTPUT_NAME"
         if (($LASTEXITCODE -ne 0) -or (-not (Test-Path $OUTPUT_NAME))) {
           throw "Build failed with exit code $LASTEXITCODE"
         }
@@ -132,7 +132,6 @@ jobs:
           # Run from subdirectories on the isolated O: test volume. Isolate cases
           # because upstream aborts on assertion errors without cleaning up.
           $failures = @()
-          # getfileattr_test requires per-file ACLs; OverlayFS uses a NULL DACL.
           $cases = @(
             'create_test'
             'rdwr_cached_test'
@@ -140,6 +139,7 @@ jobs:
             'rename_test'
             'create_curdir_test'
             'getfileinfo_test'
+            'getfileattr_test'
             'delete_test'
             'rdwr_cached_append_test'
             'rdwr_writethru_test'
@@ -156,8 +156,72 @@ jobs:
             if ($test.ExitCode -eq 0 -and ($output -join "\n") -match "(?m)^\s*$name\.{2,}\s+OK\b") {
               continue
             }
+            # WinFsp v2.2B4 stock passthrough reproduces only this failure:
+            # the backing descriptor excludes READ_CONTROL. Keep every other
+            # assertion (and missing test execution) a hard failure.
+            if ($name -eq 'getfileattr_test' -and $test.ExitCode -ne 0 -and
+                ($output -join "\n") -match 'info-test\.c:94:getfileattr_dotest \(err=c0000022:5\)') {
+              Write-Host '::warning::Known WinFsp passthrough boundary: getfileattr_test delete without backing READ_CONTROL'
+              continue
+            }
             $failures += "$name ($($test.ExitCode))"
           }
+          # Test copy-up and SetSecurity separately; neither may change lower.
+          $aclFile = 'acl-copy.txt'
+          $lowerAclFile = Join-Path $lower $aclFile
+          $upperAclFile = Join-Path $upper $aclFile
+          $mountedAclFile = Join-Path $mount $aclFile
+          Set-Content -LiteralPath $lowerAclFile -Value 'lower'
+          $guests = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-546')
+          $rights = [Security.AccessControl.FileSystemRights]::Delete
+          $deny = [Security.AccessControl.FileSystemAccessRule]::new($guests, $rights, 'Deny')
+          $sd = Get-Acl -LiteralPath $lowerAclFile
+          $sd.SetAccessRule($deny)
+          Set-Acl -LiteralPath $lowerAclFile -AclObject $sd
+          $originalSddl = (Get-Acl -LiteralPath $lowerAclFile).Sddl
+          [IO.File]::AppendAllText($mountedAclFile, 'upper')
+          $upperSd = Get-Acl -LiteralPath $upperAclFile
+          $rules = $upperSd.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+          if (-not ($rules | Where-Object {
+            $_.IdentityReference.Value -eq $guests.Value -and
+            $_.AccessControlType -eq 'Deny' -and ($_.FileSystemRights -band $rights)
+          })) { throw 'Copy-up dropped the lower DACL deny rule' }
+
+          $mounted = [IO.FileInfo]::new($mountedAclFile)
+          $sd = [IO.FileSystemAclExtensions]::GetAccessControl($mounted, 'Access')
+          $sd.RemoveAccessRuleSpecific($deny)
+          [IO.FileSystemAclExtensions]::SetAccessControl($mounted, $sd)
+          if ((Get-Acl -LiteralPath $lowerAclFile).Sddl -ne $originalSddl -or
+              (Get-Acl -LiteralPath $upperAclFile).Sddl -eq $upperSd.Sddl) {
+            throw 'SetSecurity did not update only the upper file'
+          }
+          Write-Host 'ACL copy-up and upper-only SetSecurity passed'
+
+          # A restrictive DACL with READ_CONTROL still visible to the backing
+          # process must allow DELETE without granting file-data reads.
+          $restrictedName = 'acl-delete-only.txt'
+          $restrictedUpper = Join-Path $upper $restrictedName
+          $restrictedMount = Join-Path $mount $restrictedName
+          Set-Content -LiteralPath $restrictedUpper -Value 'restricted'
+          $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $restrictedSd = [Security.AccessControl.FileSecurity]::new()
+          $restrictedSd.SetSecurityDescriptorSddlForm("D:P(A;;0x00130000;;;$sid)", 'Access')
+          [IO.FileSystemAclExtensions]::SetAccessControl([IO.FileInfo]::new($restrictedUpper), $restrictedSd)
+          $denied = $false
+          try {
+            $handle = [IO.File]::OpenRead($restrictedMount)
+            $handle.Dispose()
+          }
+          catch {
+            if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw }
+            $denied = $true
+          }
+          if (-not $denied) { throw 'DACL unexpectedly allowed file-data reads' }
+          [IO.File]::Delete($restrictedMount)
+          if (Get-ChildItem -LiteralPath $upper -Name | Where-Object { $_ -eq $restrictedName }) {
+            throw 'DACL allowed DELETE, but the upper file was not deleted'
+          }
+          Write-Host 'Restricted DACL denies data reads and permits deletion with READ_CONTROL'
           if ($failures.Count) { throw "WinFsp external tests failed: $($failures -join ', ')" }
         }
         finally {

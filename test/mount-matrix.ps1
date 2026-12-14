@@ -1,0 +1,233 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)] [string] $OverlayPath,
+    [string] $WinFspVersion = $env:WINFSP_VER,
+    [string] $WinFspArchive = $env:WINFSP_TESTS_NAME,
+    [string] $WinFspSha256 = $env:WINFSP_TESTS_SHA256,
+    [string] $DwarfsVersion = $env:DWARFS_VER,
+    [string] $DwarfsArchive = $env:DWARFS_NAME,
+    [string] $DwarfsSha256 = $env:DWARFS_SHA256
+)
+
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'overlayfs.ps1')
+if (!$WinFspVersion -or !$WinFspArchive -or !$WinFspSha256 -or
+    !$DwarfsVersion -or !$DwarfsArchive -or !$DwarfsSha256) {
+    throw 'The pinned WinFsp test and DwarFS release inputs are required'
+}
+$overlayExe = (Resolve-Path -LiteralPath $OverlayPath).Path
+$root = Join-Path $env:RUNNER_TEMP ("overlay matrix " + [guid]::NewGuid())
+$sdk = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'WinFsp'
+$bin = Join-Path $sdk 'bin'
+$seed = Join-Path $root 'seed'
+$null = [IO.Directory]::CreateDirectory($seed)
+
+function Get-PinnedFile([string] $Url, [string] $Path, [string] $Sha256) {
+    Invoke-WebRequest -Uri $Url -OutFile $Path
+    if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Sha256) {
+        throw "SHA256 mismatch: $Url"
+    }
+}
+
+function Start-Filesystem([string] $Exe, [string[]] $Arguments) {
+    $info = [Diagnostics.ProcessStartInfo]::new($Exe)
+    $info.UseShellExecute = $false
+    $info.WorkingDirectory = $root
+    foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
+    [Diagnostics.Process]::Start($info)
+}
+
+function Wait-Path([string] $Path, $Process, [switch] $Unmounted) {
+    $deadline = (Get-Date).AddSeconds(15)
+    while ([IO.File]::Exists($Path) -eq $Unmounted.IsPresent) {
+        if (!$Unmounted -and $Process.HasExited) { throw "Mount process exited $($Process.ExitCode): $Path" }
+        if ((Get-Date) -ge $deadline) { throw "Mount state did not change: $Path (unmount=$Unmounted)" }
+        Start-Sleep -Milliseconds 150
+    }
+}
+
+function Stop-Filesystem($Process) {
+    if (!$Process) { return }
+    try {
+        if (!$Process.HasExited) {
+            $Process.Kill($true)
+            if (!$Process.WaitForExit(5000)) { throw 'Filesystem process did not exit' }
+        }
+    } finally {
+        $Process.Dispose()
+    }
+}
+
+function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
+                          [switch] $FreshOnly, [switch] $DeniedOnly, [switch] $NtfsFixtures) {
+    $phases = if ($DeniedOnly) { @('denied') } elseif ($FreshOnly) { @('fresh') } else { @('write', 'remount') }
+    $errors = [Collections.Generic.List[string]]::new()
+    foreach ($phase in $phases) {
+        # Each full case starts on O: so the official suite queries the overlay
+        # volume rather than the host drive. Then remount the same upper by directory.
+        $runSuite = $phase -eq 'write'
+        $mountPoint = "$Label-mount"
+        $mount = Join-Path $root $mountPoint
+        if ($runSuite) {
+            $mountPoint = 'O:'
+            $mount = 'O:\'
+            if ([IO.DriveInfo]::GetDrives().Name -contains $mount) { throw 'Test drive O: is already occupied' }
+        }
+        $visible = [IO.Path]::Combine($mount, 'config.txt')
+        $overlay = Start-Filesystem $overlayExe @('-l', $Lower, '-u', $Upper, '-m', $mountPoint)
+        try {
+            Wait-Path $visible $overlay
+            Test-OverlayState $mount $Upper $Lower $phase
+            Write-Host "PASS $Label / $phase (lower preserved)"
+            if ($runSuite) {
+                Write-Host "=== Official WinFsp suite: $Label ==="
+                $work = Join-Path $root "$Label-suite"
+                $null = [IO.Directory]::CreateDirectory($work)
+                & (Join-Path $PSScriptRoot 'winfsp-tests.ps1') -Mount $mount -WorkDir $work -TestExe $winfspTestExe
+                if ($NtfsFixtures) { Test-NtfsFixtures $mount $Upper $Lower }
+            }
+        } catch {
+            $errors.Add(('{0}: {1}' -f $phase, $_.Exception.GetBaseException().Message))
+        } finally {
+            Stop-Filesystem $overlay
+        }
+        Wait-Path $visible $null -Unmounted
+    }
+    if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
+}
+
+try {
+    $fs = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($seed)).DriveFormat
+    if ($fs -ne 'NTFS') { throw "Expected NTFS runner backing volume, got $fs" }
+    [IO.File]::WriteAllText((Join-Path $seed 'config.txt'), 'seed')
+    [IO.File]::WriteAllText((Join-Path $seed 'remove-me.txt'), 'lower')
+
+    $winfspZip = Join-Path $root $WinFspArchive
+    $winfspSuite = Join-Path $root 'winfsp-suite'
+    Get-PinnedFile "https://github.com/winfsp/winfsp/releases/download/$WinFspVersion/$WinFspArchive" $winfspZip $WinFspSha256
+    Expand-Archive -LiteralPath $winfspZip -DestinationPath $winfspSuite
+    $winfspTestExe = Join-Path $winfspSuite 'winfsp-tests-x64.exe'
+
+    $archive = Join-Path $root $DwarfsArchive
+    Get-PinnedFile "https://github.com/mhx/dwarfs/releases/download/$DwarfsVersion/$DwarfsArchive" $archive $DwarfsSha256
+    $env:PATH = "$bin;$env:PATH"
+    $dwarfsTools = Join-Path $root 'dwarfs-tools'
+    & 7z x $archive "-o$dwarfsTools" -y
+    if ($LASTEXITCODE -ne 0) { throw "DwarFS archive extraction failed: $LASTEXITCODE" }
+    $dwarfsExe = @(Get-ChildItem -LiteralPath $dwarfsTools -Recurse -File -Filter 'dwarfs.exe')
+    $mkdwarfsExe = @(Get-ChildItem -LiteralPath $dwarfsTools -Recurse -File -Filter 'mkdwarfs.exe')
+    if ($dwarfsExe.Count -ne 1 -or $mkdwarfsExe.Count -ne 1) {
+        throw 'Expected one dwarfs.exe and one mkdwarfs.exe in the pinned archive'
+    }
+
+    $ntfsUpper = Join-Path $root 'ntfs-upper'
+    $dwarfsUpper = Join-Path $root 'dwarfs-ntfs-upper'
+    $null = [IO.Directory]::CreateDirectory($ntfsUpper)
+    $null = [IO.Directory]::CreateDirectory($dwarfsUpper)
+    $ntfsLower = Join-Path $root 'ntfs-lower'
+    Copy-Item -LiteralPath $seed -Destination $ntfsLower -Recurse
+    $failures = [Collections.Generic.List[string]]::new()
+    try { Invoke-LayerCase $ntfsLower $ntfsUpper 'ntfs-ntfs' -NtfsFixtures }
+    catch { $failures.Add("NTFS / NTFS: $($_.Exception.GetBaseException().Message)") }
+
+    # The Windows mkdwarfs default owner can map to no usable Windows SID.
+    # Preserve this restrictive case separately; never loosen the runtime ACL.
+    $restrictiveImage = Join-Path $root 'restrictive.dwarfs'
+    & $mkdwarfsExe[0].FullName -i $seed -o $restrictiveImage
+    if ($LASTEXITCODE -ne 0) { throw 'Could not pack restrictive DwarFS fixture' }
+    $restrictiveHash = (Get-FileHash -LiteralPath $restrictiveImage).Hash
+    $restrictiveMount = Join-Path $root 'restrictive-lower'
+    $restrictiveUpper = Join-Path $root 'restrictive-upper'
+    $null = [IO.Directory]::CreateDirectory($restrictiveUpper)
+    $dwarfs = Start-Filesystem $dwarfsExe[0].FullName @($restrictiveImage, 'restrictive-lower')
+    try {
+        Wait-Path (Join-Path $restrictiveMount 'config.txt') $dwarfs
+        Invoke-LayerCase $restrictiveMount $restrictiveUpper 'dwarfs-restrictive-ntfs' -DeniedOnly
+    } finally {
+        Stop-Filesystem $dwarfs
+    }
+    Wait-Path (Join-Path $restrictiveMount 'config.txt') $null -Unmounted
+    if ((Get-FileHash -LiteralPath $restrictiveImage).Hash -ne $restrictiveHash) { throw 'Restrictive DwarFS image changed' }
+
+    # Build the writable test case with the runner's enabled admin group as owner.
+    # Only this fixture's owner write bit is set, not permissions for everyone.
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class MatrixWinFsp {
+    [DllImport("winfsp-x64.dll", ExactSpelling = true)]
+    public static extern int FspPosixMapSidToUid(IntPtr sid, out uint uid);
+}
+'@
+    function Convert-SidToUid([Security.Principal.SecurityIdentifier] $Sid) {
+        $bytes = [byte[]]::new($Sid.BinaryLength)
+        $Sid.GetBinaryForm($bytes, 0)
+        $pin = [Runtime.InteropServices.GCHandle]::Alloc($bytes, 'Pinned')
+        try {
+            [uint32] $id = 0
+            $status = [MatrixWinFsp]::FspPosixMapSidToUid($pin.AddrOfPinnedObject(), [ref] $id)
+            if ($status -ne 0) { throw "WinFsp SID mapping failed: $status" }
+            $id
+        } finally {
+            $pin.Free()
+        }
+    }
+    # DwarFS stores 16-bit IDs; domain-account UIDs can be larger.
+    # Use the enabled Administrators SID of this elevated CI runner.
+    $admins = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        if (![Security.Principal.WindowsPrincipal]::new($identity).IsInRole($admins)) {
+            throw 'The fixture owner requires an elevated Windows CI runner'
+        }
+        $owner = Convert-SidToUid $admins
+        if ($owner -gt [uint16]::MaxValue) { throw "Fixture owner ID is out of range: $owner" }
+        $group = $owner
+    } finally {
+        $identity.Dispose()
+    }
+
+    $image = Join-Path $root 'fixture.dwarfs'
+    & $mkdwarfsExe[0].FullName -i $seed -o $image "--set-owner=$owner" "--set-group=$group" '--chmod=u+w'
+    if ($LASTEXITCODE -ne 0) { throw 'mkdwarfs failed' }
+    $hash = (Get-FileHash -LiteralPath $image).Hash
+    $dwarfsMount = Join-Path $root 'dwarfs-lower'
+    $dwarfsReady = Join-Path $dwarfsMount 'config.txt'
+    $dwarfs = Start-Filesystem $dwarfsExe[0].FullName @($image, 'dwarfs-lower')
+    try {
+        Wait-Path $dwarfsReady $dwarfs
+        Assert-Pristine $dwarfsMount
+        try { Invoke-LayerCase $dwarfsMount $dwarfsUpper 'dwarfs-ntfs' }
+        catch { $failures.Add("DwarFS / NTFS: $($_.Exception.GetBaseException().Message)") }
+
+        $memUpper = Join-Path $root 'memfs-upper'
+        $memReady = Join-Path $memUpper '.ready'
+        foreach ($session in @('live', 'restarted')) {
+            $memfs = Start-Filesystem (Join-Path $bin 'memfs-x64.exe') @('-m', 'memfs-upper')
+            try {
+                $deadline = (Get-Date).AddSeconds(15)
+                while (![IO.Directory]::Exists($memUpper)) {
+                    if ($memfs.HasExited -or (Get-Date) -ge $deadline) { throw "MemFS mount failed: $session" }
+                    Start-Sleep -Milliseconds 150
+                }
+                if ([IO.File]::Exists((Join-Path $memUpper 'config.txt'))) { throw 'MemFS retained data after restart' }
+                [IO.File]::WriteAllText($memReady, 'ready')
+                Invoke-LayerCase $dwarfsMount $memUpper "dwarfs-memfs-$session" -FreshOnly:($session -eq 'restarted')
+            } catch {
+                $failures.Add("DwarFS / MemFS (${session}): $($_.Exception.GetBaseException().Message)")
+            } finally {
+                Stop-Filesystem $memfs
+            }
+            Wait-Path $memReady $null -Unmounted
+        }
+    } finally {
+        Stop-Filesystem $dwarfs
+    }
+    Wait-Path $dwarfsReady $null -Unmounted
+    if ((Get-FileHash -LiteralPath $image).Hash -ne $hash) { throw 'DwarFS image changed' }
+    Assert-Pristine $seed
+    if ($failures.Count) { throw "Mount matrix failures:`n$($failures -join [Environment]::NewLine)" }
+} finally {
+    Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+}

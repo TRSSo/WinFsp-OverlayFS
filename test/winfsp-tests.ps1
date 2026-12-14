@@ -2,21 +2,10 @@
 param(
     [Parameter(Mandatory)] [string] $Mount,
     [Parameter(Mandatory)] [string] $WorkDir,
-    [Parameter(Mandatory)] [string] $Version,
-    [Parameter(Mandatory)] [string] $ArchiveName,
-    [Parameter(Mandatory)] [string] $Sha256
+    [Parameter(Mandatory)] [string] $TestExe
 )
 
 $ErrorActionPreference = 'Stop'
-$archive = Join-Path $WorkDir $ArchiveName
-$suite = Join-Path $WorkDir 'suite'
-
-Invoke-WebRequest -Uri "https://github.com/winfsp/winfsp/releases/download/$Version/$ArchiveName" -OutFile $archive
-if ((Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $Sha256) {
-  throw 'WinFsp test archive SHA256 mismatch'
-}
-Expand-Archive -LiteralPath $archive -DestinationPath $suite
-$testExe = Join-Path $suite 'winfsp-tests-x64.exe'
 
 # Batch the normal suite. Isolate the known failures because the
 # test executable stops on the first failing assertion.

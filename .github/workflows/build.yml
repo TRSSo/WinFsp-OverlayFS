@@ -78,7 +78,7 @@ jobs:
     - name: Run Windows filesystem tests
       shell: pwsh
       timeout-minutes: 8
-      run: ./test/overlayfs.ps1 -OverlayPath $env:OUTPUT_NAME
+      run: ./test/mount-matrix.ps1 -OverlayPath $env:OUTPUT_NAME
 
     - name: Upload artifact
       uses: actions/upload-artifact@v7

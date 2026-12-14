@@ -1061,22 +1061,57 @@ static NTSTATUS OvlOverwrite(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   return GetFileInfoFromHandle(Desc->Handle, FileInfo);
 }
 
+/* 删除空 upper 目录。只清理 whiteout，绝不递归删除用户文件。 */
+static BOOLEAN RemoveEmptyUpperDirectory(PCWSTR DirPath) {
+  PWSTR Pattern = StrCat2(DirPath, L"\\*");
+  if (!Pattern)
+    return FALSE;
+  WIN32_FIND_DATAW Data;
+  HANDLE Find = FindFirstFileExW(Pattern, FindExInfoBasic, &Data,
+                                  FindExSearchNameMatch, 0, 0);
+  free(Pattern);
+  if (Find != INVALID_HANDLE_VALUE) {
+    BOOLEAN Ok = TRUE;
+    do {
+      if ((Data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+          wcsncmp(Data.cFileName, WHITEOUT_PREFIX, WHITEOUT_PREFIX_LEN) != 0)
+        continue;
+      PWSTR Path = StrCat3(DirPath, L"\\", Data.cFileName);
+      if (!Path) {
+        Ok = FALSE;
+        break;
+      }
+      Ok = DeleteFileW(Path) || GetLastError() == ERROR_FILE_NOT_FOUND;
+      free(Path);
+      if (!Ok)
+        break;
+    } while (FindNextFileW(Find, &Data));
+    FindClose(Find);
+    if (!Ok)
+      return FALSE;
+  } else if (GetLastError() != ERROR_FILE_NOT_FOUND) {
+    return FALSE;
+  }
+  return RemoveDirectoryW(DirPath);
+}
+
 /* 清理文件上下文 (处理删除操作、whiteout 创建及底层 NTFS 维护) */
 static VOID OvlCleanup(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName,
                        ULONG Flags) {
-  (void)Fs;
-  (void)FileName;
   OVL_DESC *Desc = FileContext;
   if (!(Flags & FspCleanupDelete))
     return; /* 时间/归档位等由底层 NTFS 自行维护 */
 
-  if (Desc->UpperExists) {
-    if (Desc->IsDirectory)
-      PurgeWhiteoutsRecursive(Desc->UpperPath, TRUE);
-    else {
-      SetFileAttributesW(Desc->UpperPath, FILE_ATTRIBUTE_NORMAL);
-      DeleteFileW(Desc->UpperPath);
-    }
+  if (Desc->IsDirectory) {
+    /* DELETE_ON_CLOSE may reach Cleanup without passing through CanDelete. */
+    if (!NT_SUCCESS(OvlCanDelete(Fs, FileContext, FileName)))
+      return;
+    if (Desc->UpperExists && !RemoveEmptyUpperDirectory(Desc->UpperPath))
+      return;
+  } else if (Desc->UpperExists) {
+    SetFileAttributesW(Desc->UpperPath, FILE_ATTRIBUTE_NORMAL);
+    if (!DeleteFileW(Desc->UpperPath))
+      return;
   }
   if (Desc->LowerExists)
     MakeWhiteout(Desc->RelName);
@@ -1314,9 +1349,9 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
 
   UINT32 TAttr;
   if (MergedLookup(NewFileName, &TAttr)) {
-    if (Desc->IsDirectory || !ReplaceIfExists)
+    if (!ReplaceIfExists)
       return STATUS_OBJECT_NAME_COLLISION;
-    else if (TAttr & FILE_ATTRIBUTE_DIRECTORY)
+    if (Desc->IsDirectory || (TAttr & FILE_ATTRIBUTE_DIRECTORY))
       return STATUS_ACCESS_DENIED;
   }
 
@@ -1444,10 +1479,8 @@ static NTSTATUS OvlReadDirectory(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   NTSTATUS R = STATUS_SUCCESS;
   BOOLEAN Reset = (0 == Marker);
 
-  if (!FspFileSystemAcquireDirectoryBuffer(&Desc->DirBuffer, Reset, &R))
-    return R;
-
-  if (Reset) {
+  /* TRUE means populate while locked; FALSE/STATUS_SUCCESS means reuse. */
+  if (FspFileSystemAcquireDirectoryBuffer(&Desc->DirBuffer, Reset, &R)) {
     NAMESET Set;
     if (!NameSetInit(&Set, 256)) {
       FspFileSystemReleaseDirectoryBuffer(&Desc->DirBuffer);
@@ -1458,13 +1491,11 @@ static NTSTATUS OvlReadDirectory(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     if (NT_SUCCESS(R) && Desc->LowerExists)
       R = OvlEnumLayer(Desc->LowerPath, FALSE, &Set, &Desc->DirBuffer, &R);
     NameSetFree(&Set);
-    if (!NT_SUCCESS(R)) {
-      FspFileSystemReleaseDirectoryBuffer(&Desc->DirBuffer);
-      return R;
-    }
+    FspFileSystemReleaseDirectoryBuffer(&Desc->DirBuffer);
   }
+  if (!NT_SUCCESS(R))
+    return R;
 
-  FspFileSystemReleaseDirectoryBuffer(&Desc->DirBuffer);
   FspFileSystemReadDirectoryBuffer(&Desc->DirBuffer, Marker, Buffer, Length,
                                    PBytesTransferred);
   return STATUS_SUCCESS;
@@ -1501,11 +1532,15 @@ static NTSTATUS OvlGetDirInfoByName(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
       return STATUS_NO_MEMORY;
     }
     F = FindFirstFileW(Lower, &Fd);
+    DWORD Error = F == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
     free(Lower);
 
     if (F == INVALID_HANDLE_VALUE) {
       free(ChildRel);
-      return W32Err(GetLastError());
+      /* The merged parent exists even if this layer has no parent directory. */
+      if (Error == ERROR_PATH_NOT_FOUND || Error == ERROR_FILE_NOT_FOUND)
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+      return W32Err(Error);
     }
   }
   free(ChildRel);

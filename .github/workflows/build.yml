@@ -9,6 +9,8 @@ env:
   WINFSP_VER: "v2.2B4"
   WINFSP_NAME: "winfsp-2.2.26215.msi"
   WINFSP_SHA256: "2ecb5c89405488a95bbd8a01875e02c48534fd37bbdfd84488f7590464d65944"
+  WINFSP_TESTS_NAME: "winfsp-tests-2.2.26215.zip"
+  WINFSP_TESTS_SHA256: "b91166dc67075a3f784274af43e2c5d015c36e57c598ca74df64467fc97106e5"
 
 jobs:
   build-and-test:
@@ -71,118 +73,87 @@ jobs:
         Get-Item $OUTPUT_NAME | Format-List Name, Length, LastWriteTime
         Get-FileHash $OUTPUT_NAME -Algorithm SHA256 | Format-List Hash, Path
 
-    - name: Run OverlayFS Smoke Test
+    - name: Run WinFsp external tests and OverlayFS checks
       shell: pwsh
+      timeout-minutes: 5
       run: |
-        # 1. 准备目录
-        New-Item -ItemType Directory -Path "C:\upper" -Force | Out-Null
-        New-Item -ItemType Directory -Path "C:\lower" -Force | Out-Null
-
-        # 2. 在 lower 层创建基准文件
-        "original content from lower" | Set-Content -Path "C:\lower\test.txt" -Encoding UTF8
-        "to be deleted" | Set-Content -Path "C:\lower\deleteme.txt" -Encoding UTF8
-        "rename source" | Set-Content -Path "C:\lower\renamesrc.txt" -Encoding UTF8
-
-        # 3. 启动 OverlayFS
-        $proc = Start-Process -FilePath "${env:ProgramFiles(x86)}\WinFsp\bin\ovlfs.exe" -ArgumentList "-u C:\upper -l C:\lower -m C:\mnt" -PassThru
-
-        Write-Host "OverlayFS started with PID $($proc.Id), waiting for mount..."
-        # 轮询等待挂载就绪，最多 15 秒
-        $timeout = 15; $elapsed = 0
-        while (-not (Test-Path "C:\mnt\test.txt") -and $elapsed -lt $timeout) {
-          Start-Sleep -Seconds 1; $elapsed++
-        }
-        if ($elapsed -ge $timeout) { throw "OverlayFS mount timed out after ${timeout}s" }
-        Write-Host "Mount ready in ${elapsed}s"
+        $root = Join-Path $env:RUNNER_TEMP ("ovlfs-tests-" + [guid]::NewGuid())
+        $upper = Join-Path $root 'upper'
+        $lower = Join-Path $root 'lower'
+        $suite = Join-Path $root 'suite'
+        $archive = Join-Path $root $env:WINFSP_TESTS_NAME
+        $winfspBin = Join-Path (${env:ProgramFiles(x86)}) 'WinFsp\bin'
+        $env:PATH = "$winfspBin;$env:PATH"
+        $ErrorActionPreference = 'Stop'
+        $drive = 'O:'
+        $mount = 'O:\'
+        $overlay = $null
+        New-Item -ItemType Directory -Path $upper, $lower | Out-Null
 
         try {
-          # === Test 1: 读取 lower 层文件 ===
-          Write-Host "[Test 1] Reading from lower layer..."
-          $content = Get-Content "C:\mnt\test.txt" -Raw
-          if ($content.Trim() -ne "original content from lower") {
-            throw "Test 1 FAILED: Expected lower layer content, got: $content"
+          Invoke-WebRequest -Uri "https://github.com/winfsp/winfsp/releases/download/$env:WINFSP_VER/$env:WINFSP_TESTS_NAME" -OutFile $archive
+          if ((Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:WINFSP_TESTS_SHA256) {
+            throw 'WinFsp test archive SHA256 mismatch'
           }
-          Write-Host "[Test 1] PASSED ✓"
+          Expand-Archive -LiteralPath $archive -DestinationPath $suite
+          $testExe = Join-Path $suite 'winfsp-tests-x64.exe'
 
-          # === Test 2: 写入新文件到 upper 层 ===
-          Write-Host "[Test 2] Writing new file to overlay..."
-          "new file content" | Set-Content -Path "C:\mnt\newfile.txt" -Encoding UTF8
-          if (-not (Test-Path "C:\upper\newfile.txt")) {
-            throw "Test 2 FAILED: New file not created in upper layer"
+          if ([IO.DriveInfo]::GetDrives().Name -contains $mount) {
+            throw "Test drive already exists: $drive"
           }
-          $newContent = Get-Content "C:\mnt\newfile.txt" -Raw
-          if ($newContent.Trim() -ne "new file content") {
-            throw "Test 2 FAILED: Content mismatch for new file"
+          Set-Content -LiteralPath (Join-Path $lower '.mount-ready') -Value 'ready'
+          $startArgs = '-u "{0}" -l "{1}" -m {2}' -f $upper, $lower, $drive
+          $overlay = Start-Process -FilePath (Join-Path $winfspBin 'ovlfs.exe') -ArgumentList $startArgs -PassThru
+          $deadline = (Get-Date).AddSeconds(20)
+          $ready = [IO.Path]::Combine($mount, '.mount-ready')
+          while (-not [IO.File]::Exists($ready)) {
+            if ($overlay.HasExited) { throw "OverlayFS exited before mount: $($overlay.ExitCode)" }
+            if ((Get-Date) -ge $deadline) { throw 'OverlayFS test mount timed out' }
+            Start-Sleep -Milliseconds 250
           }
-          Write-Host "[Test 2] PASSED ✓"
 
-          # === Test 3: Copy-on-Write 覆盖写 ===
-          Write-Host "[Test 3] Testing Copy-on-Write..."
-          "modified content in upper" | Set-Content -Path "C:\mnt\test.txt" -Encoding UTF8
-          if (-not (Test-Path "C:\upper\test.txt")) {
-            throw "Test 3 FAILED: CoW did not create copy in upper layer"
+          # Generic filesystem operations are covered by WinFsp; the backing
+          # directories below check copy-up and whiteout, which it cannot see.
+          $copy = 'copy-up.txt'
+          $hide = 'whiteout.txt'
+          Set-Content -LiteralPath (Join-Path $lower $copy) -Value 'original'
+          Set-Content -LiteralPath (Join-Path $lower $hide) -Value 'keep in lower'
+          Set-Content -LiteralPath (Join-Path $mount $copy) -Value 'updated'
+          if ((Get-Content -LiteralPath (Join-Path $upper $copy)) -ne 'updated' -or
+              (Get-Content -LiteralPath (Join-Path $lower $copy)) -ne 'original') {
+            throw 'Copy-up did not preserve the original lower file'
           }
-          $modContent = Get-Content "C:\mnt\test.txt" -Raw
-          if ($modContent.Trim() -ne "modified content in upper") {
-            throw "Test 3 FAILED: Modified content read-back mismatch"
+          Remove-Item -LiteralPath (Join-Path $mount $hide)
+          if ((Test-Path -LiteralPath (Join-Path $mount $hide)) -or
+              -not (Test-Path -LiteralPath (Join-Path $lower $hide))) {
+            throw 'Whiteout did not hide the file without deleting lower'
           }
-          $origContent = Get-Content "C:\lower\test.txt" -Raw
-          if ($origContent.Trim() -ne "original content from lower") {
-            throw "Test 3 FAILED: Lower layer was mutated (must be immutable)"
-          }
-          Write-Host "[Test 3] PASSED ✓"
 
-          # === Test 4: 删除 lower 层文件（whiteout 验证）===
-          Write-Host "[Test 4] Deleting lower-layer file (whiteout)..."
-          Remove-Item "C:\mnt\deleteme.txt" -Force
-          # 4a: 挂载点中不可见
-          if (Test-Path "C:\mnt\deleteme.txt") {
-            throw "Test 4 FAILED: Deleted file still visible in mount"
+          # Run from subdirectories on the isolated O: test volume. Isolate cases
+          # because upstream aborts on assertion errors without cleaning up.
+          $failures = @()
+          foreach ($name in @('create_test', 'rdwr_cached_test', 'querydir_test', 'rename_test')) {
+            $testDir = Join-Path $mount $name
+            [IO.Directory]::CreateDirectory($testDir) | Out-Null
+            $testArgs = @('--external', '--resilient', '--case-insensitive-cmp', $name)
+            $stdout = Join-Path $root "$name.stdout.log"
+            $stderr = Join-Path $root "$name.stderr.log"
+            $test = Start-Process -FilePath $testExe -WorkingDirectory $testDir -ArgumentList $testArgs -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
+            $output = Get-Content -LiteralPath $stdout, $stderr -Raw
+            $output | Write-Host
+            if ($test.ExitCode -eq 0 -and ($output -join "\n") -match "(?m)^\s*$name\.{2,}\s+OK\b") {
+              continue
+            }
+            $failures += "$name ($($test.ExitCode))"
           }
-          # 4b: lower 层原始文件未被真正删除
-          if (-not (Test-Path "C:\lower\deleteme.txt")) {
-            throw "Test 4 FAILED: Lower layer file was physically deleted (should use whiteout)"
-          }
-          # 4c: upper 层应存在 whiteout 标记（字符设备或特殊隐藏文件）
-          #     WinFSP ovlfs 使用 NTFS reparse point / hidden marker
-          #     最可靠的验证是：重新挂载后该文件仍然不可见
-          #     这里我们检查 upper 层是否有对应条目（名称匹配即可）
-          $whiteoutFound = Get-ChildItem "C:\upper" -Force | Where-Object { $_.Name -match "deleteme" }
-          if (-not $whiteoutFound) {
-            Write-Warning "Test 4 WARNING: No explicit whiteout entry found in upper, but delete semantics work correctly"
-          } else {
-            Write-Host "  Whiteout entry detected: $($whiteoutFound.Name)"
-          }
-          Write-Host "[Test 4] PASSED ✓"
-
-          # === Test 5: 重命名文件 ===
-          Write-Host "[Test 5] Renaming file in overlay..."
-          Rename-Item "C:\mnt\renamesrc.txt" "renamedst.txt"
-          # 5a: 旧名不可见
-          if (Test-Path "C:\mnt\renamesrc.txt") {
-            throw "Test 5 FAILED: Old name still visible after rename"
-          }
-          # 5b: 新名可读且内容正确
-          if (-not (Test-Path "C:\mnt\renamedst.txt")) {
-            throw "Test 5 FAILED: New name not visible after rename"
-          }
-          $renContent = Get-Content "C:\mnt\renamedst.txt" -Raw
-          if ($renContent.Trim() -ne "rename source") {
-            throw "Test 5 FAILED: Content corrupted after rename"
-          }
-          # 5c: lower 层原文件不受影响
-          if (-not (Test-Path "C:\lower\renamesrc.txt")) {
-            throw "Test 5 FAILED: Lower layer original file was removed by rename"
-          }
-          Write-Host "[Test 5] PASSED ✓"
-
-          Write-Host "`n✅ All 5 OverlayFS smoke tests passed!"
+          if ($failures.Count) { throw "WinFsp external tests failed: $($failures -join ', ')" }
         }
         finally {
-          Write-Host "Stopping OverlayFS (PID $($proc.Id))..."
-          Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-          Remove-Item -Force -Recurse -Path "C:\lower"
-          Remove-Item -Force -Recurse -Path "C:\upper"
+          if ($overlay -and -not $overlay.HasExited) {
+            Stop-Process -Id $overlay.Id -Force -ErrorAction SilentlyContinue
+            $null = $overlay.WaitForExit(5000)
+          }
+          Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
         }
 
     - name: Upload artifact

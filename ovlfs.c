@@ -1614,6 +1614,22 @@ static NTSTATUS EnsureUpperRecursive(PCWSTR Rel) {
   return R;
 }
 
+/* Use the open upper handle for case-only renames. Path-based moves may
+   resolve the existing spelling of the target before doing the rename. */
+static NTSTATUS RenameUpperCase(HANDLE Handle, PCWSTR NewPath) {
+  DWORD NameBytes = (DWORD)(wcslen(NewPath) * sizeof(WCHAR));
+  DWORD Size = FIELD_OFFSET(FILE_RENAME_INFO, FileName) + NameBytes + sizeof(WCHAR);
+  FILE_RENAME_INFO *Info = calloc(1, Size);
+  if (!Info)
+    return STATUS_NO_MEMORY;
+  Info->FileNameLength = NameBytes;
+  memcpy(Info->FileName, NewPath, NameBytes);
+  BOOL Ok = SetFileInformationByHandle(Handle, FileRenameInfo, Info, Size);
+  DWORD Error = Ok ? ERROR_SUCCESS : GetLastError();
+  free(Info);
+  return W32Err(Error);
+}
+
 /* 重命名文件或目录 (处理跨层移动及 whiteout 更新) */
 static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
                           PCWSTR FileName, PCWSTR NewFileName,
@@ -1662,10 +1678,14 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     Desc->UpperExists = TRUE;
   }
 
-  if (!MoveFileExW(Desc->UpperPath, NewUpper,
-                   (ReplaceIfExists ? MOVEFILE_REPLACE_EXISTING : 0) |
-                       MOVEFILE_WRITE_THROUGH)) {
+  if (CaseOnly) {
+    R = RenameUpperCase(Desc->Handle, NewUpper);
+  } else if (!MoveFileExW(Desc->UpperPath, NewUpper,
+                          (ReplaceIfExists ? MOVEFILE_REPLACE_EXISTING : 0) |
+                              MOVEFILE_WRITE_THROUGH)) {
     R = W32Err(GetLastError());
+  }
+  if (!NT_SUCCESS(R)) {
     free(NewUpper);
     free(RelName);
     return R;

@@ -271,11 +271,20 @@ jobs:
           if (-not [OverlayRegression.Native]::MoveFileEx($mergedMixed, $renamedMixed, 0)) {
             throw "Case-only rename of lower directory failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
           }
-          if ((Get-Content -LiteralPath (Join-Path $renamedMixed 'seed.txt')) -ne 'lower child' -or
-              -not ((Get-ChildItem -LiteralPath $mount -Name) -ccontains 'MIXED-LOWER') -or
-              -not ((Get-ChildItem -LiteralPath $lower -Name) -ccontains 'mixed-lower')) {
-            throw 'Case-only rename changed lower or lost merged directory contents'
+          if ((Get-Content -LiteralPath (Join-Path $renamedMixed 'seed.txt')) -ne 'lower child') {
+            throw 'Case-only rename lost the lower-only child'
           }
+          $lowerNames = [IO.Directory]::GetDirectories($lower) | Split-Path -Leaf
+          $upperNames = [IO.Directory]::GetDirectories($upper) | Split-Path -Leaf
+          if ($lowerNames -cnotcontains 'mixed-lower') { throw "Original lower spelling changed: $lowerNames" }
+          if ($upperNames -cnotcontains 'MIXED-LOWER') { throw "Upper spelling was not updated: $upperNames" }
+          $deadline = (Get-Date).AddSeconds(3)
+          do {
+            $mergedNames = [IO.Directory]::GetDirectories($mount) | Split-Path -Leaf
+            if ($mergedNames -ccontains 'MIXED-LOWER') { break }
+            Start-Sleep -Milliseconds 150
+          } while ((Get-Date) -lt $deadline)
+          if ($mergedNames -cnotcontains 'MIXED-LOWER') { throw "Merged spelling was not updated: $mergedNames" }
           Write-Host 'Long-name whiteout and case-only merged-directory rename passed'
         }
         finally {

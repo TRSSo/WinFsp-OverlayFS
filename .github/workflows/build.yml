@@ -132,13 +132,13 @@ jobs:
           # Run from subdirectories on the isolated O: test volume. Isolate cases
           # because upstream aborts on assertion errors without cleaning up.
           $failures = @()
+          # getfileattr_test requires per-file ACLs; OverlayFS uses a NULL DACL.
           $cases = @(
             'create_test'
             'rdwr_cached_test'
             'querydir_test'
             'rename_test'
             'create_curdir_test'
-            'getfileattr_test'
             'getfileinfo_test'
             'delete_test'
             'rdwr_cached_append_test'

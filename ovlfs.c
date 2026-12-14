@@ -25,6 +25,8 @@
 
 #define WHITEOUT_PREFIX L"\uF03A\uF02E"
 #define WHITEOUT_PREFIX_LEN 2
+#define OVL_MAX_COMPONENT 255
+#define LONG_WHITEOUT_DIR L"\uF03A\uF02Fwhiteouts"
 #define COPY_BUF_SIZE (1024 * 1024)
 #define ALLOC_UNIT ((UINT64)512 * 8)
 
@@ -32,8 +34,8 @@
 /* 全局状态                                                           */
 /* ------------------------------------------------------------------ */
 
-static WCHAR g_UpperRoot[MAX_PATH];
-static WCHAR g_LowerRoot[MAX_PATH];
+static PWSTR g_UpperRoot;
+static PWSTR g_LowerRoot;
 static WCHAR g_Label[32] = L"OverlayFS";
 static UINT64 g_AllocUnit = ALLOC_UNIT;
 static HANDLE g_StopEvent;
@@ -82,7 +84,10 @@ static PWSTR StrDup(PCWSTR s) {
 
 /* 拼接两个宽字符串 */
 static PWSTR StrCat2(PCWSTR a, PCWSTR b) {
-  SIZE_T la = wcslen(a), lb = wcslen(b);
+  SIZE_T la = wcslen(a);
+  if (la && a[la - 1] == L'\\' && *b == L'\\')
+    b++;
+  SIZE_T lb = wcslen(b);
   PWSTR p = malloc((la + lb + 1) * sizeof(WCHAR));
   if (p) {
     memcpy(p, a, la * sizeof(WCHAR));
@@ -93,7 +98,14 @@ static PWSTR StrCat2(PCWSTR a, PCWSTR b) {
 
 /* 拼接三个宽字符串 */
 static PWSTR StrCat3(PCWSTR a, PCWSTR b, PCWSTR c) {
-  SIZE_T la = wcslen(a), lb = wcslen(b), lc = wcslen(c);
+  SIZE_T la = wcslen(a);
+  if (la && a[la - 1] == L'\\' && *b == L'\\')
+    b++;
+  SIZE_T lb = wcslen(b);
+  if (((lb && b[lb - 1] == L'\\') || (!lb && la && a[la - 1] == L'\\')) &&
+      *c == L'\\')
+    c++;
+  SIZE_T lc = wcslen(c);
   PWSTR p = malloc((la + lb + lc + 1) * sizeof(WCHAR));
   if (p) {
     memcpy(p, a, la * sizeof(WCHAR));
@@ -103,25 +115,42 @@ static PWSTR StrCat3(PCWSTR a, PCWSTR b, PCWSTR c) {
   return p;
 }
 
-/* 规范化根目录路径 (转为全路径、大写盘符、去除尾部反斜杠) */
-static BOOLEAN NormalizeRootDir(PCWSTR In, PWSTR Out, ULONG OutChars) {
-  WCHAR Tmp[MAX_PATH];
-  DWORD n = GetFullPathNameW(In, MAX_PATH, Tmp, 0);
-  if (n == 0 || n >= MAX_PATH)
-    return FALSE;
-  while (n > 3 && (Tmp[n - 1] == L'\\' || Tmp[n - 1] == L'/'))
-    Tmp[--n] = 0;
-  if (n >= 2 && Tmp[1] == L':') {
-    if (Tmp[0] >= L'a' && Tmp[0] <= L'z')
-      Tmp[0] -= 32;
-    for (PWSTR s = Tmp + 2; *s; s++)
-      if (*s == L'/')
-        *s = L'\\';
+/* Add the Win32 extended-path prefix after making the backing root absolute.
+   Keep a drive/volume-root separator: it is needed to open that directory. */
+static PWSTR NormalizeRootDir(PCWSTR In) {
+  DWORD Capacity = GetFullPathNameW(In, 0, NULL, NULL);
+  if (!Capacity)
+    return NULL;
+  PWSTR Full = malloc((SIZE_T)Capacity * sizeof(WCHAR));
+  if (!Full)
+    return NULL;
+  DWORD n = GetFullPathNameW(In, Capacity, Full, NULL);
+  if (!n || n >= Capacity) {
+    free(Full);
+    return NULL;
   }
-  if (n + 1 > OutChars)
-    return FALSE;
-  memcpy(Out, Tmp, (n + 1) * sizeof(WCHAR));
-  return TRUE;
+  for (PWSTR P = Full; *P; P++)
+    if (*P == L'/')
+      *P = L'\\';
+
+  BOOLEAN Extended = wcsncmp(Full, L"\\\\?\\", 4) == 0 ||
+                     wcsncmp(Full, L"\\\\.\\", 4) == 0;
+  SIZE_T DriveOffset = Extended ? 4 : 0;
+  SIZE_T Keep = n > DriveOffset + 2 && Full[DriveOffset + 1] == L':' ? DriveOffset + 3 : 2;
+  if (Extended && _wcsnicmp(Full + 4, L"Volume{", 7) == 0) {
+    PCWSTR End = wcschr(Full + 4, L'}');
+    if (End && End[1] == L'\\')
+      Keep = (End - Full) + 2;
+  }
+  while (n > Keep && Full[n - 1] == L'\\')
+    Full[--n] = 0;
+  if (Extended)
+    return Full;
+  PWSTR Root = Full[0] == L'\\' && Full[1] == L'\\'
+      ? StrCat2(L"\\\\?\\UNC\\", Full + 2)
+      : StrCat2(L"\\\\?\\", Full);
+  free(Full);
+  return Root;
 }
 
 /* 释放文件描述符及其关联的资源 */
@@ -300,20 +329,41 @@ static BOOLEAN IsLowerExists(PCWSTR Rel, PWSTR *Path) {
 }
 
 /* 构造指定相对路径对应的 whiteout 文件全路径 */
+static BOOLEAN LongWhiteout(PCWSTR Leaf) {
+  return wcslen(Leaf) > OVL_MAX_COMPONENT - WHITEOUT_PREFIX_LEN;
+}
+
+static BOOLEAN ReservedWhiteoutPath(PCWSTR Path) {
+  const SIZE_T Count = ARRAYSIZE(LONG_WHITEOUT_DIR) - 1;
+  for (PCWSTR P = Path; *P;) {
+    if (*P == L'\\') { ++P; continue; }
+    PCWSTR End = wcschr(P, L'\\');
+    if ((End ? (SIZE_T)(End - P) : wcslen(P)) == Count &&
+        _wcsnicmp(P, LONG_WHITEOUT_DIR, Count) == 0)
+      return TRUE;
+    if (!End)
+      break;
+    P = End + 1;
+  }
+  return FALSE;
+}
+
 static PWSTR WhiteoutPathOf(PCWSTR Rel) {
   PCWSTR Slash = wcsrchr(Rel, L'\\');
-  if (!Slash)
-    return StrCat2(WHITEOUT_PREFIX, Rel);
-  SIZE_T ParentLen = Slash - Rel;
-  PCWSTR Leaf = Slash + 1;
-  SIZE_T Total = wcslen(g_UpperRoot) + ParentLen + 1 + WHITEOUT_PREFIX_LEN +
-                 wcslen(Leaf) + 1;
+  SIZE_T ParentLen = Slash ? Slash - Rel : 0;
+  PCWSTR Leaf = Slash ? Slash + 1 : Rel;
+  SIZE_T RootLen = wcslen(g_UpperRoot);
+  SIZE_T Skip = ParentLen && g_UpperRoot[RootLen - 1] == L'\\' && *Rel == L'\\';
+  BOOLEAN Long = LongWhiteout(Leaf);
+  SIZE_T Total = RootLen + ParentLen + 2 + (Long ? ARRAYSIZE(LONG_WHITEOUT_DIR) : WHITEOUT_PREFIX_LEN) + wcslen(Leaf);
   PWSTR p = malloc(Total * sizeof(WCHAR));
   if (!p)
-    return 0;
+    return NULL;
   wcscpy_s(p, Total, g_UpperRoot);
-  wcsncat_s(p, Total, Rel, ParentLen);
-  wcscat_s(p, Total, L"\\" WHITEOUT_PREFIX);
+  wcsncat_s(p, Total, Rel + Skip, ParentLen - Skip);
+  if (p[wcslen(p) - 1] != L'\\')
+    wcscat_s(p, Total, L"\\");
+  wcscat_s(p, Total, Long ? LONG_WHITEOUT_DIR L"\\" : WHITEOUT_PREFIX);
   wcscat_s(p, Total, Leaf);
   return p;
 }
@@ -607,19 +657,86 @@ static NTSTATUS EnsureUpperWritable(OVL_DESC *Desc) {
 
 /* 创建 whiteout 文件以在 upper 层隐藏 lower 层的同名条目 */
 static NTSTATUS MakeWhiteout(PCWSTR Rel) {
-  PWSTR wp = WhiteoutPathOf(Rel);
-  if (!wp)
-    return STATUS_SUCCESS;
   NTSTATUS R = EnsureUpperParents(Rel);
   if (!NT_SUCCESS(R))
     return R;
-  HANDLE h = CreateFileW(wp, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE,
-                         0, CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN, 0);
-  free(wp);
-  if (h == INVALID_HANDLE_VALUE)
-    return W32Err(GetLastError());
-  CloseHandle(h);
-  return STATUS_SUCCESS;
+  PWSTR Path = WhiteoutPathOf(Rel);
+  if (!Path)
+    return STATUS_NO_MEMORY;
+  PCWSTR RelLeaf = wcsrchr(Rel, L'\\');
+  if (LongWhiteout(RelLeaf ? RelLeaf + 1 : Rel)) {
+    PWSTR End = wcsrchr(Path, L'\\');
+    *End = 0;
+    if (!CreateDirectoryW(Path, NULL)) {
+      DWORD Error = GetLastError();
+      DWORD Attr = GetFileAttributesW(Path);
+      if (Error != ERROR_ALREADY_EXISTS || Attr == INVALID_FILE_ATTRIBUTES ||
+          (Attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != FILE_ATTRIBUTE_DIRECTORY) {
+        free(Path);
+        return W32Err(Error);
+      }
+    }
+    *End = L'\\';
+  }
+  HANDLE H = CreateFileW(Path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                         NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN, NULL);
+  DWORD Error = H == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+  free(Path);
+  if (H != INVALID_HANDLE_VALUE)
+    CloseHandle(H);
+  return W32Err(Error);
+}
+
+typedef NTSTATUS (*LONG_MARKER_VISITOR)(PCWSTR Dir, PCWSTR Name, PVOID Context);
+
+static NTSTATUS ForEachLongMarker(PCWSTR Dir, LONG_MARKER_VISITOR Visit, PVOID Context) {
+  DWORD Attr = GetFileAttributesW(Dir);
+  if (Attr == INVALID_FILE_ATTRIBUTES) {
+    DWORD Error = GetLastError();
+    return MissingPath(Error) ? STATUS_SUCCESS : W32Err(Error);
+  }
+  if ((Attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != FILE_ATTRIBUTE_DIRECTORY)
+    return STATUS_INVALID_PARAMETER;
+  PWSTR Pattern = StrCat2(Dir, L"\\*");
+  if (!Pattern)
+    return STATUS_NO_MEMORY;
+  WIN32_FIND_DATAW Data;
+  HANDLE Find = FindFirstFileExW(Pattern, FindExInfoBasic, &Data,
+                                FindExSearchNameMatch, NULL, 0);
+  DWORD Error = Find == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+  free(Pattern);
+  if (Find == INVALID_HANDLE_VALUE)
+    return MissingPath(Error) ? STATUS_SUCCESS : W32Err(Error);
+  NTSTATUS R = STATUS_SUCCESS;
+  do {
+    if (LongWhiteout(Data.cFileName) &&
+        !(Data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+      R = Visit(Dir, Data.cFileName, Context);
+      if (!NT_SUCCESS(R))
+        break;
+    }
+  } while (FindNextFileW(Find, &Data));
+  if (NT_SUCCESS(R) && GetLastError() != ERROR_NO_MORE_FILES)
+    R = W32Err(GetLastError());
+  FindClose(Find);
+  return R;
+}
+
+static NTSTATUS DeleteLongMarker(PCWSTR Dir, PCWSTR Name, PVOID Context) {
+  (void)Context;
+  PWSTR Path = StrCat3(Dir, L"\\", Name);
+  if (!Path)
+    return STATUS_NO_MEMORY;
+  BOOL Ok = DeleteFileW(Path);
+  DWORD Error = Ok ? ERROR_SUCCESS : GetLastError();
+  free(Path);
+  return MissingPath(Error) ? STATUS_SUCCESS : W32Err(Error);
+}
+
+static BOOLEAN ClearLongWhiteouts(PCWSTR Path) {
+  if (!NT_SUCCESS(ForEachLongMarker(Path, DeleteLongMarker, NULL)))
+    return FALSE;
+  return RemoveDirectoryW(Path) || MissingPath(GetLastError());
 }
 
 /* 递归删除 upper 目录树中的所有 whiteout 文件或所有文件 */
@@ -641,7 +758,9 @@ static VOID PurgeWhiteoutsRecursive(PCWSTR DirPath, BOOLEAN All) {
     PWSTR Full = StrCat3(DirPath, L"\\", Fd.cFileName);
     if (!Full)
       continue;
-    if (Fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+    if (_wcsicmp(Fd.cFileName, LONG_WHITEOUT_DIR) == 0)
+      ClearLongWhiteouts(Full);
+    else if (Fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
       PurgeWhiteoutsRecursive(Full, All);
     else if (All ||
              wcsncmp(Fd.cFileName, WHITEOUT_PREFIX, WHITEOUT_PREFIX_LEN) == 0) {
@@ -851,7 +970,8 @@ static NTSTATUS OvlCanDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
             (Fd.cFileName[1] == L'\0' ||
              (Fd.cFileName[1] == L'.' && Fd.cFileName[2] == L'\0')))
           continue;
-        if (wcsncmp(Fd.cFileName, WHITEOUT_PREFIX, WHITEOUT_PREFIX_LEN) == 0)
+        if (wcsncmp(Fd.cFileName, WHITEOUT_PREFIX, WHITEOUT_PREFIX_LEN) == 0 ||
+            _wcsicmp(Fd.cFileName, LONG_WHITEOUT_DIR) == 0)
           continue;
         FindClose(F);
         return STATUS_DIRECTORY_NOT_EMPTY;
@@ -926,6 +1046,8 @@ static NTSTATUS OvlGetSecurityByName(FSP_FILE_SYSTEM *Fs, PCWSTR Name,
                                      PUINT32 Attributes, PSECURITY_DESCRIPTOR Sd,
                                      SIZE_T *Size) {
   (void)Fs;
+  if (ReservedWhiteoutPath(Name))
+    return STATUS_OBJECT_NAME_NOT_FOUND;
   PWSTR Upper = StrCat2(g_UpperRoot, Name);
   if (!Upper)
     return STATUS_NO_MEMORY;
@@ -935,10 +1057,11 @@ static NTSTATUS OvlGetSecurityByName(FSP_FILE_SYSTEM *Fs, PCWSTR Name,
     return R;
   }
   /* A missing parent in one layer is not a missing parent in the overlay. */
-  PCWSTR Last = wcsrchr(Name, L'\\');
+  PWSTR Last = wcsrchr(Upper, L'\\');
   BOOLEAN UpperParentExists = FALSE;
   if (Last) {
-    Upper[wcslen(g_UpperRoot) + (Last - Name)] = L'\0';
+    if (Last >= Upper + wcslen(g_UpperRoot))
+      *Last = L'\0';
     DWORD Attr = GetFileAttributesW(Upper);
     UpperParentExists = Attr != INVALID_FILE_ATTRIBUTES && (Attr & FILE_ATTRIBUTE_DIRECTORY);
   }
@@ -993,6 +1116,8 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
                           UINT64 AllocationSize, PVOID *PFileContext,
                           FSP_FSCTL_FILE_INFO *FileInfo) {
   (void)Fs;
+  if (ReservedWhiteoutPath(FileName))
+    return STATUS_ACCESS_DENIED;
   PWSTR Upper = StrCat2(g_UpperRoot, FileName);
   if (!Upper)
     return STATUS_NO_MEMORY;
@@ -1061,6 +1186,8 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   BOOLEAN Writable =
       (GrantedAccess & (FILE_WRITE_DATA | FILE_APPEND_DATA |
                         FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | WRITE_DAC | WRITE_OWNER)) != 0;
+  if (ReservedWhiteoutPath(FileName))
+    return STATUS_OBJECT_NAME_NOT_FOUND;
   PWSTR Upper = StrCat2(g_UpperRoot, FileName);
   if (!Upper)
     return STATUS_NO_MEMORY;
@@ -1202,6 +1329,14 @@ static BOOLEAN RemoveEmptyUpperDirectory(PCWSTR DirPath) {
   if (Find != INVALID_HANDLE_VALUE) {
     BOOLEAN Ok = TRUE;
     do {
+      if (_wcsicmp(Data.cFileName, LONG_WHITEOUT_DIR) == 0) {
+        PWSTR Dir = StrCat3(DirPath, L"\\", LONG_WHITEOUT_DIR);
+        Ok = Dir && ClearLongWhiteouts(Dir);
+        free(Dir);
+        if (!Ok)
+          break;
+        continue;
+      }
       if ((Data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
           wcsncmp(Data.cFileName, WHITEOUT_PREFIX, WHITEOUT_PREFIX_LEN) != 0)
         continue;
@@ -1487,8 +1622,14 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   (void)FileName;
   OVL_DESC *Desc = FileContext;
 
+  if (ReservedWhiteoutPath(NewFileName))
+    return STATUS_ACCESS_DENIED;
+  if (wcscmp(Desc->RelName, NewFileName) == 0)
+    return STATUS_SUCCESS;
+  BOOLEAN CaseOnly = CompareStringOrdinal(Desc->RelName, -1, NewFileName, -1,
+                                           TRUE) == CSTR_EQUAL;
   UINT32 TAttr;
-  if (MergedLookup(NewFileName, &TAttr)) {
+  if (!CaseOnly && MergedLookup(NewFileName, &TAttr)) {
     if (!ReplaceIfExists)
       return STATUS_OBJECT_NAME_COLLISION;
     if (Desc->IsDirectory || (TAttr & FILE_ATTRIBUTE_DIRECTORY))
@@ -1509,12 +1650,15 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
 
   BOOLEAN HandleIsUpper = Desc->UpperExists;
   /* 先把 Lower 中混合的文件全部递归 Copy-Up 到 Upper，避免 Rename 时丢失 */
-  if (Desc->LowerExists && !(Desc->UpperExists && !Desc->IsDirectory)) {
-    R = EnsureUpperRecursive(Desc->RelName);
+  if (Desc->LowerExists && (!Desc->UpperExists || (!CaseOnly && Desc->IsDirectory))) {
+    R = CaseOnly ? EnsureUpperWritable(Desc) : EnsureUpperRecursive(Desc->RelName);
     if (!NT_SUCCESS(R)) {
       free(NewUpper);
+      free(RelName);
       return R;
     }
+    if (CaseOnly)
+      HandleIsUpper = TRUE;
     Desc->UpperExists = TRUE;
   }
 
@@ -1523,10 +1667,11 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
                        MOVEFILE_WRITE_THROUGH)) {
     R = W32Err(GetLastError());
     free(NewUpper);
+    free(RelName);
     return R;
   }
 
-  if (Desc->LowerExists) {
+  if (Desc->LowerExists && !CaseOnly) {
     R = MakeWhiteout(Desc->RelName);
     if (!NT_SUCCESS(R))
       return R;
@@ -1544,7 +1689,7 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   Desc->LowerExists = IsLowerExists(Desc->RelName, &Desc->LowerPath);
   if (!Desc->LowerExists)
     Desc->LowerPath = 0;
-  else if (Desc->IsDirectory)
+  else if (Desc->IsDirectory && !CaseOnly)
     CreateWhiteoutsRecursive(Desc->RelName, Desc->UpperPath, Desc->LowerPath);
 
   if (!HandleIsUpper) {
@@ -1555,6 +1700,11 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     Desc->Handle = H;
   }
   return STATUS_SUCCESS;
+}
+
+static NTSTATUS CollectLongMarker(PCWSTR Dir, PCWSTR Name, PVOID Context) {
+  (void)Dir;
+  return NameSetInsert(Context, Name) == -1 ? STATUS_NO_MEMORY : STATUS_SUCCESS;
 }
 
 /* 枚举 upper 或 lower 层的目录内容并填充目录缓冲区 (处理 whiteout 过滤) */
@@ -1575,7 +1725,12 @@ static NTSTATUS OvlEnumLayer(PCWSTR DirPath, BOOLEAN IsUpper, NAMESET *Set,
   }
 
   NTSTATUS R = STATUS_SUCCESS;
+  BOOLEAN HasLongMarkers = FALSE;
   do {
+    if (_wcsicmp(Fd.cFileName, LONG_WHITEOUT_DIR) == 0) {
+      HasLongMarkers = IsUpper;
+      continue;
+    }
     if (IsUpper &&
         wcsncmp(Fd.cFileName, WHITEOUT_PREFIX, WHITEOUT_PREFIX_LEN) == 0) {
       /* whiteout: 登记被隐藏的名字, 不输出 */
@@ -1610,6 +1765,13 @@ static NTSTATUS OvlEnumLayer(PCWSTR DirPath, BOOLEAN IsUpper, NAMESET *Set,
     }
   } while (FindNextFileW(F, &Fd));
   FindClose(F);
+  if (NT_SUCCESS(R) && HasLongMarkers) {
+    PWSTR MarkerDir = StrCat3(DirPath, L"\\", LONG_WHITEOUT_DIR);
+    if (!MarkerDir)
+      return STATUS_NO_MEMORY;
+    R = ForEachLongMarker(MarkerDir, CollectLongMarker, Set);
+    free(MarkerDir);
+  }
   return R;
 }
 
@@ -1651,6 +1813,8 @@ static NTSTATUS OvlGetDirInfoByName(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
                                     FSP_FSCTL_DIR_INFO *DirInfo) {
   (void)Fs;
   OVL_DESC *Parent = FileContext;
+  if (_wcsicmp(FileName, LONG_WHITEOUT_DIR) == 0)
+    return STATUS_OBJECT_NAME_NOT_FOUND;
   PWSTR ChildRel = StrCat3(Parent->RelName, L"\\", FileName);
   if (!ChildRel)
     return STATUS_NO_MEMORY;
@@ -1794,25 +1958,29 @@ int wmain(int argc, wchar_t **argv) {
     }
   }
 
-  if (!NormalizeRootDir(UpperArg, g_UpperRoot, MAX_PATH)) {
+  g_UpperRoot = NormalizeRootDir(UpperArg);
+  if (!g_UpperRoot) {
     fprintf(stderr, "无效的顶层目录\n");
     return 1;
   }
   {
-    WCHAR Probe[MAX_PATH];
-    swprintf_s(Probe, MAX_PATH, L"%s\\%s_ovlfs_test", g_UpperRoot,
-               WHITEOUT_PREFIX);
+    PWSTR Probe = StrCat2(g_UpperRoot, L"\\" WHITEOUT_PREFIX L"_ovlfs_test");
+    if (!Probe)
+      return 1;
     HANDLE h = CreateFileW(Probe, GENERIC_WRITE, 0, 0, CREATE_ALWAYS,
                            FILE_ATTRIBUTE_TEMPORARY, 0);
     if (h == INVALID_HANDLE_VALUE) {
       fprintf(stderr, "顶层目录不存在或不可写: %ls\n", g_UpperRoot);
+      free(Probe);
       return 1;
     }
     CloseHandle(h);
     DeleteFileW(Probe);
+    free(Probe);
   }
 
-  if (!NormalizeRootDir(LowerArg, g_LowerRoot, MAX_PATH)) {
+  g_LowerRoot = NormalizeRootDir(LowerArg);
+  if (!g_LowerRoot) {
     fprintf(stderr, "无效的底层目录: %ls\n", LowerArg);
     return 1;
   }
@@ -1837,7 +2005,7 @@ int wmain(int argc, wchar_t **argv) {
   Vp.Version = sizeof Vp;
   Vp.SectorSize = 512;
   Vp.SectorsPerAllocationUnit = 8; /* 4KB 分配单元 */
-  Vp.MaxComponentLength = 255;
+  Vp.MaxComponentLength = OVL_MAX_COMPONENT;
   GetSystemTimeAsFileTime((FILETIME *)&Vp.VolumeCreationTime);
   Vp.VolumeSerialNumber =
       (UINT32)(GetTickCount64() >> 8) ^ GetCurrentProcessId();

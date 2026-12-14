@@ -150,12 +150,14 @@ jobs:
             'setfileinfo_test'
             'delete_pending_test'
             'rename_backslash_test'
+            'rename_caseins_test'
             'rdwr_noncached_test'
             'rdwr_noncached_overlapped_test'
             'rdwr_cached_overlapped_test'
             'rdwr_writethru_append_test'
             'rdwr_mmap_test'
             'querydir_buffer_overflow_test'
+            'querydir_namelen_test'
             'flush_test'
           )
           foreach ($name in $cases) {
@@ -237,6 +239,44 @@ jobs:
           }
           Write-Host 'Restricted DACL denies data reads and permits deletion with READ_CONTROL'
           if ($failures.Count) { throw "WinFsp external tests failed: $($failures -join ', ')" }
+
+          # The official create/delete case uses upper files; cover long
+          # whiteouts and case-only renames of lower entries separately.
+          $leaf = 'x' * 255
+          $lowerLong = Join-Path $lower 'long-marker'
+          $mergedLong = Join-Path $mount 'long-marker'
+          New-Item -ItemType Directory -Path $lowerLong | Out-Null
+          [IO.File]::WriteAllText((Join-Path $lowerLong $leaf), 'lower, unchanged')
+          $mergedFile = Join-Path $mergedLong $leaf
+          if ([IO.File]::ReadAllText($mergedFile) -ne 'lower, unchanged') { throw 'Long lower file could not be read' }
+          [IO.File]::Delete($mergedFile)
+          if ([IO.Directory]::GetFileSystemEntries($mergedLong).Length -ne 0 -or
+              [IO.File]::ReadAllText((Join-Path $lowerLong $leaf)) -ne 'lower, unchanged') {
+            throw 'Long whiteout did not hide only the merged entry'
+          }
+          [IO.Directory]::Delete($mergedLong)
+          if ([IO.Directory]::Exists($mergedLong) -or -not [IO.Directory]::Exists($lowerLong)) {
+            throw 'Directory with only a long-name marker did not delete cleanly'
+          }
+
+          $lowerMixed = Join-Path $lower 'mixed-lower'
+          $mergedMixed = Join-Path $mount 'mixed-lower'
+          $renamedMixed = Join-Path $mount 'MIXED-LOWER'
+          New-Item -ItemType Directory -Path $lowerMixed | Out-Null
+          Set-Content -LiteralPath (Join-Path $lowerMixed 'seed.txt') -Value 'lower child'
+          Add-Type -Name Native -Namespace OverlayRegression -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)] public static extern bool MoveFileEx(string source, string destination, uint flags);'
+          if (-not [OverlayRegression.Native]::MoveFileEx($mergedMixed, $mergedMixed, 0)) {
+            throw "No-op rename of lower directory failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+          }
+          if (-not [OverlayRegression.Native]::MoveFileEx($mergedMixed, $renamedMixed, 0)) {
+            throw "Case-only rename of lower directory failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+          }
+          if ((Get-Content -LiteralPath (Join-Path $renamedMixed 'seed.txt')) -ne 'lower child' -or
+              -not ((Get-ChildItem -LiteralPath $mount -Name) -ccontains 'MIXED-LOWER') -or
+              -not ((Get-ChildItem -LiteralPath $lower -Name) -ccontains 'mixed-lower')) {
+            throw 'Case-only rename changed lower or lost merged directory contents'
+          }
+          Write-Host 'Long-name whiteout and case-only merged-directory rename passed'
         }
         finally {
           if ($overlay -and -not $overlay.HasExited) {

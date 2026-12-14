@@ -1,0 +1,42 @@
+name: WinAppImg mounted integration
+
+on:
+  push:
+    paths: [ovlfs.c, 'test/win-appimg*', '.github/workflows/win-appimg.yml']
+  pull_request:
+    paths: [ovlfs.c, 'test/win-appimg*', '.github/workflows/win-appimg.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mount-matrix:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check out WinAppImg
+        uses: actions/checkout@v7
+        with:
+          repository: TRSSo/win-appimg
+          ref: 6541ecf52ad768f5f7714d0dc4e7fd44ebdade2a
+          path: win-appimg-ci
+          persist-credentials: false
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build WinAppImg and prepare its pinned dependencies
+        working-directory: win-appimg-ci
+        run: |
+          cargo build --locked --release --features launcher --bin cli --bin launcher --bin post_build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./target/release/post_build.exe
+
+      - name: Test NTFS, DwarFS, and mounted WinAppImg modes
+        shell: pwsh
+        run: ./test/win-appimg.ps1 -TargetDir ./win-appimg-ci/target -OverlaySource ./ovlfs.c

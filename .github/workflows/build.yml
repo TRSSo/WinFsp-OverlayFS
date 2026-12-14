@@ -129,8 +129,8 @@ jobs:
             throw 'Whiteout did not hide the file without deleting lower'
           }
 
-          # Discover regular tests with WinFsp filters, then give each its own
-          # directory and process so an assertion cannot abort the rest.
+          # Batch the normal suite. Isolate the known failures because the
+          # test executable stops on the first failing assertion.
           $testFlags = @('--external', '--resilient', '--case-insensitive-cmp')
           $patterns = @(
             'create*', '-create_notraverse_test', '-create_backup_test', '-create_restore_test'
@@ -157,7 +157,26 @@ jobs:
             exec_rename_dir_test = 'exec-test.c:336:exec_rename_dir_dotest'
           }
           $failures = @()
-          foreach ($name in $cases) {
+          $expectedWarnings = @($known.Keys | Sort-Object)
+          if (@($expectedWarnings | Where-Object { $_ -notin $cases }).Count) {
+            throw 'A known-failure case is missing from the pinned WinFsp list'
+          }
+
+          $batchDir = Join-Path $mount 'winfsp-tests'
+          [IO.Directory]::CreateDirectory($batchDir) | Out-Null
+          $batchArgs = $testFlags + $patterns + @($expectedWarnings | ForEach-Object { "-$_" })
+          $stdout = Join-Path $root 'batch.stdout.log'
+          $stderr = Join-Path $root 'batch.stderr.log'
+          $test = Start-Process -FilePath $testExe -WorkingDirectory $batchDir -ArgumentList $batchArgs -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
+          $output = (Get-Content -LiteralPath $stdout, $stderr -Raw) -join "\n"
+          Write-Host $output
+          $passed = @([regex]::Matches($output, '(?m)^\s*(\w+_test)\.{2,}\s+OK\b') | ForEach-Object { $_.Groups[1].Value })
+          $normal = @($cases | Where-Object { !$known.ContainsKey($_) })
+          if ($test.ExitCode -ne 0 -or (Compare-Object $normal $passed)) {
+            $failures += "regular suite ($($test.ExitCode); $($passed.Count)/$($normal.Count) passed)"
+          }
+
+          foreach ($name in $expectedWarnings) {
             $testDir = Join-Path $mount $name
             [IO.Directory]::CreateDirectory($testDir) | Out-Null
             $stdout = Join-Path $root "$name.stdout.log"

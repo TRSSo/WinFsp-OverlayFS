@@ -114,6 +114,11 @@ jobs:
           Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
         }
 
+    - name: Run NTFS, DwarFS, and MemFS mount matrix
+      shell: pwsh
+      timeout-minutes: 5
+      run: ./test/mount-matrix.ps1 -OverlayPath $env:OUTPUT_NAME
+
     - name: Upload artifact
       uses: actions/upload-artifact@v7
       with:

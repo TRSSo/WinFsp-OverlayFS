@@ -1,12 +1,11 @@
 [CmdletBinding()]
-param()
+param([Parameter(Mandatory)] [string] $OverlayPath)
 
 $ErrorActionPreference = 'Stop'
-$source = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../ovlfs.c')).Path
+$overlayExe = (Resolve-Path -LiteralPath $OverlayPath).Path
 $root = Join-Path $env:RUNNER_TEMP ("overlay matrix " + [guid]::NewGuid())
 $sdk = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'WinFsp'
 $bin = Join-Path $sdk 'bin'
-$overlayExe = Join-Path $root 'ovlfs.exe'
 $seed = Join-Path $root 'seed'
 $null = [IO.Directory]::CreateDirectory($seed)
 
@@ -59,13 +58,13 @@ function Assert-Pristine([string] $Path) {
     }
 }
 
-function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label, [switch] $FreshOnly) {
+function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label, [switch] $FreshOnly, [switch] $DeniedOnly) {
     $name = "$Label-mount"
     $mount = Join-Path $root $name
     $visible = Join-Path $mount 'config.txt'
     $deleted = Join-Path $mount 'remove-me.txt'
     $added = Join-Path $mount 'upper-only.txt'
-    $phases = if ($FreshOnly) { @('fresh') } else { @('write', 'remount') }
+    $phases = if ($DeniedOnly) { @('denied') } elseif ($FreshOnly) { @('fresh') } else { @('write', 'remount') }
     foreach ($phase in $phases) {
         $trace = Join-Path $root "$Label-$phase.trace"
         $overlay = Start-Filesystem $overlayExe @('-l', $Lower, '-u', $Upper, '-m', $name, '-d', '-1', '-D', $trace)
@@ -77,7 +76,19 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label, [sw
                 [IO.File]::Delete($deleted)
                 [IO.File]::WriteAllText($added, 'new')
             }
-            if ($phase -ne 'fresh') {
+            if ($phase -eq 'denied') {
+                $denied = $false
+                try { [IO.File]::WriteAllText($visible, 'unexpected') }
+                catch {
+                    if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw }
+                    $denied = $true
+                }
+                if (!$denied -or [IO.File]::Exists((Join-Path $Upper 'config.txt'))) {
+                    throw "Lower ACL did not prevent copy-up: $Label"
+                }
+                Assert-Pristine $mount
+            }
+            if ($phase -in @('write', 'remount')) {
                 Assert-Content $mount 'config.txt' 'changed'
                 Assert-Content $mount 'upper-only.txt' 'new'
                 Assert-Content $Upper 'config.txt' 'changed'
@@ -115,16 +126,8 @@ try {
     [IO.File]::WriteAllText((Join-Path $seed 'config.txt'), 'seed')
     [IO.File]::WriteAllText((Join-Path $seed 'remove-me.txt'), 'lower')
 
-    $msi = Join-Path $root 'winfsp.msi'
     $archive = Join-Path $root 'dwarfs.7z'
-    Get-PinnedFile 'https://github.com/winfsp/winfsp/releases/download/v2.2B4/winfsp-2.2.26215.msi' $msi '2ecb5c89405488a95bbd8a01875e02c48534fd37bbdfd84488f7590464d65944'
     Get-PinnedFile 'https://github.com/mhx/dwarfs/releases/download/v0.15.7/dwarfs-0.15.7-Windows-AMD64.7z' $archive '42a22273df41026bf6eb6fd6001797213388430cae5a4b1b08dfaebacf5b1d61'
-    $msiLog = Join-Path $root 'winfsp.log'
-    $installer = Start-Process msiexec.exe -ArgumentList ('/qn /norestart /i "{0}" ADDLOCAL=F.Developer /l*v "{1}"' -f $msi, $msiLog) -Wait -PassThru
-    if ($installer.ExitCode -ne 0) {
-        Get-Content -LiteralPath $msiLog -Tail 50 | Write-Host
-        throw "WinFsp install failed: $($installer.ExitCode)"
-    }
     $env:PATH = "$bin;$env:PATH"
     $dwarfsTools = Join-Path $root 'dwarfs-tools'
     & 7z x $archive "-o$dwarfsTools" -y
@@ -133,13 +136,6 @@ try {
     $mkdwarfsExe = @(Get-ChildItem -LiteralPath $dwarfsTools -Recurse -File -Filter 'mkdwarfs.exe')
     if ($dwarfsExe.Count -ne 1 -or $mkdwarfsExe.Count -ne 1) {
         throw 'Expected one dwarfs.exe and one mkdwarfs.exe in the pinned archive'
-    }
-    Push-Location $root
-    try {
-        & cl.exe /nologo /utf-8 /O2 /W3 /I (Join-Path $sdk 'inc') $source /link "/LIBPATH:$(Join-Path $sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$overlayExe"
-        if ($LASTEXITCODE -ne 0) { throw 'OverlayFS build failed' }
-    } finally {
-        Pop-Location
     }
 
     $ntfsUpper = Join-Path $root 'ntfs-upper'
@@ -150,8 +146,60 @@ try {
     try { Invoke-LayerCase $seed $ntfsUpper 'ntfs-ntfs' }
     catch { $failures.Add("NTFS / NTFS: $($_.Exception.GetBaseException().Message)") }
 
+    # The Windows mkdwarfs default owner can map to no usable Windows SID.
+    # Preserve this restrictive case separately; never loosen the runtime ACL.
+    $restrictiveImage = Join-Path $root 'restrictive.dwarfs'
+    & $mkdwarfsExe[0].FullName -i $seed -o $restrictiveImage
+    if ($LASTEXITCODE -ne 0) { throw 'Could not pack restrictive DwarFS fixture' }
+    $restrictiveHash = (Get-FileHash -LiteralPath $restrictiveImage).Hash
+    $restrictiveMount = Join-Path $root 'restrictive-lower'
+    $restrictiveUpper = Join-Path $root 'restrictive-upper'
+    $null = [IO.Directory]::CreateDirectory($restrictiveUpper)
+    $dwarfs = Start-Filesystem $dwarfsExe[0].FullName @($restrictiveImage, 'restrictive-lower')
+    try {
+        Wait-Path (Join-Path $restrictiveMount 'config.txt') $dwarfs
+        Invoke-LayerCase $restrictiveMount $restrictiveUpper 'dwarfs-restrictive-ntfs' -DeniedOnly
+    } finally {
+        Stop-Filesystem $dwarfs
+    }
+    Wait-Path (Join-Path $restrictiveMount 'config.txt') $null -Unmounted
+    if ((Get-FileHash -LiteralPath $restrictiveImage).Hash -ne $restrictiveHash) { throw 'Restrictive DwarFS image changed' }
+
+    # Build the writable test case with the actual runner as the POSIX owner.
+    # Only this fixture's owner write bit is set, not permissions for everyone.
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class MatrixWinFsp {
+    [DllImport("winfsp-x64.dll", ExactSpelling = true)]
+    public static extern int FspPosixMapSidToUid(IntPtr sid, out uint uid);
+}
+'@
+    function Convert-SidToUid([Security.Principal.SecurityIdentifier] $Sid) {
+        $bytes = [byte[]]::new($Sid.BinaryLength)
+        $Sid.GetBinaryForm($bytes, 0)
+        $pin = [Runtime.InteropServices.GCHandle]::Alloc($bytes, 'Pinned')
+        try {
+            [uint32] $id = 0
+            $status = [MatrixWinFsp]::FspPosixMapSidToUid($pin.AddrOfPinnedObject(), [ref] $id)
+            if ($status -ne 0) { throw "WinFsp SID mapping failed: $status" }
+            $id
+        } finally {
+            $pin.Free()
+        }
+    }
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $owner = Convert-SidToUid $identity.User
+        $groupSid = (Get-Acl -LiteralPath $seed).GetGroup([Security.Principal.SecurityIdentifier])
+        $group = Convert-SidToUid $groupSid
+    } finally {
+        $identity.Dispose()
+    }
+
     $image = Join-Path $root 'fixture.dwarfs'
-    & $mkdwarfsExe[0].FullName -i $seed -o $image
+    & $mkdwarfsExe[0].FullName -i $seed -o $image "--set-owner=$owner" "--set-group=$group" '--chmod=u+w'
     if ($LASTEXITCODE -ne 0) { throw 'mkdwarfs failed' }
     $hash = (Get-FileHash -LiteralPath $image).Hash
     $dwarfsMount = Join-Path $root 'dwarfs-lower'

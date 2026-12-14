@@ -139,13 +139,14 @@ jobs:
             'querydir*', '-querydir_expire_cache_test'
             'rdwr*', 'lock*', 'exec*', 'getfile*'
             'getvolinfo_test', 'setfileinfo_test', 'flush_test'
+            'getsecurity_test', 'setsecurity_test', 'dirnotify_test', '+oplock*'
           )
           $listArgs = $testFlags + '--list' + $patterns
           $listed = & $testExe @listArgs
           if ($LASTEXITCODE -ne 0) { throw "WinFsp --list failed: $LASTEXITCODE" }
           $cases = @($listed | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\w+_test$' })
           Write-Host "Selected WinFsp cases ($($cases.Count)): $($cases -join ', ')"
-          if ($cases.Count -ne 47 -or @($cases | Sort-Object -Unique).Count -ne 47) {
+          if ($cases.Count -ne 59 -or @($cases | Sort-Object -Unique).Count -ne 59) {
             throw 'Unexpected test selection for pinned WinFsp v2.2B4'
           }
 

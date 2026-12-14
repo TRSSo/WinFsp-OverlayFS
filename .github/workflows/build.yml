@@ -11,6 +11,9 @@ env:
   WINFSP_SHA256: "2ecb5c89405488a95bbd8a01875e02c48534fd37bbdfd84488f7590464d65944"
   WINFSP_TESTS_NAME: "winfsp-tests-2.2.26215.zip"
   WINFSP_TESTS_SHA256: "b91166dc67075a3f784274af43e2c5d015c36e57c598ca74df64467fc97106e5"
+  DWARFS_VER: "v0.15.7"
+  DWARFS_NAME: "dwarfs-0.15.7-Windows-AMD64.7z"
+  DWARFS_SHA256: "42a22273df41026bf6eb6fd6001797213388430cae5a4b1b08dfaebacf5b1d61"
 
 jobs:
   build-and-test:
@@ -68,51 +71,14 @@ jobs:
           throw "Build failed with exit code $LASTEXITCODE"
         }
 
-        Copy-Item -Path "$OUTPUT_NAME" -Destination "${env:ProgramFiles(x86)}\WinFsp\bin\ovlfs.exe" -Force
         Add-Content -Path $env:GITHUB_ENV -Value "OUTPUT_NAME=$OUTPUT_NAME" -Encoding utf8NoBOM
         Get-Item $OUTPUT_NAME | Format-List Name, Length, LastWriteTime
         Get-FileHash $OUTPUT_NAME -Algorithm SHA256 | Format-List Hash, Path
 
-    - name: Run WinFsp external tests and OverlayFS checks
+    - name: Run Windows filesystem tests
       shell: pwsh
-      timeout-minutes: 5
-      run: |
-        $root = Join-Path $env:RUNNER_TEMP ("ovlfs-tests-" + [guid]::NewGuid())
-        $upper = Join-Path $root 'upper'
-        $lower = Join-Path $root 'lower'
-        $winfspBin = Join-Path (${env:ProgramFiles(x86)}) 'WinFsp\bin'
-        $env:PATH = "$winfspBin;$env:PATH"
-        $ErrorActionPreference = 'Stop'
-        $drive = 'O:'
-        $mount = 'O:\'
-        $overlay = $null
-        New-Item -ItemType Directory -Path $upper, $lower | Out-Null
-
-        try {
-          if ([IO.DriveInfo]::GetDrives().Name -contains $mount) {
-            throw "Test drive already exists: $drive"
-          }
-          Set-Content -LiteralPath (Join-Path $lower '.mount-ready') -Value 'ready'
-          $startArgs = '-u "{0}" -l "{1}" -m {2}' -f $upper, $lower, $drive
-          $overlay = Start-Process -FilePath (Join-Path $winfspBin 'ovlfs.exe') -ArgumentList $startArgs -PassThru
-          $deadline = (Get-Date).AddSeconds(20)
-          $ready = [IO.Path]::Combine($mount, '.mount-ready')
-          while (-not [IO.File]::Exists($ready)) {
-            if ($overlay.HasExited) { throw "OverlayFS exited before mount: $($overlay.ExitCode)" }
-            if ((Get-Date) -ge $deadline) { throw 'OverlayFS test mount timed out' }
-            Start-Sleep -Milliseconds 250
-          }
-
-          ./test/overlayfs.ps1 -Mount $mount -Upper $upper -Lower $lower
-          ./test/winfsp-tests.ps1 -Mount $mount -WorkDir $root -Version $env:WINFSP_VER -ArchiveName $env:WINFSP_TESTS_NAME -Sha256 $env:WINFSP_TESTS_SHA256
-        }
-        finally {
-          if ($overlay -and -not $overlay.HasExited) {
-            Stop-Process -Id $overlay.Id -Force -ErrorAction SilentlyContinue
-            $null = $overlay.WaitForExit(5000)
-          }
-          Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
-        }
+      timeout-minutes: 8
+      run: ./test/mount-matrix.ps1 -OverlayPath $env:OUTPUT_NAME
 
     - name: Upload artifact
       uses: actions/upload-artifact@v7

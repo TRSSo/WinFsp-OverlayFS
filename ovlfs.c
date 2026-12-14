@@ -195,7 +195,7 @@ static HANDLE OpenUnderlying(PCWSTR Path, BOOLEAN IsDir, UINT32 Access,
   DWORD Flags = 0;
   if (IsDir)
     Flags |= FILE_FLAG_BACKUP_SEMANTICS;
-  else if (CreateOptions & FILE_WRITE_THROUGH)
+  if (CreateOptions & FILE_WRITE_THROUGH)
     Flags |= FILE_FLAG_WRITE_THROUGH;
   return CreateFileW(Path, Access,
                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
@@ -897,49 +897,68 @@ static NTSTATUS OvlCanDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   return STATUS_SUCCESS;
 }
 
-/* Query the visible layer, and fail closed on errors other than absence. */
+/* Read attributes from the same handle; a pathname attribute lookup can
+   require extra access at the backing filesystem. */
+static NTSTATUS QueryNamedSecurity(PCWSTR Path, BOOLEAN Lower,
+                                    PUINT32 Attributes, PSECURITY_DESCRIPTOR Sd,
+                                    SIZE_T *Size) {
+  BOOLEAN UseUpperPolicy = Lower && !g_LowerHasAcls;
+  HANDLE H = OpenUnderlying(Path, TRUE, Size && !UseUpperPolicy ? READ_CONTROL : 0, 0);
+  if (H == INVALID_HANDLE_VALUE)
+    return W32Err(GetLastError());
+  NTSTATUS R = STATUS_SUCCESS;
+  if (Attributes) {
+    BY_HANDLE_FILE_INFORMATION Info;
+    if (!GetFileInformationByHandle(H, &Info))
+      R = W32Err(GetLastError());
+    else
+      *Attributes = Info.dwFileAttributes & ~FILE_ATTRIBUTE_REPARSE_POINT;
+  }
+  if (NT_SUCCESS(R) && Size)
+    R = UseUpperPolicy ? ReadPathSecurity(g_UpperRoot, Sd, Size)
+                       : ReadSecurity(H, Sd, Size);
+  CloseHandle(H);
+  return R;
+}
+
 static NTSTATUS OvlGetSecurityByName(FSP_FILE_SYSTEM *Fs, PCWSTR Name,
                                      PUINT32 Attributes, PSECURITY_DESCRIPTOR Sd,
                                      SIZE_T *Size) {
   (void)Fs;
-  PWSTR Path = StrCat2(g_UpperRoot, Name);
-  if (!Path)
+  PWSTR Upper = StrCat2(g_UpperRoot, Name);
+  if (!Upper)
     return STATUS_NO_MEMORY;
-  DWORD Attr = GetFileAttributesW(Path);
-  BOOLEAN Lower = FALSE;
-  if (Attr == INVALID_FILE_ATTRIBUTES) {
-    DWORD Error = GetLastError();
-    free(Path);
-    if (!MissingPath(Error))
-      return W32Err(Error);
-    PWSTR Marker = WhiteoutPathOf(Name);
-    if (!Marker)
-      return STATUS_NO_MEMORY;
-    DWORD MarkerAttr = GetFileAttributesW(Marker);
-    Error = MarkerAttr == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
-    free(Marker);
-    if (Error == ERROR_SUCCESS)
-      return STATUS_OBJECT_NAME_NOT_FOUND;
-    if (!MissingPath(Error))
-      return W32Err(Error);
-    Path = StrCat2(g_LowerRoot, Name);
-    if (!Path)
-      return STATUS_NO_MEMORY;
-    Attr = GetFileAttributesW(Path);
-    if (Attr == INVALID_FILE_ATTRIBUTES) {
-      Error = GetLastError();
-      free(Path);
-      return W32Err(Error);
-    }
-    Lower = TRUE;
+  NTSTATUS R = QueryNamedSecurity(Upper, FALSE, Attributes, Sd, Size);
+  if (R != STATUS_OBJECT_NAME_NOT_FOUND && R != STATUS_OBJECT_PATH_NOT_FOUND) {
+    free(Upper);
+    return R;
   }
-  if (Attributes)
-    *Attributes = Attr & ~FILE_ATTRIBUTE_REPARSE_POINT;
-  NTSTATUS R = STATUS_SUCCESS;
-  if (Size)
-    R = Lower ? ReadLowerSecurity(Path, Sd, Size) : ReadPathSecurity(Path, Sd, Size);
-  free(Path);
-  return R;
+  /* A missing parent in one layer is not a missing parent in the overlay. */
+  PCWSTR Last = wcsrchr(Name, L'\\');
+  BOOLEAN UpperParentExists = FALSE;
+  if (Last) {
+    Upper[wcslen(g_UpperRoot) + (Last - Name)] = L'\0';
+    DWORD Attr = GetFileAttributesW(Upper);
+    UpperParentExists = Attr != INVALID_FILE_ATTRIBUTES && (Attr & FILE_ATTRIBUTE_DIRECTORY);
+  }
+  free(Upper);
+  PWSTR Marker = WhiteoutPathOf(Name);
+  if (!Marker)
+    return STATUS_NO_MEMORY;
+  DWORD MarkerAttr = GetFileAttributesW(Marker);
+  DWORD Error = MarkerAttr == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+  free(Marker);
+  if (Error == ERROR_SUCCESS)
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+  if (!MissingPath(Error))
+    return W32Err(Error);
+  PWSTR Lower = StrCat2(g_LowerRoot, Name);
+  if (!Lower)
+    return STATUS_NO_MEMORY;
+  R = QueryNamedSecurity(Lower, TRUE, Attributes, Sd, Size);
+  free(Lower);
+  return R == STATUS_OBJECT_PATH_NOT_FOUND && UpperParentExists
+             ? STATUS_OBJECT_NAME_NOT_FOUND : R;
 }
 
 static NTSTATUS OvlGetSecurity(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
@@ -1043,8 +1062,8 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   if (!Upper)
     return STATUS_NO_MEMORY;
 
-  DWORD UpperAttr = GetFileAttributesW(Upper);
-  BOOLEAN UpperExists = UpperAttr != INVALID_FILE_ATTRIBUTES;
+  HANDLE h = OpenUnderlying(Upper, TRUE, GrantedAccess, CreateOptions);
+  BOOLEAN UpperExists = h != INVALID_HANDLE_VALUE;
   if (!UpperExists) {
     DWORD Error = GetLastError();
     if (!MissingPath(Error)) {
@@ -1054,18 +1073,10 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   }
   PWSTR Lower = 0;
   BOOLEAN LowerExists = FALSE;
-  HANDLE h = INVALID_HANDLE_VALUE;
   BOOLEAN Copied = FALSE;
   NTSTATUS R;
 
   if (UpperExists) {
-    h = OpenUnderlying(Upper, (UpperAttr & FILE_ATTRIBUTE_DIRECTORY) != 0,
-                       GrantedAccess, CreateOptions);
-    if (h == INVALID_HANDLE_VALUE) {
-      R = W32Err(GetLastError());
-      free(Upper);
-      return R;
-    }
     LowerExists = IsLowerExists(FileName, &Lower);
   } else {
     if (WhiteoutExistsAt(FileName)) {

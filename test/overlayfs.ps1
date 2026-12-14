@@ -210,9 +210,9 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label, [sw
             $mount = 'O:\'
             if ([IO.DriveInfo]::GetDrives().Name -contains $mount) { throw 'Test drive O: is already occupied' }
         }
-        $visible = Join-Path $mount 'config.txt'
-        $deleted = Join-Path $mount 'remove-me.txt'
-        $added = Join-Path $mount 'upper-only.txt'
+        $visible = [IO.Path]::Combine($mount, 'config.txt')
+        $deleted = [IO.Path]::Combine($mount, 'remove-me.txt')
+        $added = [IO.Path]::Combine($mount, 'upper-only.txt')
         $trace = Join-Path $root "$Label-$phase.trace"
         $overlay = Start-Filesystem $overlayExe @('-l', $Lower, '-u', $Upper, '-m', $mountPoint, '-d', '-1', '-D', $trace)
         try {

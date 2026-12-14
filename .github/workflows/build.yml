@@ -143,6 +143,22 @@ jobs:
             'delete_test'
             'rdwr_cached_append_test'
             'rdwr_writethru_test'
+            'create_fileattr_test'
+            'create_readonlydir_test'
+            'create_share_test'
+            'create_sd_test'
+            'setfileinfo_test'
+            'delete_pending_test'
+            'rename_backslash_test'
+            'rename_caseins_test'
+            'rdwr_noncached_test'
+            'rdwr_noncached_append_test'
+            'rdwr_cached_overlapped_test'
+            'rdwr_writethru_append_test'
+            'rdwr_mmap_test'
+            'querydir_buffer_overflow_test'
+            'querydir_namelen_test'
+            'flush_test'
           )
           foreach ($name in $cases) {
             $testDir = Join-Path $mount $name

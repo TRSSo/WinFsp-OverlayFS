@@ -134,8 +134,7 @@ jobs:
           foreach ($name in @('create_test', 'rdwr_cached_test', 'querydir_test', 'rename_test')) {
             $testDir = Join-Path $mount $name
             [IO.Directory]::CreateDirectory($testDir) | Out-Null
-            # Tell the suite this is a directory mount, not a bare volume.
-            $testArgs = @('--external', "--mountpoint=$mount", '--resilient', '--case-insensitive-cmp', $name)
+            $testArgs = @('--external', '--resilient', '--case-insensitive-cmp', $name)
             $stdout = Join-Path $root "$name.stdout.log"
             $stderr = Join-Path $root "$name.stderr.log"
             $test = Start-Process -FilePath $testExe -WorkingDirectory $testDir -ArgumentList $testArgs -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru

@@ -1953,15 +1953,6 @@ static VOID OvlCleanup(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName,
     return; /* 时间/归档位等由底层 NTFS 自行维护 */
   }
 
-  if (Desc->IsLink) {
-    if (Desc->UpperExists &&
-        !(Desc->IsDirectory ? RemoveDirectoryW(Desc->UpperPath) : DeleteFileW(Desc->UpperPath)))
-      return;
-    if (Desc->LowerAttributes != INVALID_FILE_ATTRIBUTES)
-      MakeWhiteout(Desc->RelName);
-    return;
-  }
-
   /* DELETE_ON_CLOSE may reach Cleanup without passing through CanDelete. */
   if (!NT_SUCCESS(OvlCanDelete(Fs, FileContext, FileName)))
     return;
@@ -1978,9 +1969,11 @@ static VOID OvlCleanup(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName,
 
   BOOL Deleted;
   if (Desc->IsDirectory) {
-    Deleted = DeleteUpperDirectory(Desc->UpperPath);
+    Deleted = Desc->IsLink ? RemoveDirectoryW(Desc->UpperPath) :
+                            DeleteUpperDirectory(Desc->UpperPath);
   } else {
-    SetFileAttributesW(Desc->UpperPath, FILE_ATTRIBUTE_NORMAL);
+    if (!Desc->IsLink)
+      SetFileAttributesW(Desc->UpperPath, FILE_ATTRIBUTE_NORMAL);
     Deleted = DeleteFileW(Desc->UpperPath);
   }
   FinishWhiteout(Marker, Deleted ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL);

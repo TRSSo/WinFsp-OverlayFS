@@ -477,16 +477,19 @@ static int TestOpenLookupError(void) {
   return 0;
 }
 
-static int TestDeletePublication(BOOL Directory) {
+static int TestDeletePublication(BOOL Directory, BOOL Link) {
   static WCHAR FileName[] = L"\\delete-publication.txt";
   static WCHAR DirName[] = L"\\delete-publication-dir";
-  PWSTR Name = Directory ? DirName : FileName;
+  static WCHAR FileLink[] = L"\\delete-upper-file-link";
+  static WCHAR DirLink[] = L"\\delete-upper-dir-link";
+  PWSTR Name = Link ? (Directory ? DirLink : FileLink) : (Directory ? DirName : FileName);
   OVL_DESC Desc = {0};
   Desc.RelName = Name;
   Desc.UpperPath = StrCat2(g_UpperRoot, Name);
   Desc.LowerAttributes = GetLowerAttributes(Name, &Desc.LowerPath);
   Desc.UpperExists = TRUE;
   Desc.IsDirectory = Directory;
+  Desc.IsLink = Link;
   PWSTR Marker = WhiteoutPathOf(Name);
   if (!Desc.UpperPath || !Desc.LowerPath || !Marker)
     return 42;
@@ -496,7 +499,8 @@ static int TestDeletePublication(BOOL Directory) {
   BlockedMarker = NULL;
   if (GetFileAttributesW(Desc.UpperPath) == INVALID_FILE_ATTRIBUTES ||
       GetFileAttributesW(Marker) != INVALID_FILE_ATTRIBUTES) {
-    fprintf(stderr, "Marker creation failure removed the upper entry: directory=%d\n", Directory);
+    fprintf(stderr, "Marker creation failure removed the upper entry: directory=%d link=%d\n",
+            Directory, Link);
     return 43;
   }
 
@@ -598,9 +602,13 @@ int wmain(int argc, wchar_t **argv) {
     } else if (!wcscmp(argv[3], L"open-lookup")) {
       Result = TestOpenLookupError();
     } else if (!wcscmp(argv[3], L"delete-publication")) {
-      Result = TestDeletePublication(FALSE);
+      Result = TestDeletePublication(FALSE, FALSE);
       if (!Result)
-        Result = TestDeletePublication(TRUE);
+        Result = TestDeletePublication(TRUE, FALSE);
+    } else if (!wcscmp(argv[3], L"delete-link")) {
+      Result = TestDeletePublication(FALSE, TRUE);
+      if (!Result)
+        Result = TestDeletePublication(TRUE, TRUE);
     } else if (!wcscmp(argv[3], L"delete-staged")) {
       Result = TestStagedDirectoryDelete();
     } else {

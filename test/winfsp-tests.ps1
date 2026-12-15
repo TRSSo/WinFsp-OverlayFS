@@ -16,6 +16,8 @@ if (($Mode -eq 'Drive') -ne ([IO.Path]::GetPathRoot($Mount) -eq $Mount)) {
 $testFlags = @('--external', '--resilient', '--case-insensitive-cmp')
 $patterns = @(
   'create*', '-create_backup_test', '-create_restore_test'
+  # Extended POSIX semantics are not advertised. The mount matrix checks
+  # rejection on OverlayFS separately from the native NTFS/MemFS controls.
   'delete*', '-delete_ex_test'
   'rename*', '-rename_ex_test'
   # The upstream expiry case has no external-mount body. The mount matrix

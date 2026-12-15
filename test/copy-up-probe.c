@@ -1937,7 +1937,112 @@ static int TestMountedDirectoryCache(PCWSTR Path, PCWSTR Backing, DWORD Timeout)
   return 0;
 }
 
+
+typedef NTSTATUS (NTAPI *SET_FILE_INFORMATION)(HANDLE, PIO_STATUS_BLOCK, PVOID,
+                                                ULONG, FILE_INFORMATION_CLASS);
+
+static HANDLE OpenPosixProbeFile(PCWSTR Path, DWORD Access, DWORD Disposition) {
+  return CreateFileW(Path, Access, OVL_SHARE, NULL, Disposition,
+                     FILE_ATTRIBUTE_NORMAL, NULL);
+}
+
+static BOOL ReadPosixProbeByte(HANDLE H, CHAR Expected) {
+  CHAR Byte;
+  DWORD N;
+  return H != INVALID_HANDLE_VALUE &&
+         SetFilePointer(H, 0, NULL, FILE_BEGIN) == 0 &&
+         ReadFile(H, &Byte, sizeof Byte, &N, NULL) && N == 1 && Byte == Expected;
+}
+
+static BOOL WritePosixProbeByte(HANDLE H, CHAR Byte) {
+  DWORD N;
+  return H != INVALID_HANDLE_VALUE &&
+         WriteFile(H, &Byte, sizeof Byte, &N, NULL) && N == 1;
+}
+
+/* Exercise both extended operations, not just the volume capability bit. */
+static int TestPosixBoundary(PCWSTR Dir, BOOL Supported) {
+  static const WCHAR NewName[] = L"live";
+  typedef struct {
+    ULONG Flags;
+    HANDLE RootDirectory;
+    ULONG FileNameLength;
+    WCHAR FileName[ARRAYSIZE(NewName)];
+  } PROBE_RENAME;
+  enum { DispositionEx = 64, RenameEx = 65 };
+  SET_FILE_INFORMATION SetInfo = (SET_FILE_INFORMATION)GetProcAddress(
+      GetModuleHandleW(L"ntdll.dll"), "NtSetInformationFile");
+  PWSTR Live = StrCat2(Dir, L"\\live"), Incoming = StrCat2(Dir, L"\\incoming");
+  HANDLE Old = INVALID_HANDLE_VALUE, Source = INVALID_HANDLE_VALUE;
+  HANDLE Current = INVALID_HANDLE_VALUE, Replacement = INVALID_HANDLE_VALUE;
+  NTSTATUS Rename = STATUS_UNSUCCESSFUL, Unlink = STATUS_UNSUCCESSFUL;
+  int Result = 180;
+  if (!SetInfo || !Live || !Incoming)
+    goto End;
+  Old = OpenPosixProbeFile(Live, GENERIC_READ | GENERIC_WRITE, CREATE_NEW);
+  Source = OpenPosixProbeFile(Incoming, GENERIC_READ | GENERIC_WRITE | DELETE, CREATE_NEW);
+  if (!WritePosixProbeByte(Old, 'a') || !WritePosixProbeByte(Source, 'b'))
+    goto End;
+
+  PROBE_RENAME Info = {0};
+  Info.Flags = 3; /* REPLACE_IF_EXISTS | POSIX_SEMANTICS */
+  Info.FileNameLength = sizeof NewName - sizeof(WCHAR);
+  memcpy(Info.FileName, NewName, Info.FileNameLength);
+  IO_STATUS_BLOCK Io = {0};
+  Rename = SetInfo(Source, &Io, &Info, FIELD_OFFSET(PROBE_RENAME, FileName) +
+                   Info.FileNameLength, (FILE_INFORMATION_CLASS)RenameEx);
+
+  ULONG Disposition = 3; /* DELETE | POSIX_SEMANTICS */
+  if (!Supported) {
+    Unlink = SetInfo(Source, &Io, &Disposition, sizeof Disposition,
+                     (FILE_INFORMATION_CLASS)DispositionEx);
+    Current = OpenPosixProbeFile(Live, GENERIC_READ, OPEN_EXISTING);
+    Replacement = OpenPosixProbeFile(Incoming, GENERIC_READ, OPEN_EXISTING);
+    if (Rename == STATUS_INVALID_PARAMETER && Unlink == STATUS_INVALID_PARAMETER &&
+        ReadPosixProbeByte(Old, 'a') && ReadPosixProbeByte(Current, 'a') &&
+        ReadPosixProbeByte(Replacement, 'b'))
+      Result = 0;
+    goto End;
+  }
+
+  if (!NT_SUCCESS(Rename) || !ReadPosixProbeByte(Old, 'a'))
+    goto End;
+  if (GetFileAttributesW(Incoming) != INVALID_FILE_ATTRIBUTES ||
+      GetLastError() != ERROR_FILE_NOT_FOUND)
+    goto End;
+  Current = OpenPosixProbeFile(Live, GENERIC_READ, OPEN_EXISTING);
+  if (!ReadPosixProbeByte(Current, 'b'))
+    goto End;
+  Unlink = SetInfo(Source, &Io, &Disposition, sizeof Disposition,
+                   (FILE_INFORMATION_CLASS)DispositionEx);
+  if (!NT_SUCCESS(Unlink))
+    goto End;
+  CloseHandle(Source);
+  Source = INVALID_HANDLE_VALUE;
+  if (GetFileAttributesW(Live) != INVALID_FILE_ATTRIBUTES ||
+      GetLastError() != ERROR_FILE_NOT_FOUND || !ReadPosixProbeByte(Current, 'b'))
+    goto End;
+  Replacement = OpenPosixProbeFile(Live, GENERIC_READ | GENERIC_WRITE, CREATE_NEW);
+  if (WritePosixProbeByte(Replacement, 'c') && ReadPosixProbeByte(Replacement, 'c') &&
+      ReadPosixProbeByte(Current, 'b') && ReadPosixProbeByte(Old, 'a'))
+    Result = 0;
+
+End:
+  if (Replacement != INVALID_HANDLE_VALUE) CloseHandle(Replacement);
+  if (Current != INVALID_HANDLE_VALUE) CloseHandle(Current);
+  if (Source != INVALID_HANDLE_VALUE) CloseHandle(Source);
+  if (Old != INVALID_HANDLE_VALUE) CloseHandle(Old);
+  if (Result)
+    fprintf(stderr, "POSIX boundary: supported=%d rename=0x%08lX unlink=0x%08lX last=%lu\n",
+            Supported, (ULONG)Rename, (ULONG)Unlink, GetLastError());
+  free(Incoming);
+  free(Live);
+  return Result;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 4 && !wcscmp(argv[1], L"--posix-boundary"))
+    return TestPosixBoundary(argv[3], !wcscmp(argv[2], L"native"));
   if (argc == 5 && !wcscmp(argv[1], L"--directory-cache"))
     return TestMountedDirectoryCache(argv[2], argv[3], wcstoul(argv[4], NULL, 10));
   if (argc == 6 && !wcscmp(argv[1], L"--stream-cache"))

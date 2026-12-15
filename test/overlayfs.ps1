@@ -449,6 +449,18 @@ function Test-MountedStreams([string] $Mount, [string] $Lower, [string] $Upper,
     Write-Host "PASS mounted file ADS / $Label / $Phase"
 }
 
+function Test-PosixBoundary($Mount, $Upper, $Probe, $Label, $Phase) {
+    foreach ($mode in @('overlay', 'native')) {
+        $parent = if ($mode -eq 'native') { $Upper } else { $Mount }
+        $dir = Join-Path $parent "posix-$mode-$Phase"
+        $null = [IO.Directory]::CreateDirectory($dir)
+        & $Probe '--posix-boundary' $mode $dir
+        if ($LASTEXITCODE -ne 0) { throw "POSIX unlink/rename $mode control failed: $LASTEXITCODE" }
+        Remove-Item -LiteralPath $dir -Recurse -ErrorAction Stop
+        Write-Host "PASS POSIX unlink/rename boundary / $Label / $Phase / $mode"
+    }
+}
+
 function Test-MountedDirectoryCache($Mount, $Upper, $Probe, $Label, $Phase, $TimeoutMs) {
     $leaf = "dir-cache-$Phase"
     & $Probe '--directory-cache' (Join-Path $Mount $leaf) (Join-Path $Upper $leaf) $TimeoutMs

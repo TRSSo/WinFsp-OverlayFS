@@ -1300,6 +1300,13 @@ static int TestGuidIdentity(PCWSTR Path) {
   }
   Data->ReparseGuid = Id;
   Data->ReparseDataLength = 3;
+  if (!DeviceIoControl(H, FSCTL_GET_REPARSE_POINT, NULL, 0, &Output,
+                        sizeof Output, &Bytes, NULL) ||
+      Bytes != OPAQUE_HEADER + 3 || memcmp(&Raw, &Output, Bytes))
+    return 125;
+  /* NTFS can defer the directory entry's reparse attribute until the
+     modifying handle is closed, even though GET sees the new record. */
+  CloseHandle(H);
   WIN32_FIND_DATAW Entry = {0};
   HANDLE Find = FindFirstFileW(Path, &Entry);
   if (Find == INVALID_HANDLE_VALUE || Entry.dwReserved0 != Data->ReparseTag) {
@@ -1309,10 +1316,10 @@ static int TestGuidIdentity(PCWSTR Path) {
     return 124;
   }
   FindClose(Find);
-  if (!DeviceIoControl(H, FSCTL_GET_REPARSE_POINT, NULL, 0, &Output,
-                        sizeof Output, &Bytes, NULL) ||
-      Bytes != OPAQUE_HEADER + 3 || memcmp(&Raw, &Output, Bytes))
-    return 125;
+  H = CreateFileW(Path, FILE_WRITE_ATTRIBUTES, OVL_SHARE, NULL, OPEN_EXISTING,
+                  FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  if (H == INVALID_HANDLE_VALUE)
+    return 126;
   Data->ReparseDataLength = 0;
   if (!DeviceIoControl(H, FSCTL_DELETE_REPARSE_POINT, &Raw, OPAQUE_HEADER,
                         NULL, 0, &Bytes, NULL))

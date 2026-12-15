@@ -4,6 +4,11 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      benchmark:
+        description: Run the Windows mount benchmark
+        type: boolean
+        default: false
 
 env:
   WINFSP_VER: "v2.2B4"
@@ -77,12 +82,22 @@ jobs:
 
     - name: Run Windows filesystem tests
       shell: pwsh
-      timeout-minutes: 8
+      timeout-minutes: 15
+      env:
+        RUN_MOUNT_BENCHMARK: ${{ inputs.benchmark || github.head_ref == 'perf/windows-mount-benchmark' }}
       run: |
         $probe = Join-Path $env:RUNNER_TEMP 'copy-up-probe.exe'
         cl /utf-8 /O2 /W3 /I "${env:ProgramFiles(x86)}\WinFsp\inc" test/copy-up-probe.c "/Fo:$env:RUNNER_TEMP\copy-up-probe.obj" /link /LIBPATH:"${env:ProgramFiles(x86)}\WinFsp\lib" winfsp-x64.lib advapi32.lib "/OUT:$probe"
         if ($LASTEXITCODE -ne 0) { throw "Copy-up test helper build failed: $LASTEXITCODE" }
-        ./test/mount-matrix.ps1 -OverlayPath $env:OUTPUT_NAME -CopyProbePath $probe
+        ./test/mount-matrix.ps1 -OverlayPath $env:OUTPUT_NAME -CopyProbePath $probe -Benchmark:($env:RUN_MOUNT_BENCHMARK -eq 'true')
+
+    - name: Upload benchmark samples
+      if: ${{ inputs.benchmark || github.head_ref == 'perf/windows-mount-benchmark' }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: windows-mount-benchmark
+        path: windows-mount-bench.csv
+        if-no-files-found: error
 
     - name: Upload artifact
       uses: actions/upload-artifact@v7

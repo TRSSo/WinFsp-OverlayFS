@@ -1105,13 +1105,17 @@ End:
 }
 
 static int TestPosixDirectoryRenameAnchor(PCWSTR Src, PCWSTR Dst, PCWSTR BackingSrc,
-                                          PCWSTR Moved, PCWSTR BackingDst, PCWSTR WrongDst) {
+                                          PCWSTR Moved, PCWSTR BackingDst, PCWSTR WrongDst,
+                                          BOOL Merged) {
   HANDLE Source = OpenUnderlying(Src, TRUE, DELETE | SYNCHRONIZE, 0);
   NTSTATUS R = STATUS_UNSUCCESSFUL;
   int Step = 1;
   PWSTR Child = StrCat2(BackingDst, L"\\child");
   PWSTR ReplacementChild = StrCat2(BackingSrc, L"\\child");
-  if (Source == INVALID_HANDLE_VALUE || !Child || !ReplacementChild)
+  PWSTR MovedChild = Merged ? StrCat2(Moved, L"\\child") : NULL;
+  PWSTR CopiedChild = Merged ? StrCat2(BackingSrc, L"\\lower-child") : NULL;
+  if (Source == INVALID_HANDLE_VALUE || !Child || !ReplacementChild ||
+      (Merged && (!MovedChild || !CopiedChild)))
     goto End;
 
   Step = 2;
@@ -1125,10 +1129,28 @@ static int TestPosixDirectoryRenameAnchor(PCWSTR Src, PCWSTR Dst, PCWSTR Backing
 
   Step = 3;
   R = ProbeRenamePathEx(Source, Src, Dst, 2);
+  if (Merged) {
+    if (R != STATUS_FILE_DELETED || !PosixPathIs(MovedChild, 'a') ||
+        !PosixPathIs(CopiedChild, 0) || GetFileAttributesW(BackingDst) != INVALID_FILE_ATTRIBUTES)
+      goto End;
+
+    Step = 4;
+    CloseHandle(Source);
+    Source = INVALID_HANDLE_VALUE;
+    if (!RemoveDirectoryW(BackingSrc) || !MoveFileExW(Moved, BackingSrc, 0))
+      goto End;
+    Source = OpenUnderlying(Src, TRUE, DELETE | SYNCHRONIZE, 0);
+    if (Source == INVALID_HANDLE_VALUE)
+      goto End;
+    R = ProbeRenamePathEx(Source, Src, Dst, 2);
+    if (NT_SUCCESS(R) && PosixPathIs(Child, 'a'))
+      Step = 0;
+    goto End;
+  }
   if (!NT_SUCCESS(R))
     goto End;
 
-  Step = 4;
+  Step = 5;
   if (PosixPathIs(Child, 'a') && GetFileAttributesW(BackingSrc) != INVALID_FILE_ATTRIBUTES &&
       PosixPathIs(ReplacementChild, 0) && GetFileAttributesW(Moved) == INVALID_FILE_ATTRIBUTES &&
       GetFileAttributesW(WrongDst) == INVALID_FILE_ATTRIBUTES)
@@ -1140,12 +1162,15 @@ End:
   if (Source != INVALID_HANDLE_VALUE) CloseHandle(Source);
   free(Child);
   free(ReplacementChild);
+  free(MovedChild);
+  free(CopiedChild);
   return Step ? 195 : 0;
 }
 
 static int RunPosixProbe(int argc, wchar_t **argv) {
-  if (argc == 8 && !wcscmp(argv[1], L"--posix-directory-rename-anchor"))
-    return TestPosixDirectoryRenameAnchor(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
+  if (argc == 9 && !wcscmp(argv[1], L"--posix-directory-rename-anchor"))
+    return TestPosixDirectoryRenameAnchor(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7],
+                                          !wcscmp(argv[8], L"merged"));
   if (argc == 8 && !wcscmp(argv[1], L"--posix-rename-anchor"))
     return TestPosixRenameAnchor(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
   if (argc == 7 && !wcscmp(argv[1], L"--posix-no-replace"))

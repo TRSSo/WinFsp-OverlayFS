@@ -3920,7 +3920,16 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   /* 先把 Lower 中混合的文件全部递归 Copy-Up 到 Upper，避免 Rename 时丢失 */
   if (!Link && Source.LowerAttributes != INVALID_FILE_ATTRIBUTES &&
       (!Desc->UpperExists || (!CaseOnly && Desc->IsDirectory && HasLowerDirectory(&Source)))) {
-    R = CaseOnly ? EnsureUpperWritable(Desc) : EnsureUpperRecursive(Desc->RelName);
+    if (CaseOnly)
+      R = EnsureUpperWritable(Desc);
+    else {
+      /* Copy-up publishes at the old name before moving to the new directory.
+         Preparing the destination's parents does not prepare the source's. */
+      if (!Desc->UpperExists)
+        R = EnsureUpperParents(Desc->RelName);
+      if (NT_SUCCESS(R))
+        R = EnsureUpperRecursive(Desc->RelName);
+    }
     if (!NT_SUCCESS(R)) {
       free(NewLower);
       free(NewUpper);

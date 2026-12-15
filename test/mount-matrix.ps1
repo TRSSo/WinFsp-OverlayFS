@@ -121,6 +121,25 @@ function Test-PosixCrossRename($Mount, $Upper, $Lower, $Phase, $SourceLayer, $Ki
     }
 }
 
+function Test-LowerOnlyCrossParentRename($Mount, $Upper, $Lower, $Label, $Phase) {
+    $src = 'ordinary-cross-left\move.txt'
+    $dst = 'ordinary-cross-right\move.txt'
+    if ($Phase -eq 'write') {
+        if ([IO.Directory]::Exists((Join-Path $Upper 'ordinary-cross-left')) -or
+            [IO.Directory]::Exists((Join-Path $Upper 'ordinary-cross-right'))) {
+            throw 'Ordinary cross-directory rename fixture already has an upper parent'
+        }
+        [IO.File]::Move((Join-Path $Mount $src), (Join-Path $Mount $dst))
+    }
+    if ([IO.File]::Exists((Join-Path $Mount $src)) -or [IO.File]::Exists((Join-Path $Lower $dst))) {
+        throw 'Ordinary cross-directory rename did not isolate the source and destination'
+    }
+    Assert-Content $Mount $dst 'moved'
+    Assert-Content $Lower $src 'moved'
+    Assert-Content $Mount 'ordinary-cross-right\anchor.txt' 'anchor'
+    Write-Host "PASS ordinary cross-directory rename with lower-only parents / $Label / $Phase"
+}
+
 function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase) {
     $cases = @('upper', 'shadow', 'lower')
     foreach ($kind in $cases) {
@@ -388,6 +407,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-VolumeAbsoluteLinks $mount $Lower $copyProbe $phase
                 Test-OpaqueReparseData $mount (Join-Path $root "$Label-host-targets") $Upper $copyProbe $phase
                 Test-MountedStreams $mount $Lower $Upper $Label $phase
+                Test-LowerOnlyCrossParentRename $mount $Upper $Lower $Label $phase
                 Test-PosixWhiteout $mount $Upper $Lower $copyProbe $Label $phase
                 Test-PosixBoundary $mount $Upper $copyProbe $Label $phase
                 Test-MountedDirectoryCache $mount $Upper $copyProbe $Label $phase $cacheTimeoutMs
@@ -464,6 +484,10 @@ try {
     if ($fs -ne 'NTFS') { throw "Expected NTFS runner backing volume, got $fs" }
     [IO.File]::WriteAllText((Join-Path $seed 'config.txt'), 'seed')
     [IO.File]::WriteAllText((Join-Path $seed 'ads-live.txt'), 'ADS host main data')
+    $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'ordinary-cross-left'))
+    $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'ordinary-cross-right'))
+    [IO.File]::WriteAllText((Join-Path $seed 'ordinary-cross-left\move.txt'), 'moved')
+    [IO.File]::WriteAllText((Join-Path $seed 'ordinary-cross-right\anchor.txt'), 'anchor')
     foreach ($phase in @('write', 'remount')) {
         foreach ($kind in @('upper', 'shadow', 'lower')) {
             if ($kind -ne 'upper') {

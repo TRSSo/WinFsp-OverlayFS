@@ -284,6 +284,28 @@ function Test-PosixWhiteoutPreflight($Mount, $Upper, $Lower, $Label, $Phase) {
     }
 }
 
+function Test-LegacyReadonlyDelete($Mount, $Upper, $Lower, $Label, $Phase) {
+    $name = "legacy-readonly-delete-$Phase-shadow"
+    $path = Join-Path $Upper $name
+    [IO.File]::WriteAllText($path, 'r')
+    [IO.File]::SetAttributes($path, [IO.FileAttributes]::ReadOnly)
+    & $copyProbe '--legacy-readonly-delete' 'shadow' (Join-Path $Mount $name)
+    if ($LASTEXITCODE -ne 0) { throw "Legacy read-only deletion failed: $Label / $Phase / shadow" }
+    Assert-Content $Lower $name 'l'
+    Write-Host "PASS legacy read-only delete / $Label / $Phase / shadow"
+
+    if ($Label -eq 'ntfs-ntfs') {
+        $name = "legacy-readonly-delete-$Phase-lower"
+        & $copyProbe '--legacy-readonly-delete' 'lower' (Join-Path $Mount $name)
+        if ($LASTEXITCODE -ne 0) { throw "Legacy read-only deletion failed: $Label / $Phase / lower" }
+        Assert-Content $Lower $name 'l'
+        if (!([IO.File]::GetAttributes((Join-Path $Lower $name)) -band [IO.FileAttributes]::ReadOnly)) {
+            throw "Legacy delete changed the read-only lower object: $name"
+        }
+        Write-Host "PASS legacy read-only delete / $Label / $Phase / lower"
+    }
+}
+
 function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase) {
     $cases = @('upper', 'shadow', 'lower')
     foreach ($kind in $cases) {
@@ -327,6 +349,7 @@ function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase
                 Write-Host "PASS cross-directory POSIX replace / $Label / $Phase / $sourceLayer / $kind"
             }
         }
+        Test-LegacyReadonlyDelete $Mount $Upper $Lower $Label $Phase
         Test-PosixWhiteoutPreflight $Mount $Upper $Lower $Label $Phase
         Test-PosixRenameRollback $Mount $Upper $Lower $Label $Phase
         Test-ReadonlyRenameCases $Mount $Upper $Lower $Label $Phase
@@ -669,6 +692,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $seed 'ordinary-cross-left\move.txt'), 'moved')
     [IO.File]::WriteAllText((Join-Path $seed 'ordinary-cross-right\anchor.txt'), 'anchor')
     foreach ($phase in @('write', 'remount')) {
+        [IO.File]::WriteAllText((Join-Path $seed "legacy-readonly-delete-$Phase-shadow"), 'l')
         foreach ($case in @('upper', 'lower', 'acl')) {
             $dir = Join-Path $seed "posix-preflight-$Phase-$case"
             $null = [IO.Directory]::CreateDirectory($dir)
@@ -799,6 +823,11 @@ try {
     $ntfsLower = Join-Path $root 'ntfs-lower'
     Copy-Item -LiteralPath $seed -Destination $ntfsLower -Recurse
     New-RelativeLinkFixture $ntfsLower
+    foreach ($phase in @('write', 'remount')) {
+        $path = Join-Path $ntfsLower "legacy-readonly-delete-$Phase-lower"
+        [IO.File]::WriteAllText($path, 'l')
+        [IO.File]::SetAttributes($path, [IO.FileAttributes]::ReadOnly)
+    }
     foreach ($phase in @('write', 'remount')) {
         foreach ($held in @('closed', 'live')) {
             $dir = Join-Path $ntfsLower "readonly-rename-$Phase-lower-$held"

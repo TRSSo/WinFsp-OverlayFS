@@ -156,7 +156,7 @@ function Test-PosixDirectoryCases($Mount, $Upper, $Lower, $Label, $Phase) {
             if ($kind -eq 'upper-child') { [IO.File]::WriteAllText((Join-Path $dir 'child'), 'upper') }
         }
         if ($kind -eq 'markers') { [IO.File]::Delete((Join-Path $path 'child')) }
-        & $copyProbe '--posix-directory' $path $cases[$kind]
+        & $copyProbe '--posix-directory' $path $cases[$kind] 'isolate'
         if ($LASTEXITCODE -ne 0) { throw "POSIX directory unlink failed: $Label / $Phase / $kind" }
         if ($kind -eq 'lower-child') { Assert-Content $path 'child' 'lower' }
         if ($kind -eq 'upper-child') { Assert-Content $path 'child' 'upper' }

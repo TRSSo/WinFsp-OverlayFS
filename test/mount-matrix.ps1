@@ -144,6 +144,9 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                     throw 'CreateNew did not publish an upper file after the backing error cleared'
                 }
                 Write-Host "PASS create stops on backing lookup errors and can retry / $Label"
+                & $copyProbe $Lower $Upper 'basic-info'
+                if ($LASTEXITCODE -ne 0) { throw "Basic information update failed its checks: $LASTEXITCODE" }
+                Write-Host "PASS basic information updates use one backing operation / $Label"
                 & $copyProbe $Lower $Upper 'create-rollback'
                 if ($LASTEXITCODE -ne 0) { throw "Create rollback failed its checks: $LASTEXITCODE" }
                 [IO.File]::Open((Join-Path $mount 'create-rollback.txt'), [IO.FileMode]::CreateNew).Dispose()

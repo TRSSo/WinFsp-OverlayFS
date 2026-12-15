@@ -2152,20 +2152,16 @@ static NTSTATUS OvlSetBasicInfo(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   if (!NT_SUCCESS(R))
     return R;
 
-  if (FileAttributes != INVALID_FILE_ATTRIBUTES &&
-      !SetFileAttributesW(Desc->UpperPath, FileAttributes))
-    return W32Err(GetLastError());
-
-  if (CreationTime || LastAccessTime || LastWriteTime) {
-    FILETIME C, A, W;
-    if (CreationTime)
-      *(UINT64 *)&C = CreationTime;
-    if (LastAccessTime)
-      *(UINT64 *)&A = LastAccessTime;
-    if (LastWriteTime)
-      *(UINT64 *)&W = LastWriteTime;
-    if (!SetFileTime(Desc->Handle, CreationTime ? &C : 0,
-                     LastAccessTime ? &A : 0, LastWriteTime ? &W : 0))
+  if (FileAttributes != INVALID_FILE_ATTRIBUTES || CreationTime || LastAccessTime ||
+      LastWriteTime) {
+    FILE_BASIC_INFO Basic = {0};
+    Basic.FileAttributes = FileAttributes != INVALID_FILE_ATTRIBUTES
+                               ? (FileAttributes ? FileAttributes : FILE_ATTRIBUTE_NORMAL)
+                               : 0;
+    Basic.CreationTime.QuadPart = (LONGLONG)CreationTime;
+    Basic.LastAccessTime.QuadPart = (LONGLONG)LastAccessTime;
+    Basic.LastWriteTime.QuadPart = (LONGLONG)LastWriteTime;
+    if (!SetFileInformationByHandle(Desc->Handle, FileBasicInfo, &Basic, sizeof Basic))
       return W32Err(GetLastError());
   }
   return GetFileInfoFromHandle(Desc->Handle, FileInfo);

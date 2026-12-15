@@ -14,7 +14,17 @@ static const DWORD ProbeAccess = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 static BOOL FailFindNext, ProbeDelete;
 static PCWSTR UnreadableAttributes, LookupPath;
 static DWORD LookupError;
-static HANDLE FailedAllocationHandle;
+static HANDLE FailedAllocationHandle, FailedBasicInfoHandle;
+
+/* Cover the legacy timestamp-only call in the baseline as well. */
+static BOOL WINAPI TestSetFileTime(HANDLE File, const FILETIME *Created,
+                                   const FILETIME *Accessed, const FILETIME *Written) {
+  if (File == FailedBasicInfoHandle) {
+    SetLastError(ERROR_WRITE_FAULT);
+    return FALSE;
+  }
+  return SetFileTime(File, Created, Accessed, Written);
+}
 static SIZE_T FailAllocationOfSize;
 static BOOL FailNewFileInfo;
 
@@ -35,6 +45,10 @@ static BOOL WINAPI TestGetFileInformation(HANDLE Handle, LPBY_HANDLE_FILE_INFORM
 
 static BOOL WINAPI TestSetFileInfo(HANDLE File, FILE_INFO_BY_HANDLE_CLASS Class,
                                    LPVOID Info, DWORD Size) {
+  if (Class == FileBasicInfo && File == FailedBasicInfoHandle) {
+    SetLastError(ERROR_WRITE_FAULT);
+    return FALSE;
+  }
   if (Class == FileAllocationInfo && File == FailedAllocationHandle) {
     SetLastError(ERROR_DISK_FULL);
     return FALSE;
@@ -148,6 +162,7 @@ static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
 #define WriteFile TestWriteFile
 #define MoveFileExW TestMoveFileEx
 #define CreateFileW TestCreateFile
+#define SetFileTime TestSetFileTime
 #define SetFileInformationByHandle TestSetFileInfo
 #define GetFileInformationByHandle TestGetFileInformation
 #define calloc TestCalloc
@@ -165,6 +180,7 @@ static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
 #undef calloc
 #undef GetFileInformationByHandle
 #undef SetFileInformationByHandle
+#undef SetFileTime
 #undef CreateFileW
 #undef MoveFileExW
 #undef WriteFile
@@ -778,6 +794,47 @@ static int TestOverwriteAllocation(BOOL RealLimit) {
   return Removed ? 0 : 69;
 }
 
+static int TestBasicInfoUpdate(void) {
+  PWSTR Path = StrCat2(g_UpperRoot, L"\\basic-info-probe");
+  if (!Path)
+    return 72;
+  HANDLE File = CreateFileW(Path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                            OVL_SHARE, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (File == INVALID_HANDLE_VALUE)
+    return 73;
+
+  OVL_DESC Desc = {0};
+  Desc.Handle = File;
+  Desc.UpperPath = Path;
+  Desc.UpperExists = TRUE;
+  FSP_FSCTL_FILE_INFO Before, After;
+  if (!NT_SUCCESS(OvlGetFileInfo(NULL, &Desc, &Before)))
+    return 74;
+  const UINT64 Time = 132539328000000000ull;
+  FailedBasicInfoHandle = File;
+  NTSTATUS R = OvlSetBasicInfo(NULL, &Desc, FILE_ATTRIBUTE_HIDDEN, 0, 0, Time, 0, &After);
+  FailedBasicInfoHandle = NULL;
+  if (R != W32Err(ERROR_WRITE_FAULT) ||
+      !NT_SUCCESS(OvlGetFileInfo(NULL, &Desc, &After)) ||
+      After.FileAttributes != Before.FileAttributes || After.LastWriteTime != Before.LastWriteTime) {
+    fprintf(stderr, "Failed timestamp update changed file metadata: status=0x%08lX\n", (ULONG)R);
+    return 75;
+  }
+  if (!NT_SUCCESS(OvlSetBasicInfo(NULL, &Desc, FILE_ATTRIBUTE_HIDDEN, 0, 0, Time, 0, &After)) ||
+      !(After.FileAttributes & FILE_ATTRIBUTE_HIDDEN) || After.LastWriteTime != Time ||
+      !NT_SUCCESS(OvlSetBasicInfo(NULL, &Desc, INVALID_FILE_ATTRIBUTES, 0, 0, Time + 10000000, 0, &After)) ||
+      !(After.FileAttributes & FILE_ATTRIBUTE_HIDDEN) || After.LastWriteTime != Time + 10000000 ||
+      !NT_SUCCESS(OvlSetBasicInfo(NULL, &Desc, 0, 0, 0, 0, 0, &After)) ||
+      (After.FileAttributes & FILE_ATTRIBUTE_HIDDEN) || After.LastWriteTime != Time + 10000000) {
+    fprintf(stderr, "Metadata retry or partial update did not preserve the requested fields\n");
+    return 76;
+  }
+  CloseHandle(File);
+  BOOL Removed = DeleteFileW(Path);
+  free(Path);
+  return Removed ? 0 : 77;
+}
+
 static int TestCreateRollback(BOOL Directory) {
   static WCHAR FileName[] = L"\\create-rollback.txt", DirName[] = L"\\create-rollback-dir";
   PWSTR Name = Directory ? DirName : FileName;
@@ -836,6 +893,8 @@ int wmain(int argc, wchar_t **argv) {
       Result = TestNamedLookup();
     } else if (!wcscmp(argv[3], L"rename-lookup")) {
       Result = TestRenameLookupError();
+    } else if (!wcscmp(argv[3], L"basic-info")) {
+      Result = TestBasicInfoUpdate();
     } else if (!wcscmp(argv[3], L"create-rollback")) {
       Result = TestCreateRollback(FALSE);
       if (!Result)

@@ -529,7 +529,7 @@ static NTSTATUS ValidateLinkPath(PCWSTR Target, SIZE_T Characters, SIZE_T Depth,
 
 static BOOLEAN IsStoredRootLink(PCWSTR Target, SIZE_T Characters) {
   return Characters > ROOT_LINK_CHARS + 1 &&
-         !wmemcmp(Target, ROOT_LINK_PREFIX, ROOT_LINK_CHARS) &&
+         !memcmp(Target, ROOT_LINK_PREFIX, ROOT_LINK_CHARS * sizeof(WCHAR)) &&
          Target[ROOT_LINK_CHARS] == L'\\';
 }
 

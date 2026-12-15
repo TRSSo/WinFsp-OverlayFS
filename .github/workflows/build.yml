@@ -84,7 +84,7 @@ jobs:
       shell: pwsh
       timeout-minutes: 15
       env:
-        RUN_MOUNT_BENCHMARK: ${{ inputs.benchmark || github.head_ref == 'perf/windows-mount-benchmark' }}
+        RUN_MOUNT_BENCHMARK: ${{ inputs.benchmark || startsWith(github.head_ref, 'perf/windows-') }}
       run: |
         $probe = Join-Path $env:RUNNER_TEMP 'copy-up-probe.exe'
         cl /utf-8 /O2 /W3 /I "${env:ProgramFiles(x86)}\WinFsp\inc" test/copy-up-probe.c "/Fo:$env:RUNNER_TEMP\copy-up-probe.obj" /link /LIBPATH:"${env:ProgramFiles(x86)}\WinFsp\lib" winfsp-x64.lib advapi32.lib "/OUT:$probe"
@@ -92,11 +92,13 @@ jobs:
         ./test/mount-matrix.ps1 -OverlayPath $env:OUTPUT_NAME -CopyProbePath $probe -Benchmark:($env:RUN_MOUNT_BENCHMARK -eq 'true')
 
     - name: Upload benchmark samples
-      if: ${{ inputs.benchmark || github.head_ref == 'perf/windows-mount-benchmark' }}
+      if: ${{ inputs.benchmark || startsWith(github.head_ref, 'perf/windows-') }}
       uses: actions/upload-artifact@v7
       with:
         name: windows-mount-benchmark
-        path: windows-mount-bench.csv
+        path: |
+          windows-mount-bench.csv
+          windows-mount-bench.profile.csv
         if-no-files-found: error
 
     - name: Upload artifact

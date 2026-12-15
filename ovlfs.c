@@ -83,7 +83,9 @@ typedef struct _OVL_DESC {
   BOOLEAN IsLink;
   BOOLEAN IsStream;
   BOOLEAN StreamOnDirectory;
+  UINT8 PosixDisposition;
   UINT32 GrantedAccess;
+  HANDLE PosixDeleteHandle;
 } OVL_DESC;
 
 /* ------------------------------------------------------------------ */
@@ -189,8 +191,16 @@ static PWSTR NormalizeMountRoot(PCWSTR Mount) {
   return Root;
 }
 
+static VOID ClearPosixDisposition(OVL_DESC *Desc) {
+  if (Desc->PosixDeleteHandle)
+    CloseHandle(Desc->PosixDeleteHandle);
+  Desc->PosixDeleteHandle = NULL;
+  Desc->PosixDisposition = 0;
+}
+
 /* 释放文件描述符及其关联的资源 */
 static VOID FreeDesc(OVL_DESC *Desc) {
+  ClearPosixDisposition(Desc);
   if (Desc->Handle != INVALID_HANDLE_VALUE)
     CloseHandle(Desc->Handle);
   FspFileSystemDeleteDirectoryBuffer(&Desc->DirBuffer);
@@ -2243,6 +2253,60 @@ static NTSTATUS OvlCanDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR File
   return R;
 }
 
+
+/* Extended disposition is per open. WinFsp's Cleanup request retains only
+   a Delete bit, so capture the original mode in SetDelete and clear it
+   on cancellation. A later legacy Delete=true does not clear POSIX mode. */
+static NTSTATUS OvlSetDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName,
+                             BOOLEAN DeleteFile) {
+  OVL_DESC *Desc = FileContext;
+  if (!DeleteFile) {
+    ClearPosixDisposition(Desc);
+    return STATUS_SUCCESS;
+  }
+
+  FSP_FILE_SYSTEM_OPERATION_CONTEXT *Context = Fs ? FspFileSystemGetOperationContext() : NULL;
+  const FSP_FSCTL_TRANSACT_REQ *Request = Context ? Context->Request : NULL;
+  ULONG Flags = Request && Request->Kind == FspFsctlTransactSetInformationKind &&
+      Request->Req.SetInformation.FileInformationClass == 64 /* FileDispositionInformationEx */ ?
+      Request->Req.SetInformation.Info.DispositionEx.Flags : 0;
+  if (!(Flags & 2)) /* FILE_DISPOSITION_POSIX_SEMANTICS */
+    return OvlCanDelete(Fs, FileContext, FileName);
+
+  if (Desc->IsDirectory || Desc->IsStream)
+    return STATUS_NOT_SUPPORTED;
+  if (!(Desc->GrantedAccess & DELETE))
+    return STATUS_ACCESS_DENIED;
+  FILE_ATTRIBUTE_TAG_INFO Info;
+  if (!GetFileInformationByHandleEx(Desc->Handle, FileAttributeTagInfo, &Info, sizeof Info))
+    return W32Err(GetLastError());
+  if (Info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+    return STATUS_NOT_SUPPORTED;
+  if ((Info.FileAttributes & FILE_ATTRIBUTE_READONLY) && !(Flags & 0x10))
+    return STATUS_CANNOT_DELETE;
+
+  if (Desc->UpperExists) {
+    /* Acquire the handle while failures can still be returned. Never close
+       the descriptor's data handle during Cleanup; paging may outlive it. */
+    if (!Desc->PosixDeleteHandle) {
+      HANDLE H = ReOpenFile(Desc->Handle, DELETE | SYNCHRONIZE, OVL_SHARE,
+                             FILE_FLAG_OPEN_REPARSE_POINT);
+      if (H == INVALID_HANDLE_VALUE)
+        return W32Err(GetLastError());
+      Desc->PosixDeleteHandle = H;
+    }
+  } else {
+    DWORD UpperAttr;
+    NTSTATUS R = QueryPathAttributes(Desc->UpperPath, &UpperAttr);
+    if (!NT_SUCCESS(R))
+      return R;
+    if (UpperAttr != INVALID_FILE_ATTRIBUTES)
+      return STATUS_CANNOT_DELETE; /* An earlier lower open is not this upper object. */
+  }
+  Desc->PosixDisposition = (UINT8)(Flags & 0x13u); /* DELETE | POSIX | optional IGNORE_READONLY */
+  return STATUS_SUCCESS;
+}
+
 /* Read attributes from the same handle; a pathname attribute lookup can
    require extra access at the backing filesystem. */
 static NTSTATUS QueryNamedSecurity(PCWSTR Path, BOOLEAN Lower,
@@ -3297,6 +3361,31 @@ static VOID DeleteEntry(const OVL_DESC *Desc) {
   FinishWhiteout(Marker, Deleted ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL);
 }
 
+
+static VOID DeletePosixEntry(OVL_DESC *Desc) {
+  OVL_DESC View = *Desc;
+  PWSTR Temporary;
+  HANDLE Marker = NULL;
+  NTSTATUS R = ResolveMutationLower(&View, &Temporary);
+  if (NT_SUCCESS(R) && View.LowerAttributes != INVALID_FILE_ATTRIBUTES)
+    R = PrepareWhiteout(View.RelName, &Marker);
+  if (NT_SUCCESS(R) && View.UpperExists) {
+    ULONG Disposition = Desc->PosixDisposition;
+    if (!Desc->PosixDeleteHandle)
+      R = STATUS_INVALID_HANDLE;
+    else if (!SetFileInformationByHandle(Desc->PosixDeleteHandle, FileDispositionInfoEx,
+                                         &Disposition, sizeof Disposition))
+      R = W32Err(GetLastError());
+  }
+  /* Closing this same-object handle detaches the name, leaving data
+     handles usable. Only then finish or roll back the whiteout. */
+  ClearPosixDisposition(Desc);
+  R = FinishWhiteout(Marker, R);
+  free(Temporary);
+  if (!NT_SUCCESS(R))
+    fprintf(stderr, "POSIX unlink cleanup failed: %ls (0x%08lX)\n", Desc->RelName, (ULONG)R);
+}
+
 /* 清理文件上下文 (处理删除操作、whiteout 创建及底层 NTFS 维护) */
 static VOID OvlCleanup(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName,
                        ULONG Flags) {
@@ -3304,6 +3393,7 @@ static VOID OvlCleanup(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName,
   (void)FileName;
   OVL_DESC *Desc = FileContext;
   if (!(Flags & FspCleanupDelete)) {
+    ClearPosixDisposition(Desc);
     if (Flags & FspCleanupSetAllocationSize)
       TrimUpperAllocation(Desc);
     /* A metadata-only ADS handle cannot service paging I/O. Finish backing
@@ -3316,6 +3406,11 @@ static VOID OvlCleanup(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName,
       CloseHandle(Desc->Handle);
       Desc->Handle = INVALID_HANDLE_VALUE;
     }
+    return;
+  }
+
+  if (Desc->PosixDisposition) {
+    DeletePosixEntry(Desc);
     return;
   }
 
@@ -4465,6 +4560,7 @@ int wmain(int argc, wchar_t **argv) {
   Iface.SetBasicInfo = OvlSetBasicInfo;
   Iface.SetFileSize = OvlSetFileSize;
   Iface.CanDelete = OvlCanDelete;
+  Iface.SetDelete = OvlSetDelete;
   Iface.Rename = OvlRename;
   Iface.ReadDirectory = OvlReadDirectory;
   Iface.GetDirInfoByName = OvlGetDirInfoByName;

@@ -97,6 +97,8 @@ static BOOL WINAPI TestMoveFileEx(PCWSTR OldName, PCWSTR NewName, DWORD Flags) {
 
 static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
                                 LPDWORD Written, LPOVERLAPPED Overlapped) {
+  if (!Ready)
+    return WriteFile(File, Buffer, Length, Written, Overlapped);
   LONG Number = InterlockedIncrement(&Writes);
   if (FailSecondWrite && Number == 2) {
     SetLastError(ERROR_WRITE_FAULT);
@@ -648,8 +650,10 @@ static int TestRenameUnknownLower(BOOL Directory) {
   OvlClose(NULL, Context);
   if (!NT_SUCCESS(R) || !NT_SUCCESS(QueryWhiteout(Old, &Hidden)) || !Hidden ||
       GetFileAttributesW(Upper) != INVALID_FILE_ATTRIBUTES ||
-      GetFileAttributesW(Destination) == INVALID_FILE_ATTRIBUTES)
+      GetFileAttributesW(Destination) == INVALID_FILE_ATTRIBUTES) {
+    fprintf(stderr, "Rename retry failed: directory=%d status=0x%08lX\n", Directory, (ULONG)R);
     return 59;
+  }
   free(Lower);
   free(Upper);
   free(Destination);

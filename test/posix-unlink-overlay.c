@@ -19,8 +19,20 @@ static BOOL WINAPI MovePosixProbeFile(PCWSTR From, PCWSTR To, DWORD Flags);
    OvlRename still checks collisions, publishes whiteouts and updates paths. */
 static BOOL WINAPI MovePosixProbeFile(PCWSTR From, PCWSTR To, DWORD Flags) {
   PCWSTR Src = wcsrchr(From, L'\\'), Dst = wcsrchr(To, L'\\');
-  if (!(Flags & MOVEFILE_REPLACE_EXISTING) || !Src || !Dst ||
-      wcsncmp(Src + 1, L"posix-rename-", 13) || wcsncmp(Dst + 1, L"posix-rename-", 13))
+  if (!(Flags & MOVEFILE_REPLACE_EXISTING) || !Src || !Dst)
+    return MoveFileExW(From, To, Flags);
+
+  static const WCHAR OfficialDir[] = L"\\official-posix-rename_ex_test";
+  const SIZE_T DirLen = ARRAYSIZE(OfficialDir) - 1;
+  BOOL NamedProbe = !wcsncmp(Src + 1, L"posix-rename-", 13) &&
+                   !wcsncmp(Dst + 1, L"posix-rename-", 13);
+  /* The driver rejects the official legacy/no-sharing variants before
+     dispatch. Only the allowed replacement needs the native backing move. */
+  BOOL OfficialProbe = !wcscmp(Src + 1, L"file2") && !wcscmp(Dst + 1, L"file0") &&
+      (SIZE_T)(Src - From) >= DirLen && Src - From == Dst - To &&
+      !wcsncmp(From, To, (SIZE_T)(Src - From)) &&
+      !wcsncmp(Src - DirLen, OfficialDir, DirLen);
+  if (!NamedProbe && !OfficialProbe)
     return MoveFileExW(From, To, Flags);
 
   HANDLE H = CreateFileW(From, DELETE, OVL_SHARE, NULL, OPEN_EXISTING,

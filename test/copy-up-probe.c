@@ -13,6 +13,16 @@ static const DWORD ProbeAccess = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 static BOOL FailFindNext, ProbeDelete;
 static PCWSTR UnreadableAttributes, LookupPath;
 static DWORD LookupError;
+static HANDLE FailedAllocationHandle;
+
+static BOOL WINAPI TestSetFileInfo(HANDLE File, FILE_INFO_BY_HANDLE_CLASS Class,
+                                   LPVOID Info, DWORD Size) {
+  if (Class == FileAllocationInfo && File == FailedAllocationHandle) {
+    SetLastError(ERROR_DISK_FULL);
+    return FALSE;
+  }
+  return SetFileInformationByHandle(File, Class, Info, Size);
+}
 static PCWSTR BlockedMarker, BlockedDelete, ExpectedDeleteMarker;
 static BOOL SawDeleteMarker, KeepStagedMarkers;
 
@@ -120,6 +130,7 @@ static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
 #define WriteFile TestWriteFile
 #define MoveFileExW TestMoveFileEx
 #define CreateFileW TestCreateFile
+#define SetFileInformationByHandle TestSetFileInfo
 #define DeleteFileW TestDeleteFile
 #define RemoveDirectoryW TestRemoveDirectory
 #define FindNextFileW TestFindNextFile
@@ -131,6 +142,7 @@ static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
 #undef FindNextFileW
 #undef RemoveDirectoryW
 #undef DeleteFileW
+#undef SetFileInformationByHandle
 #undef CreateFileW
 #undef MoveFileExW
 #undef WriteFile
@@ -696,6 +708,54 @@ static int TestReplacementLowerLookup(void) {
   return 0;
 }
 
+static int TestOverwriteAllocation(BOOL RealLimit) {
+  PWSTR Path = StrCat2(g_UpperRoot, L"\\overwrite-allocation-probe");
+  if (!Path)
+    return 64;
+  HANDLE Writer = CreateFileW(Path, GENERIC_READ | GENERIC_WRITE, OVL_SHARE,
+                              NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (Writer == INVALID_HANDLE_VALUE)
+    return 65;
+  const char Payload[] = "do not truncate on failed reservation";
+  DWORD Count;
+  if (!WriteFile(Writer, Payload, sizeof Payload, &Count, NULL) || Count != sizeof Payload)
+    return 66;
+  OVL_DESC Desc = {0};
+  Desc.UpperExists = TRUE;
+  Desc.UpperPath = Path;
+  Desc.Handle = Writer;
+  FSP_FSCTL_FILE_INFO Info;
+
+  if (!RealLimit)
+    FailedAllocationHandle = Writer;
+  NTSTATUS R = OvlOverwrite(NULL, &Desc, 0, FALSE,
+                            RealLimit ? 268435456ull + 4096 : 65536, &Info);
+  FailedAllocationHandle = NULL;
+  LARGE_INTEGER Zero = {0};
+  char Buffer[sizeof Payload];
+  FILE_STANDARD_INFO State;
+  if (R != STATUS_DISK_FULL ||
+      !GetFileInformationByHandleEx(Writer, FileStandardInfo, &State, sizeof State) ||
+      State.EndOfFile.QuadPart != sizeof Payload ||
+      !SetFilePointerEx(Writer, Zero, NULL, FILE_BEGIN) ||
+      !ReadFile(Writer, Buffer, sizeof Buffer, &Count, NULL) || Count != sizeof Buffer ||
+      memcmp(Buffer, Payload, sizeof Buffer)) {
+    fprintf(stderr, "Failed allocation did not preserve the overwritten file: status=0x%08lX\n", (ULONG)R);
+    return 67;
+  }
+
+  R = OvlOverwrite(NULL, &Desc, 0, FALSE, 65536, &Info);
+  if (!NT_SUCCESS(R) || Info.FileSize != 0 || Info.AllocationSize < 65536) {
+    fprintf(stderr, "Overwrite retry lost its reservation: status=0x%08lX size=%llu allocation=%llu\n",
+            (ULONG)R, Info.FileSize, Info.AllocationSize);
+    return 68;
+  }
+  CloseHandle(Writer);
+  BOOL Removed = DeleteFileW(Path);
+  free(Path);
+  return Removed ? 0 : 69;
+}
+
 int wmain(int argc, wchar_t **argv) {
   if (argc != 7 && argc != 5 && argc != 4 && argc != 3)
     return 2;
@@ -710,6 +770,10 @@ int wmain(int argc, wchar_t **argv) {
       Result = TestDirectoryReadFailure(TRUE);
       if (!Result)
         Result = TestDirectoryReadFailure(FALSE);
+    } else if (!wcscmp(argv[3], L"overwrite-allocation")) {
+      Result = TestOverwriteAllocation(FALSE);
+    } else if (!wcscmp(argv[3], L"overwrite-full")) {
+      Result = TestOverwriteAllocation(TRUE);
     } else if (!wcscmp(argv[3], L"allocation")) {
       Result = TestAllocationCleanup(FALSE, FALSE);
       if (!Result)

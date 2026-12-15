@@ -64,8 +64,8 @@ function Stop-Filesystem($Process) {
 function Invoke-Memfs([string] $Name, [scriptblock] $Body) {
     $upper = Join-Path $root $Name
     $ready = Join-Path $upper '.ready'
-    # querydir_single_test creates 1000 files on top of the live fixtures.
-    $server = Start-Filesystem (Join-Path $bin 'memfs-x64.exe') @('-i', '-n', '4096', '-m', $Name)
+    # Match WinAppImg's --write-memory launcher settings.
+    $server = Start-Filesystem (Join-Path $bin 'memfs-x64.exe') @('-i', '-n', '65536', '-s', '268435456', '-m', $Name)
     try {
         $deadline = (Get-Date).AddSeconds(15)
         while (![IO.Directory]::Exists($upper)) {

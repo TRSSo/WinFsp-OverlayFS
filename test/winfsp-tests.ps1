@@ -23,7 +23,8 @@ $patterns = @(
   'getvolinfo_test', 'setfileinfo_test', 'flush_test'
   'getsecurity_test', 'setsecurity_test', 'dirnotify_test', '+oplock*'
   '+security_stress_meta_test', '+querydir_nodup_test', '+querydir_single_test'
-  'reparse*'
+  'reparse*', '+ea_getset_test'
+  # EA buffers on create and overwrite are not implemented; do not select ea*.
   # Base overwrite preserves streams. The expire-cache case has no external test body.
   'stream*', '-stream_create_overwrite_test', '-stream_getstreaminfo_expire_cache_test'
 )
@@ -32,7 +33,7 @@ $listed = & $testExe @listArgs
 if ($LASTEXITCODE -ne 0) { throw "WinFsp --list failed: $LASTEXITCODE" }
 $cases = @($listed | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\w+_test$' })
 Write-Host "Selected WinFsp cases ($($cases.Count)): $($cases -join ', ')"
-if ($cases.Count -ne 81 -or @($cases | Sort-Object -Unique).Count -ne 81) {
+if ($cases.Count -ne 82 -or @($cases | Sort-Object -Unique).Count -ne 82) {
   throw 'Unexpected test selection for pinned WinFsp v2.2'
 }
 

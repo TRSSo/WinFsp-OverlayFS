@@ -103,6 +103,9 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             Write-Host "PASS $Label / $phase (lower preserved)"
             if ($phase -eq 'write') {
                 Test-AtomicCopyUp $mount $Upper $Lower $copyProbe $Label
+                & $copyProbe '--guid-identity' (Join-Path $mount 'guid-identity-probe')
+                if ($LASTEXITCODE -ne 0) { throw "GUID reparse identity test failed: $LASTEXITCODE" }
+                Write-Host "PASS GUID tag and ownership checks / $Label"
                 & $copyProbe $Lower $Upper 'copy-source-time'
                 if ($LASTEXITCODE -ne 0) { throw "Copy-up timestamp check failed: $LASTEXITCODE" }
                 Assert-Content $mount 'copy-source-time.txt' 'copy-up metadata'

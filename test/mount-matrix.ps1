@@ -321,6 +321,27 @@ function Test-LatePosixUnlink($Mount, $Upper, $Lower, $Label, $Phase) {
     }
 }
 
+function Test-PosixNoReplace($Mount, $Upper, $Lower, $Label, $Phase) {
+    $whiteout = ([string][char]0xF03A) + 'whiteout' + [char]0xF02E
+    foreach ($layer in @('upper', 'lower')) {
+        foreach ($layout in @('same', 'cross')) {
+            $left = "posix-noreplace-$Phase-$layer-$layout"
+            $right = if ($layout -eq 'cross') { "$left-right" } else { $left }
+            if ($layer -eq 'upper') {
+                $dir = Join-Path $Upper $left
+                $null = [IO.Directory]::CreateDirectory($dir)
+                [IO.File]::WriteAllText((Join-Path $dir 'source'), 'u')
+            }
+            $marker = Join-Path $Upper "$left\$whiteout\source"
+            & $copyProbe '--posix-no-replace' $layer (Join-Path $Mount "$left\source") (Join-Path $Mount "$right\occupied") (Join-Path $Mount "$right\new") $marker
+            if ($LASTEXITCODE -ne 0) { throw "POSIX no-replace failed: $Label / $Phase / $layer / $layout" }
+            Assert-Content $Lower "$left\source" 's'
+            Assert-Content $Lower "$right\occupied" 'b'
+            Write-Host "PASS POSIX no-replace / $Label / $Phase / $layer / $layout"
+        }
+    }
+}
+
 function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase) {
     $cases = @('upper', 'shadow', 'lower')
     foreach ($kind in $cases) {
@@ -368,6 +389,7 @@ function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase
         Test-PosixWhiteoutPreflight $Mount $Upper $Lower $Label $Phase
         Test-LatePosixUnlink $Mount $Upper $Lower $Label $Phase
         Test-PosixRenameRollback $Mount $Upper $Lower $Label $Phase
+        Test-PosixNoReplace $Mount $Upper $Lower $Label $Phase
         Test-ReadonlyRenameCases $Mount $Upper $Lower $Label $Phase
         Test-PosixDirectoryCases $Mount $Upper $Lower $Label $Phase
         Test-PosixLinkCases $Mount $Upper $Lower $Label $Phase
@@ -717,6 +739,16 @@ try {
     [IO.File]::WriteAllText((Join-Path $seed 'ordinary-cross-right\anchor.txt'), 'anchor')
     foreach ($phase in @('write', 'remount')) {
         [IO.File]::WriteAllText((Join-Path $seed "legacy-readonly-delete-$Phase-shadow"), 'l')
+        foreach ($layer in @('upper', 'lower')) {
+            foreach ($layout in @('same', 'cross')) {
+                $left = "posix-noreplace-$Phase-$layer-$layout"
+                $right = if ($layout -eq 'cross') { "$left-right" } else { $left }
+                $null = [IO.Directory]::CreateDirectory((Join-Path $seed $left))
+                $null = [IO.Directory]::CreateDirectory((Join-Path $seed $right))
+                [IO.File]::WriteAllText((Join-Path $seed "$left\source"), 's')
+                [IO.File]::WriteAllText((Join-Path $seed "$right\occupied"), 'b')
+            }
+        }
         foreach ($failure in @('marker', 'read-only')) {
             $dir = Join-Path $seed "late-posix-$Phase-$failure"
             $null = [IO.Directory]::CreateDirectory($dir)

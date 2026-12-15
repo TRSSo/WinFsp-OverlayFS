@@ -241,7 +241,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-VolumeAbsoluteLinks $mount $Lower $copyProbe $phase
                 Test-OpaqueReparseData $mount (Join-Path $root "$Label-host-targets") $Upper $copyProbe $phase
                 Test-MountedStreams $mount $Lower $Upper $Label $phase
-                Test-MountedDirectoryStreams $mount $Lower $Upper $Label $phase
+                Test-MountedDirectoryStreams $mount $Lower $Upper $copyProbe $Label $phase
                 if ($Label -eq 'ntfs-ntfs') {
                     Test-StreamCopyUp $mount $Lower $Upper $copyProbe $phase
                 }
@@ -388,7 +388,7 @@ try {
     $ntfsLower = Join-Path $root 'ntfs-lower'
     Copy-Item -LiteralPath $seed -Destination $ntfsLower -Recurse
     New-RelativeLinkFixture $ntfsLower
-    Set-Content -LiteralPath (Join-Path $ntfsLower 'directory-ads') -Stream Preserved -NoNewline -Value 'lower directory stream'
+    Invoke-DirectoryStreamProbe $copyProbe set (Join-Path $ntfsLower 'directory-ads') Preserved 'lower directory stream'
     $adsDeleteLower = Join-Path $ntfsLower 'ads-delete-lower.txt'
     [IO.File]::WriteAllText($adsDeleteLower, 'lower base')
     Set-Content -LiteralPath $adsDeleteLower -Stream Old -NoNewline -Value 'lower stream'

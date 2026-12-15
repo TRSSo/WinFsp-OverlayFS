@@ -656,18 +656,23 @@ static NTSTATUS OvlGetReparsePoint(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
 }
 
 /* 在合并视图 (upper 优先，其次 lower) 中查找文件属性 */
-static NTSTATUS GetBackingAttributes(PCWSTR Root, PCWSTR Rel, PUINT32 Attr) {
-  PWSTR Path = StrCat2(Root, Rel);
-  if (!Path)
-    return STATUS_NO_MEMORY;
+static NTSTATUS QueryPathAttributes(PCWSTR Path, PDWORD Attr) {
   *Attr = GetFileAttributesW(Path);
   DWORD Error = *Attr == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
-  free(Path);
   return MissingPath(Error) ? STATUS_SUCCESS : W32Err(Error);
 }
 
+static NTSTATUS GetBackingAttributes(PCWSTR Root, PCWSTR Rel, PDWORD Attr) {
+  PWSTR Path = StrCat2(Root, Rel);
+  if (!Path)
+    return STATUS_NO_MEMORY;
+  NTSTATUS R = QueryPathAttributes(Path, Attr);
+  free(Path);
+  return R;
+}
+
 /* An absent or hidden name has INVALID_FILE_ATTRIBUTES, not an error. */
-static NTSTATUS MergedLookup(PCWSTR Rel, PUINT32 Attr) {
+static NTSTATUS MergedLookup(PCWSTR Rel, PDWORD Attr) {
   NTSTATUS R = GetBackingAttributes(g_UpperRoot, Rel, Attr);
   if (!NT_SUCCESS(R) || *Attr != INVALID_FILE_ATTRIBUTES)
     return R;
@@ -1551,24 +1556,34 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   PWSTR Upper = StrCat2(g_UpperRoot, FileName);
   if (!Upper)
     return STATUS_NO_MEMORY;
-  BOOLEAN ParentHidden;
-  NTSTATUS R = QueryLowerHidden(FileName, FALSE, &ParentHidden);
-  if (!NT_SUCCESS(R)) {
+  DWORD UpperAttr;
+  NTSTATUS R = QueryPathAttributes(Upper, &UpperAttr);
+  if (!NT_SUCCESS(R) || UpperAttr != INVALID_FILE_ATTRIBUTES) {
     free(Upper);
-    return R;
+    return NT_SUCCESS(R) ? STATUS_OBJECT_NAME_COLLISION : R;
   }
+
+  BOOLEAN ParentHidden;
+  R = QueryLowerHidden(FileName, FALSE, &ParentHidden);
   PWSTR Lower = NULL;
-  DWORD LowerAttr = ParentHidden ? INVALID_FILE_ATTRIBUTES : GetLowerAttributes(FileName, &Lower);
-  BOOLEAN LowerExists = LowerAttr != INVALID_FILE_ATTRIBUTES;
-  BOOLEAN IsDir = (CreateOptions & FILE_DIRECTORY_FILE) != 0;
-  BOOLEAN Hidden = FALSE;
-  if (LowerExists)
+  DWORD LowerAttr = INVALID_FILE_ATTRIBUTES;
+  if (NT_SUCCESS(R) && !ParentHidden) {
+    Lower = StrCat2(g_LowerRoot, FileName);
+    R = Lower ? QueryPathAttributes(Lower, &LowerAttr) : STATUS_NO_MEMORY;
+    if (LowerAttr == INVALID_FILE_ATTRIBUTES) {
+      free(Lower);
+      Lower = NULL;
+    }
+  }
+  if (NT_SUCCESS(R) && Lower) {
+    /* An exact whiteout permits recreating the name as either type. Keep
+       the lower attributes for files so a later delete hides it again. */
+    BOOLEAN Hidden;
     R = QueryWhiteout(FileName, &Hidden);
-  /* A whiteouted name may be recreated as either a file or a directory.
-     An active upper entry or any visible lower entry is still a collision. */
-  if (NT_SUCCESS(R) && (GetFileAttributesW(Upper) != INVALID_FILE_ATTRIBUTES ||
-      (LowerExists && !Hidden)))
-    R = STATUS_OBJECT_NAME_COLLISION;
+    if (NT_SUCCESS(R) && !Hidden)
+      R = STATUS_OBJECT_NAME_COLLISION;
+  }
+  BOOLEAN IsDir = (CreateOptions & FILE_DIRECTORY_FILE) != 0;
   if (NT_SUCCESS(R))
     R = EnsureUpperParents(FileName);
   if (!NT_SUCCESS(R)) {
@@ -2143,7 +2158,7 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   BOOLEAN CaseOnly = CompareStringOrdinal(FileName, -1, NewFileName, -1,
                                            TRUE) == CSTR_EQUAL;
   if (!CaseOnly) {
-    UINT32 TAttr;
+    DWORD TAttr;
     NTSTATUS R = MergedLookup(NewFileName, &TAttr);
     if (!NT_SUCCESS(R))
       return R;

@@ -4035,9 +4035,9 @@ static NTSTATUS EnsureUpperRecursive(PCWSTR Rel) {
 }
 
 
-/* WinFsp's Rename callback exposes only ReplaceIfExists. The operation
-   request retains the original flags; never turn an ordinary rename into POSIX. */
-static ULONG PosixReplacementFlags(FSP_FILE_SYSTEM *Fs) {
+/* The Rename callback exposes only ReplaceIfExists; the extended request
+   retains POSIX and IGNORE_READONLY separately. Never add either flag. */
+static ULONG NativeReplacementFlags(FSP_FILE_SYSTEM *Fs) {
   if (!Fs)
     return 0;
   FSP_FILE_SYSTEM_OPERATION_CONTEXT *Context = FspFileSystemGetOperationContext();
@@ -4046,7 +4046,8 @@ static ULONG PosixReplacementFlags(FSP_FILE_SYSTEM *Fs) {
       Context->Request->Req.SetInformation.FileInformationClass != 65 /* FileRenameInformationEx */)
     return 0;
   ULONG Flags = Context->Request->Req.SetInformation.Info.RenameEx.Flags;
-  return (Flags & 3) == 3 ? Flags & 0x43u : 0; /* REPLACE | POSIX | optional IGNORE_READONLY */
+  /* Use native dispatch for REPLACE with either POSIX or IGNORE_READONLY. */
+  return (Flags & 1u) && (Flags & 0x42u) ? Flags & 0x43u : 0;
 }
 
 /* Rename the already-open source, not another object reopened by pathname. */
@@ -4227,13 +4228,13 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   if (NT_SUCCESS(R) && HideSource)
     R = PrepareWhiteout(Desc->RelName, &SourceMarker);
   if (NT_SUCCESS(R)) {
-    ULONG PosixFlags = ReplaceIfExists && !Desc->IsDirectory && !CaseOnly && !Link ?
-        PosixReplacementFlags(Fs) : 0;
+    ULONG NativeFlags = ReplaceIfExists && !Desc->IsDirectory && !CaseOnly && !Link ?
+        NativeReplacementFlags(Fs) : 0;
     if (CaseOnly || Link) {
       R = RenameUpperHandle(StagedLink ? UpperHandle : Desc->Handle, NewUpper);
-    } else if (PosixFlags) {
+    } else if (NativeFlags) {
       R = RenameUpperPosix(UpperHandle != INVALID_HANDLE_VALUE ? UpperHandle : Desc->Handle,
-                            Desc->UpperPath, NewUpper, PosixFlags);
+                            Desc->UpperPath, NewUpper, NativeFlags);
     } else if (!MoveFileExW(Desc->UpperPath, NewUpper,
                             (ReplaceIfExists ? MOVEFILE_REPLACE_EXISTING : 0) |
                                 MOVEFILE_WRITE_THROUGH)) {

@@ -2559,7 +2559,68 @@ End:
 }
 
 
+
+static int TestReadonlyRename(PCWSTR Dir, BOOL Live, BOOL LowerTarget) {
+  PWSTR Src = StrCat2(Dir, L"\\source"), Dst = StrCat2(Dir, L"\\target");
+  HANDLE Source = INVALID_HANDLE_VALUE, Old = INVALID_HANDLE_VALUE;
+  const ULONG Flags = 1u | (Live ? 2u : 0);
+  NTSTATUS R = STATUS_UNSUCCESSFUL;
+  int Step = 1;
+  if (!Src || !Dst)
+    goto End;
+  Source = OpenPosixProbeFile(Src, GENERIC_READ | GENERIC_WRITE | DELETE, CREATE_NEW);
+  if (!WritePosixProbeByte(Source, 'a'))
+    goto End;
+  if (!LowerTarget) {
+    HANDLE H = OpenPosixProbeFile(Dst, GENERIC_WRITE, CREATE_NEW);
+    BOOL Written = WritePosixProbeByte(H, 't');
+    if (H != INVALID_HANDLE_VALUE)
+      CloseHandle(H);
+    if (!Written || !SetFileAttributesW(Dst, FILE_ATTRIBUTE_READONLY))
+      goto End;
+  }
+  if (Live) {
+    Old = OpenPosixProbeFile(Dst, GENERIC_READ, OPEN_EXISTING);
+    if (!ReadPosixProbeByte(Old, 't'))
+      goto End;
+  }
+  Step = 2;
+  R = ProbeRenamePathEx(Source, Src, Dst, Flags);
+  DWORD Attr = GetFileAttributesW(Dst);
+  if ((R != STATUS_ACCESS_DENIED && R != STATUS_CANNOT_DELETE) ||
+      !PosixPathIs(Src, 'a') || !PosixPathIs(Dst, 't') ||
+      Attr == INVALID_FILE_ATTRIBUTES || !(Attr & FILE_ATTRIBUTE_READONLY))
+    goto End;
+
+  Step = 3;
+  R = ProbeRenamePathEx(Source, Src, Dst, Flags | 0x40 /* IGNORE_READONLY_ATTRIBUTE */);
+  Attr = GetFileAttributesW(Dst);
+  if (!NT_SUCCESS(R) || !PosixPathIs(Src, 0) || !PosixPathIs(Dst, 'a') ||
+      Attr == INVALID_FILE_ATTRIBUTES || (Attr & FILE_ATTRIBUTE_READONLY))
+    goto End;
+
+  Step = 4;
+  if (Live) {
+    BY_HANDLE_FILE_INFORMATION Info;
+    if (!ReadPosixProbeByte(Old, 't') || !GetFileInformationByHandle(Old, &Info) ||
+        !(Info.dwFileAttributes & FILE_ATTRIBUTE_READONLY))
+      goto End;
+  }
+  Step = 0;
+
+End:
+  if (Step) fprintf(stderr, "Read-only replace %ls: step=%d flags=%02lX status=0x%08lX last=%lu\n",
+                    Dir, Step, Flags, (ULONG)R, GetLastError());
+  if (Old != INVALID_HANDLE_VALUE) CloseHandle(Old);
+  if (Source != INVALID_HANDLE_VALUE) CloseHandle(Source);
+  free(Src); free(Dst);
+  return Step ? 188 : 0;
+}
+
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 5 && !wcscmp(argv[1], L"--readonly-rename"))
+    return TestReadonlyRename(argv[4], !wcscmp(argv[2], L"live"), !wcscmp(argv[3], L"lower"));
   if (argc == 4 && !wcscmp(argv[1], L"--posix-link"))
     return TestPosixLinkUnlink(argv[3], !wcscmp(argv[2], L"dir"));
   if (argc == 5 && !wcscmp(argv[1], L"--posix-ads"))

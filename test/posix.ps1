@@ -513,6 +513,15 @@ function Test-PosixLowerDirectoryCopyRetry($Mount, $Upper, $Lower, $Label, $Phas
 }
 
 function Test-PosixMappedDirectoryRename($Mount, $Upper, $Label, $Phase) {
+    if ($Phase -eq 'write') {
+        $nativeSrc = Join-Path $Upper 'native-mapped-ads\source'
+        $nativeDst = Join-Path $Upper 'native-mapped-ads\dest'
+        $null = [IO.Directory]::CreateDirectory((Join-Path $nativeSrc 'nested'))
+        [IO.File]::WriteAllText((Join-Path $nativeSrc 'nested\child'), 'host')
+        Write-Host "Native classic mapped ADS control / $Label"
+        & $copyProbe '--native-mapped-ads-rename' $nativeSrc $nativeDst
+        if ($LASTEXITCODE -ne 0) { throw "Native mapped ADS control failed: $Label" }
+    }
     $stem = "posix-mapped-ads-$Phase"
     $src = "$stem\source"
     $dst = "$stem\dest"
@@ -522,7 +531,7 @@ function Test-PosixMappedDirectoryRename($Mount, $Upper, $Label, $Phase) {
     & $copyProbe '--posix-mapped-ads-rename' ([IO.Path]::Combine($Mount, $src)) ([IO.Path]::Combine($Mount, $dst)) $mode
     if ($LASTEXITCODE -ne 0) { throw "POSIX mapped ADS directory rename failed: $Label / $Phase / $mode" }
     Assert-Content $Mount "$dst\nested\child" 'host'
-    Write-Host "PASS POSIX mapped ADS directory rename / $Label / $Phase / $mode"
+    Write-Host "PASS POSIX mapped ADS directory rename and writeback / $Label / $Phase / $mode"
 }
 
 function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase) {

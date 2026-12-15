@@ -1302,15 +1302,19 @@ End:
   return Step ? 198 : 0;
 }
 
-static int TestPosixMappedDirectoryRename(PCWSTR Src, PCWSTR Dst, BOOL ExpectLive) {
+static int TestMappedDirectoryRename(PCWSTR Src, PCWSTR Dst, BOOL ExpectLive, BOOL NativeClassic) {
   static const PCWSTR Suffix[] = {L":probe", L"\\nested\\child:probe"};
-  HANDLE Source = OpenUnderlying(Src, TRUE, DELETE | SYNCHRONIZE, 0);
-  HANDLE Maps[ARRAYSIZE(Suffix)] = {0};
+  HANDLE Source = INVALID_HANDLE_VALUE;
+  HANDLE Files[ARRAYSIZE(Suffix)] = {0}, Maps[ARRAYSIZE(Suffix)] = {0};
+  CHAR *Views[ARRAYSIZE(Suffix)] = {0};
   PWSTR Old[ARRAYSIZE(Suffix)] = {0}, New[ARRAYSIZE(Suffix)] = {0};
   NTSTATUS R = STATUS_UNSUCCESSFUL;
   int Step = 1;
-  if (Source == INVALID_HANDLE_VALUE)
-    goto End;
+  if (!NativeClassic) {
+    Source = OpenUnderlying(Src, TRUE, DELETE | SYNCHRONIZE, 0);
+    if (Source == INVALID_HANDLE_VALUE)
+      goto End;
+  }
   for (SIZE_T I = 0; I < ARRAYSIZE(Suffix); ++I) {
     Old[I] = StrCat2(Src, Suffix[I]);
     New[I] = StrCat2(Dst, Suffix[I]);
@@ -1319,28 +1323,57 @@ static int TestPosixMappedDirectoryRename(PCWSTR Src, PCWSTR Dst, BOOL ExpectLiv
     HANDLE H = OpenPosixAds(Old[I], GENERIC_READ | GENERIC_WRITE, CREATE_NEW);
     if (H == INVALID_HANDLE_VALUE)
       goto End;
+    Files[I] = H;
     if (WritePosixProbeByte(H, (CHAR)('a' + I)))
       Maps[I] = CreateFileMappingW(H, NULL, PAGE_READWRITE, 0, 65536, NULL);
-    CloseHandle(H);
+    if (!NativeClassic) {
+      CloseHandle(H);
+      Files[I] = NULL;
+    }
     if (!Maps[I])
+      goto End;
+    Views[I] = MapViewOfFile(Maps[I], FILE_MAP_WRITE, 0, 0, 0);
+    if (!Views[I] || *Views[I] != (CHAR)('a' + I))
       goto End;
   }
 
   Step = 2;
-  R = ProbeRenamePathEx(Source, Src, Dst, 2);
-  if (ExpectLive ? !NT_SUCCESS(R) :
-      (R != STATUS_ACCESS_DENIED && R != STATUS_SHARING_VIOLATION && R != STATUS_CANNOT_DELETE))
-    goto End;
-  if (!ExpectLive && (GetFileAttributesW(Src) == INVALID_FILE_ATTRIBUTES ||
-                      GetFileAttributesW(Dst) != INVALID_FILE_ATTRIBUTES))
-    goto End;
+  if (NativeClassic) {
+    BOOL Renamed = MoveFileExW(Src, Dst, 0);
+    DWORD Error = Renamed ? ERROR_SUCCESS : GetLastError();
+    printf("Native classic ADS directory rename with backing handles: error=%lu\n", Error);
+    if (Renamed && !MoveFileExW(Dst, Src, 0))
+      goto End;
+    for (SIZE_T I = 0; I < ARRAYSIZE(Suffix); ++I) {
+      CloseHandle(Files[I]);
+      Files[I] = NULL;
+    }
+    /* Same directory, same mappings: only the backing handles changed. */
+    if (!MoveFileExW(Src, Dst, 0))
+      goto End;
+    printf("Native classic ADS directory rename with only mappings: success\n");
+  } else {
+    R = ProbeRenamePathEx(Source, Src, Dst, 2);
+    if (ExpectLive ? !NT_SUCCESS(R) :
+        (R != STATUS_ACCESS_DENIED && R != STATUS_SHARING_VIOLATION && R != STATUS_CANNOT_DELETE))
+      goto End;
+    if (!ExpectLive && (GetFileAttributesW(Src) == INVALID_FILE_ATTRIBUTES ||
+                        GetFileAttributesW(Dst) != INVALID_FILE_ATTRIBUTES))
+      goto End;
+  }
 
   Step = 3;
   for (SIZE_T I = 0; I < ARRAYSIZE(Suffix); ++I) {
+    /* The app closed its ADS file handle before the rename attempt. This
+       write still has to reach the opened backing stream through paging I/O. */
+    *Views[I] = (CHAR)('x' + I);
+    if (!FlushViewOfFile(Views[I], 1) || !UnmapViewOfFile(Views[I]))
+      goto End;
+    Views[I] = NULL;
     CloseHandle(Maps[I]);
     Maps[I] = NULL;
   }
-  if (!ExpectLive) {
+  if (!NativeClassic && !ExpectLive) {
     R = ProbeRenamePathEx(Source, Src, Dst, 2);
     if (!NT_SUCCESS(R))
       goto End;
@@ -1350,25 +1383,30 @@ static int TestPosixMappedDirectoryRename(PCWSTR Src, PCWSTR Dst, BOOL ExpectLiv
   if (GetFileAttributesW(Src) != INVALID_FILE_ATTRIBUTES)
     goto End;
   for (SIZE_T I = 0; I < ARRAYSIZE(Suffix); ++I)
-    if (!AdsHasByte(New[I], (CHAR)('a' + I)))
+    if (!AdsHasByte(New[I], (CHAR)('x' + I)))
       goto End;
   Step = 0;
 
 End:
-  if (Step) fprintf(stderr, "POSIX mapped ADS directory rename: live=%u step=%d status=0x%08lX last=%lu\n",
-                    (unsigned)ExpectLive, Step, (ULONG)R, GetLastError());
+  if (Step) fprintf(stderr, "Mapped ADS directory rename: classic=%u live=%u step=%d status=0x%08lX last=%lu\n",
+                    (unsigned)NativeClassic, (unsigned)ExpectLive, Step, (ULONG)R, GetLastError());
   for (SIZE_T I = 0; I < ARRAYSIZE(Suffix); ++I) {
+    if (Views[I]) UnmapViewOfFile(Views[I]);
     if (Maps[I]) CloseHandle(Maps[I]);
+    if (Files[I]) CloseHandle(Files[I]);
     free(Old[I]);
     free(New[I]);
   }
-  if (Source != INVALID_HANDLE_VALUE) CloseHandle(Source);
+  if (Source != INVALID_HANDLE_VALUE)
+    CloseHandle(Source);
   return Step ? 209 : 0;
 }
 
 static int RunPosixProbe(int argc, wchar_t **argv) {
   if (argc == 5 && !wcscmp(argv[1], L"--posix-mapped-ads-rename"))
-    return TestPosixMappedDirectoryRename(argv[2], argv[3], !wcscmp(argv[4], L"live"));
+    return TestMappedDirectoryRename(argv[2], argv[3], !wcscmp(argv[4], L"live"), FALSE);
+  if (argc == 4 && !wcscmp(argv[1], L"--native-mapped-ads-rename"))
+    return TestMappedDirectoryRename(argv[2], argv[3], TRUE, TRUE);
   if (argc == 8 && !wcscmp(argv[1], L"--posix-lower-dir-copy-retry"))
     return TestPosixLowerDirectoryCopyRetry(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
   if (argc == 7 && !wcscmp(argv[1], L"--posix-lower-dir-retry"))

@@ -148,6 +148,17 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 & $copyProbe $Lower $Upper 'delete-publication'
                 if ($LASTEXITCODE -ne 0) { throw "Delete publication failed its checks: $LASTEXITCODE" }
                 Write-Host "PASS delete safeguards upper file and directory / $Label"
+                if ($Label -in @('ntfs-ntfs', 'dwarfs-ntfs')) {
+                    $linkTarget = Join-Path $Upper 'link-delete-target'
+                    $null = [IO.Directory]::CreateDirectory($linkTarget)
+                    [IO.File]::WriteAllText((Join-Path $linkTarget 'value.txt'), 'link target')
+                    $null = [IO.File]::CreateSymbolicLink((Join-Path $Upper 'delete-upper-file-link'), 'link-delete-target\value.txt')
+                    $null = [IO.Directory]::CreateSymbolicLink((Join-Path $Upper 'delete-upper-dir-link'), 'link-delete-target')
+                    Assert-Content $mount 'delete-upper-file-link' 'link target'
+                    Assert-Content $mount 'delete-upper-dir-link\value.txt' 'link target'
+                    & $copyProbe $Lower $Upper 'delete-link'
+                    if ($LASTEXITCODE -ne 0) { throw "Upper link removal failed its checks: $LASTEXITCODE" }
+                }
                 $null = [IO.Directory]::CreateDirectory((Join-Path $Upper 'delete-staged'))
                 & $copyProbe $Lower $Upper 'delete-staged'
                 if ($LASTEXITCODE -ne 0) { throw "Staged directory removal failed its checks: $LASTEXITCODE" }
@@ -166,6 +177,16 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             if ($phase -in @('write', 'remount')) {
                 Test-RecreatedDirectory $mount $Lower $phase
                 Test-RelativeLinks $mount $Upper $Lower $phase
+                if ($Label -in @('ntfs-ntfs', 'dwarfs-ntfs')) {
+                    if ([IO.File]::Exists((Join-Path $mount 'delete-upper-file-link')) -or
+                        [IO.Directory]::Exists((Join-Path $mount 'delete-upper-dir-link'))) {
+                        throw 'Removing an upper symlink revealed the lower counterpart'
+                    }
+                    Assert-Content $Lower 'delete-upper-file-link' 'lower file'
+                    Assert-Content $Lower 'delete-upper-dir-link\value.txt' 'lower directory'
+                    Assert-Content $mount 'link-delete-target\value.txt' 'link target'
+                    Write-Host "PASS upper links delete without touching their targets / $Label / $phase"
+                }
                 Test-ShadowedDirectory $mount $Upper $Lower $phase
                 Test-DirectoryOverLowerFile $mount $Upper $Lower $phase
                 Test-TypeReplacement $mount $Upper $Lower $phase
@@ -227,6 +248,9 @@ try {
     [IO.File]::WriteAllText((Join-Path $seed 'open-lookup\seed.txt'), 'lower parent')
     [IO.File]::WriteAllText((Join-Path $seed 'delete-publication.txt'), 'lower content')
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'delete-publication-dir'))
+    [IO.File]::WriteAllText((Join-Path $seed 'delete-upper-file-link'), 'lower file')
+    $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'delete-upper-dir-link'))
+    [IO.File]::WriteAllText((Join-Path $seed 'delete-upper-dir-link\value.txt'), 'lower directory')
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'delete-staged'))
     [IO.File]::WriteAllText((Join-Path $seed 'delete-staged\child.txt'), 'hidden lower child')
     $data = [byte[]]::new(1MB + 17)

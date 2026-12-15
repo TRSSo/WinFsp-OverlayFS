@@ -1425,16 +1425,20 @@ static int DirectoryStreamProbe(PCWSTR Mode, PCWSTR Directory, PCWSTR Stream,
 }
 
 static int NativeEaProbe(PCWSTR Mode, PCWSTR Path) {
-  static BYTE Entry[] = {
+  BYTE Entry[] = {
     0,0,0,0, 0,8,4,0, 'A','P','P','.','T','E','S','T',0, 0,0x13,0x37,0xff
   };
-  HANDLE H = CreateFileW(Path, FILE_READ_EA | (!wcscmp(Mode, L"set") ? FILE_WRITE_EA : 0),
+  BOOLEAN Updated = !wcscmp(Mode, L"update") || !wcscmp(Mode, L"updated");
+  BOOLEAN Write = !wcscmp(Mode, L"set") || !wcscmp(Mode, L"update");
+  if (Updated)
+    Entry[sizeof Entry - 1] = 0x5a;
+  HANDLE H = CreateFileW(Path, FILE_READ_EA | (Write ? FILE_WRITE_EA : 0),
                          OVL_SHARE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
   if (H == INVALID_HANDLE_VALUE)
     return 151;
   IO_STATUS_BLOCK Io = {0};
   BYTE Buffer[256] = {0};
-  NTSTATUS R = !wcscmp(Mode, L"set") ? g_SetEa(H, &Io, Entry, sizeof Entry) : STATUS_SUCCESS;
+  NTSTATUS R = Write ? g_SetEa(H, &Io, Entry, sizeof Entry) : STATUS_SUCCESS;
   if (NT_SUCCESS(R))
     R = g_QueryEa(H, &Io, Buffer, sizeof Buffer, FALSE, NULL, 0, NULL, TRUE);
   CloseHandle(H);

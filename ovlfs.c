@@ -42,12 +42,15 @@ static PWSTR g_MountRoot;
 static WCHAR g_Label[32] = L"OverlayFS";
 static UINT64 g_AllocUnit = ALLOC_UNIT;
 static HANDLE g_StopEvent;
-static BOOLEAN g_LowerHasAcls, g_LowerHasStreams, g_UpperHasStreams, g_LowerHasEas;
+static BOOLEAN g_LowerHasAcls, g_LowerHasStreams, g_UpperHasStreams, g_LowerHasEas, g_UpperHasEas;
 typedef NTSTATUS (NTAPI *OVL_QUERY_EA)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG,
                                        BOOLEAN, PVOID, ULONG, PULONG, BOOLEAN);
 typedef NTSTATUS (NTAPI *OVL_SET_EA)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG);
 static OVL_QUERY_EA g_QueryEa;
 static OVL_SET_EA g_SetEa;
+typedef NTSTATUS (NTAPI *OVL_QUERY_INFO)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG,
+                                         FILE_INFORMATION_CLASS);
+static OVL_QUERY_INFO g_QueryInfo;
 #define OVL_SEC (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)
 #define OVL_SHARE (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
 static CRITICAL_SECTION g_CopyUpCs;
@@ -268,6 +271,15 @@ static NTSTATUS GetFileInfoFromHandle(HANDLE h, FSP_FSCTL_FILE_INFO *Fi) {
   Fi->LastAccessTime = *(UINT64 *)&Bh.ftLastAccessTime;
   Fi->LastWriteTime = *(UINT64 *)&Bh.ftLastWriteTime;
   Fi->ChangeTime = *(UINT64 *)&Bh.ftLastWriteTime;
+  if (g_UpperHasEas && !(Bh.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+    IO_STATUS_BLOCK Io = {0};
+    ULONG NativeSize = 0;
+    /* FileEaInformation is synchronous even on an overlapped file handle.
+       WinFsp adds the native four-byte header when returning this size. */
+    if (NT_SUCCESS(g_QueryInfo(h, &Io, &NativeSize, sizeof NativeSize,
+                              (FILE_INFORMATION_CLASS)7)) && NativeSize > sizeof(ULONG))
+      Fi->EaSize = NativeSize - sizeof(ULONG);
+  }
   Fi->IndexNumber = ((UINT64)Bh.nFileIndexHigh << 32) | Bh.nFileIndexLow;
   if (!(Bh.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
     FILE_STANDARD_INFO Info;
@@ -439,7 +451,8 @@ static BOOLEAN LoadEaFunctions(void) {
     return FALSE;
   g_QueryEa = (OVL_QUERY_EA)GetProcAddress(Nt, "NtQueryEaFile");
   g_SetEa = (OVL_SET_EA)GetProcAddress(Nt, "NtSetEaFile");
-  return g_QueryEa && g_SetEa;
+  g_QueryInfo = (OVL_QUERY_INFO)GetProcAddress(Nt, "NtQueryInformationFile");
+  return g_QueryEa && g_SetEa && g_QueryInfo;
 }
 
 static DWORD GetLowerAttributes(PCWSTR Rel, PWSTR *Path) {
@@ -1527,15 +1540,15 @@ static NTSTATUS CopyNamedStreams(HANDLE Source, PCWSTR Src, PCWSTR Stage, PVOID 
 /* A short or failing EA query never publishes a partial attribute list. */
 #define OVL_EA_CAPACITY (64 * 1024)
 
-static NTSTATUS QueryBackingEas(HANDLE Source, PVOID Buffer, PULONG Length) {
+static NTSTATUS QueryBackingEas(HANDLE Source, PVOID Buffer, ULONG Capacity, PULONG Length) {
   *Length = 0;
   IO_STATUS_BLOCK Io = {0};
-  NTSTATUS R = g_QueryEa(Source, &Io, Buffer, OVL_EA_CAPACITY, FALSE, NULL, 0, NULL, TRUE);
+  NTSTATUS R = g_QueryEa(Source, &Io, Buffer, Capacity, FALSE, NULL, 0, NULL, TRUE);
   if (R == STATUS_NO_EAS_ON_FILE || R == STATUS_NO_MORE_EAS)
     return STATUS_SUCCESS;
   if (!NT_SUCCESS(R))
     return R;
-  if (Io.Information > OVL_EA_CAPACITY)
+  if (Io.Information > Capacity)
     return STATUS_EA_CORRUPT_ERROR;
   *Length = (ULONG)Io.Information;
   return STATUS_SUCCESS;
@@ -1548,7 +1561,7 @@ static NTSTATUS SetBackingEas(HANDLE Stage, PVOID Buffer, ULONG Length) {
 
 static NTSTATUS CopyFileEas(HANDLE Source, HANDLE Stage, PVOID Buffer) {
   ULONG Length;
-  NTSTATUS R = QueryBackingEas(Source, Buffer, &Length);
+  NTSTATUS R = QueryBackingEas(Source, Buffer, OVL_EA_CAPACITY, &Length);
   return NT_SUCCESS(R) && Length ? SetBackingEas(Stage, Buffer, Length) : R;
 }
 
@@ -1566,7 +1579,7 @@ static NTSTATUS StageDirectoryMetadata(HANDLE Source, PCWSTR Lower, PCWSTR Upper
     R = QueryBackingStreams(Source, &List, &Capacity);
   if (NT_SUCCESS(R) && g_LowerHasEas) {
     Eas = malloc(OVL_EA_CAPACITY);
-    R = Eas ? QueryBackingEas(Source, Eas, &EaLength) : STATUS_NO_MEMORY;
+    R = Eas ? QueryBackingEas(Source, Eas, OVL_EA_CAPACITY, &EaLength) : STATUS_NO_MEMORY;
   }
   if (!NT_SUCCESS(R) || (!List && !EaLength))
     goto done;
@@ -2650,6 +2663,42 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   return STATUS_SUCCESS;
 }
 
+/* Preserve FILE_NO_EA_KNOWLEDGE for existing objects, before copy-up. */
+static NTSTATUS CheckEaKnowledge(PCWSTR Path, BOOLEAN IsDir) {
+  HANDLE H = OpenUnderlying(Path, IsDir, FILE_READ_EA | SYNCHRONIZE, FILE_OPEN_REPARSE_POINT);
+  if (H == INVALID_HANDLE_VALUE)
+    return W32Err(GetLastError());
+  PBYTE Buffer = malloc(OVL_EA_CAPACITY);
+  ULONG Length;
+  NTSTATUS R = Buffer ? QueryBackingEas(H, Buffer, OVL_EA_CAPACITY, &Length) : STATUS_NO_MEMORY;
+  CloseHandle(H);
+  if (NT_SUCCESS(R)) {
+    for (ULONG Offset = 0; Offset < Length;) {
+      const ULONG Header = FIELD_OFFSET(FILE_FULL_EA_INFORMATION, EaName);
+      PFILE_FULL_EA_INFORMATION Entry = (PVOID)(Buffer + Offset);
+      if (Length - Offset < Header ||
+          Length - Offset < Header + 1u + Entry->EaNameLength + Entry->EaValueLength) {
+        R = STATUS_EA_LIST_INCONSISTENT;
+        break;
+      }
+      if (Entry->Flags & FILE_NEED_EA) {
+        R = STATUS_ACCESS_DENIED;
+        break;
+      }
+      ULONG Next = Entry->NextEntryOffset;
+      if (!Next)
+        break;
+      if (Next < Header || (Next & 3) || Next >= Length - Offset) {
+        R = STATUS_EA_LIST_INCONSISTENT;
+        break;
+      }
+      Offset += Next;
+    }
+  }
+  free(Buffer);
+  return R;
+}
+
 /* 打开现有文件或目录 (处理只读透传和写时复制) */
 static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
                         UINT32 CreateOptions, UINT32 GrantedAccess,
@@ -2695,6 +2744,14 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   }
 
   if (UpperExists) {
+    if (g_UpperHasEas && (CreateOptions & FILE_NO_EA_KNOWLEDGE)) {
+      R = CheckEaKnowledge(Upper, TRUE);
+      if (!NT_SUCCESS(R)) {
+        CloseHandle(h);
+        free(Upper);
+        return R;
+      }
+    }
     if (!Hidden)
       LowerAttr = GetLowerAttributes(FileName, &Lower);
   } else {
@@ -2710,7 +2767,8 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
     /* A true file-only read can get metadata from the opened handle.
        Keep the access check and avoid backup semantics for regular files.
        On any failed open, retain the existing type check and error path. */
-    if (!Writable && (GrantedAccess & FILE_READ_ATTRIBUTES) &&
+    if (!(g_LowerHasEas && (CreateOptions & FILE_NO_EA_KNOWLEDGE)) &&
+        !Writable && (GrantedAccess & FILE_READ_ATTRIBUTES) &&
         (CreateOptions & (FILE_DIRECTORY_FILE | FILE_NON_DIRECTORY_FILE)) == FILE_NON_DIRECTORY_FILE) {
       h = OpenUnderlying(Lower, FALSE, GrantedAccess, CreateOptions | FILE_OPEN_REPARSE_POINT);
       if (h != INVALID_HANDLE_VALUE)
@@ -2729,6 +2787,16 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
       free(Upper);
       free(Lower);
       return STATUS_REPARSE_POINT_NOT_RESOLVED;
+    }
+
+    if (g_LowerHasEas && (CreateOptions & FILE_NO_EA_KNOWLEDGE) &&
+        !(LowerAttr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+      R = CheckEaKnowledge(Lower, IsDir);
+      if (!NT_SUCCESS(R)) {
+        free(Upper);
+        free(Lower);
+        return R;
+      }
     }
 
     if (Writable && !(LowerAttr & FILE_ATTRIBUTE_REPARSE_POINT)) {
@@ -3389,6 +3457,56 @@ static NTSTATUS OvlGetFileInfo(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   return R;
 }
 
+/* EA calls have no per-call completion event. Reopen asynchronous
+   descriptors synchronously on the same object, with only the EA right. */
+static HANDLE OpenEaHandle(const OVL_DESC *Desc, DWORD Access) {
+  if (Desc->GrantedAccess & SYNCHRONIZE)
+    return Desc->Handle;
+  return ReOpenFile(Desc->Handle, Access | SYNCHRONIZE, OVL_SHARE,
+                    Desc->IsDirectory ? FILE_FLAG_BACKUP_SEMANTICS : 0);
+}
+
+static NTSTATUS OvlGetEa(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
+                         PFILE_FULL_EA_INFORMATION Ea, ULONG Capacity, PULONG Bytes) {
+  (void)Fs;
+  OVL_DESC *Desc = FileContext;
+  *Bytes = 0;
+  if (Desc->IsLink || Desc->IsStream)
+    return STATUS_INVALID_DEVICE_REQUEST;
+  if (!(Desc->GrantedAccess & FILE_READ_EA))
+    return STATUS_ACCESS_DENIED;
+  if (!Desc->UpperExists && !g_LowerHasEas)
+    return STATUS_SUCCESS;
+  HANDLE H = OpenEaHandle(Desc, FILE_READ_EA);
+  if (H == INVALID_HANDLE_VALUE)
+    return W32Err(GetLastError());
+  NTSTATUS R = QueryBackingEas(H, Ea, Capacity, Bytes);
+  if (H != Desc->Handle)
+    CloseHandle(H);
+  return R;
+}
+
+static NTSTATUS OvlSetEa(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
+                         PFILE_FULL_EA_INFORMATION Ea, ULONG Length,
+                         FSP_FSCTL_FILE_INFO *Info) {
+  (void)Fs;
+  OVL_DESC *Desc = FileContext;
+  if (Desc->IsLink || Desc->IsStream)
+    return STATUS_INVALID_DEVICE_REQUEST;
+  if (!(Desc->GrantedAccess & FILE_WRITE_EA))
+    return STATUS_ACCESS_DENIED;
+  NTSTATUS R = EnsureUpperWritable(Desc);
+  if (!NT_SUCCESS(R))
+    return R;
+  HANDLE H = OpenEaHandle(Desc, FILE_WRITE_EA);
+  if (H == INVALID_HANDLE_VALUE)
+    return W32Err(GetLastError());
+  R = SetBackingEas(H, Ea, Length);
+  if (H != Desc->Handle)
+    CloseHandle(H);
+  return NT_SUCCESS(R) ? GetFileInfoFromHandle(Desc->Handle, Info) : R;
+}
+
 /* 设置文件基本属性 (时间戳、文件属性) */
 static NTSTATUS OvlSetBasicInfo(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
                                 UINT32 FileAttributes, UINT64 CreationTime,
@@ -3442,6 +3560,28 @@ static NTSTATUS OvlSetFileSize(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   }
 
   return GetFileInfoFromHandle(Desc->Handle, FileInfo);
+}
+
+/* Do not silently discard caller-supplied EAs on create or overwrite. */
+static NTSTATUS OvlCreateEx(FSP_FILE_SYSTEM *Fs, PWSTR Name, UINT32 Options,
+                            UINT32 Access, UINT32 Attr, PSECURITY_DESCRIPTOR Sd,
+                            UINT64 Allocation, PVOID Extra, ULONG Length,
+                            BOOLEAN IsReparse, PVOID *Context,
+                            FSP_FSCTL_FILE_INFO *Info) {
+  (void)Extra;
+  if (Length)
+    return IsReparse ? STATUS_NOT_SUPPORTED : STATUS_EAS_NOT_SUPPORTED;
+  return OvlCreate(Fs, Name, Options, Access, Attr, Sd, Allocation, Context, Info);
+}
+
+static NTSTATUS OvlOverwriteEx(FSP_FILE_SYSTEM *Fs, PVOID FileContext, UINT32 Attr,
+                               BOOLEAN Replace, UINT64 Allocation,
+                               PFILE_FULL_EA_INFORMATION Ea, ULONG Length,
+                               FSP_FSCTL_FILE_INFO *Info) {
+  (void)Ea;
+  if (Length)
+    return STATUS_EAS_NOT_SUPPORTED;
+  return OvlOverwrite(Fs, FileContext, Attr, Replace, Allocation, Info);
 }
 
 /* 递归将 lower 层的目录树 copy-up 到 upper 层 (用于 Rename 前的准备) */
@@ -4008,13 +4148,13 @@ int wmain(int argc, wchar_t **argv) {
   }
 
   BOOLEAN UpperHasAcls = FALSE;
-  if (!QueryVolumeFeatures(g_UpperRoot, &UpperHasAcls, &g_UpperHasStreams, NULL) || !UpperHasAcls ||
+  if (!QueryVolumeFeatures(g_UpperRoot, &UpperHasAcls, &g_UpperHasStreams, &g_UpperHasEas) || !UpperHasAcls ||
       !QueryVolumeFeatures(g_LowerRoot, &g_LowerHasAcls, &g_LowerHasStreams, &g_LowerHasEas)) {
     fprintf(stderr, "Unable to determine volume ACL support, or upper lacks ACL support\n");
     return 1;
   }
 
-  if (g_LowerHasEas && !LoadEaFunctions()) {
+  if ((g_LowerHasEas || g_UpperHasEas) && !LoadEaFunctions()) {
     fprintf(stderr, "Unable to load native EA operations\n");
     return 1;
   }
@@ -4042,7 +4182,7 @@ int wmain(int argc, wchar_t **argv) {
   Vp.ReparsePointsAccessCheck = 1;
   Vp.NamedStreams = g_UpperHasStreams;
   Vp.HardLinks = 0;
-  Vp.ExtendedAttributes = 0;
+  Vp.ExtendedAttributes = g_UpperHasEas;
   Vp.ReadOnlyVolume = 0;
   Vp.PostCleanupWhenModifiedOnly = 1; /* 减少无用 Cleanup */
   Vp.PassQueryDirectoryPattern = 0;
@@ -4069,6 +4209,10 @@ int wmain(int argc, wchar_t **argv) {
   Iface.Create = OvlCreate;
   Iface.Open = OvlOpen;
   Iface.Overwrite = OvlOverwrite;
+  Iface.CreateEx = OvlCreateEx;
+  Iface.OverwriteEx = OvlOverwriteEx;
+  Iface.GetEa = OvlGetEa;
+  Iface.SetEa = OvlSetEa;
   Iface.Cleanup = OvlCleanup;
   Iface.Close = OvlClose;
   Iface.Read = OvlRead;

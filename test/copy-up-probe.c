@@ -315,7 +315,10 @@ static int TestRenameHandle(void) {
   Desc.GrantedAccess = ProbeAccess;
   PWSTR Marker = WhiteoutPathOf(OldName);
   PWSTR Destination = StrCat2(g_UpperRoot, NewName);
-  if (!Desc.RelName || !Desc.UpperPath || !Desc.LowerPath || !Marker || !Destination)
+  PWSTR Displaced = Desc.UpperPath ? StrCat2(Desc.UpperPath, L"-displaced") : NULL;
+  PWSTR CopiedChild = Desc.UpperPath ? StrCat2(Desc.UpperPath, L"\\child.txt") : NULL;
+  if (!Desc.RelName || !Desc.UpperPath || !Desc.LowerPath || !Marker || !Destination ||
+      !Displaced || !CopiedChild)
     return 9;
   Desc.Handle = OpenUnderlying(Desc.LowerPath, TRUE, ProbeAccess, 0);
   if (Desc.Handle == INVALID_HANDLE_VALUE)
@@ -327,7 +330,7 @@ static int TestRenameHandle(void) {
   DenySourceOpen = TRUE;
   NTSTATUS R = OvlRename(NULL, &Desc, OldName, NewName, FALSE);
   if (R != W32Err(ERROR_ACCESS_DENIED) || Desc.Handle != LowerHandle || Desc.UpperExists ||
-      wcscmp(Desc.RelName, OldName) ||
+      !Desc.PendingRenameDirectory || wcscmp(Desc.RelName, OldName) ||
       GetFileAttributesW(Marker) != INVALID_FILE_ATTRIBUTES ||
       GetFileAttributesW(Destination) != INVALID_FILE_ATTRIBUTES) {
     fprintf(stderr, "Upper open failure changed the published rename state: status=0x%08lX\n", (ULONG)R);
@@ -335,9 +338,30 @@ static int TestRenameHandle(void) {
   }
 
   DenySourceOpen = FALSE;
+  /* The failed open left its own upper copy, but the name can be reused. */
+  HANDLE Witness = Desc.PendingRenameDirectory;
+  if (!MoveFileExW(Desc.UpperPath, Displaced, 0) || !CreateDirectoryW(Desc.UpperPath, NULL)) {
+    fprintf(stderr, "Could not replace the prepared directory: last=%lu\n", GetLastError());
+    return 205;
+  }
+  R = OvlRename(NULL, &Desc, OldName, NewName, FALSE);
+  if (R != STATUS_FILE_DELETED || Desc.PendingRenameDirectory != Witness ||
+      Desc.UpperExists || Desc.Handle != LowerHandle || wcscmp(Desc.RelName, OldName) ||
+      GetFileAttributesW(Desc.UpperPath) == INVALID_FILE_ATTRIBUTES ||
+      GetFileAttributesW(CopiedChild) != INVALID_FILE_ATTRIBUTES ||
+      GetFileAttributesW(Marker) != INVALID_FILE_ATTRIBUTES ||
+      GetFileAttributesW(Destination) != INVALID_FILE_ATTRIBUTES) {
+    fprintf(stderr, "Rename retry adopted the replacement directory: status=0x%08lX\n", (ULONG)R);
+    return 206;
+  }
+
+  if (!RemoveDirectoryW(Desc.UpperPath) || !MoveFileExW(Displaced, Desc.UpperPath, 0)) {
+    fprintf(stderr, "Could not restore the prepared directory: last=%lu\n", GetLastError());
+    return 207;
+  }
   R = OvlRename(NULL, &Desc, OldName, NewName, FALSE);
   BY_HANDLE_FILE_INFORMATION Info;
-  if (!NT_SUCCESS(R) || !Desc.UpperExists || Desc.Handle == LowerHandle ||
+  if (!NT_SUCCESS(R) || !Desc.UpperExists || Desc.Handle == LowerHandle || Desc.PendingRenameDirectory ||
       !GetFileInformationByHandle(Desc.Handle, &Info) ||
       !(Info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
       GetFileAttributesW(Destination) == INVALID_FILE_ATTRIBUTES ||
@@ -352,6 +376,8 @@ static int TestRenameHandle(void) {
   free(Desc.RelName);
   free(Marker);
   free(Destination);
+  free(Displaced);
+  free(CopiedChild);
   return 0;
 }
 

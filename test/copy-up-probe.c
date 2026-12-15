@@ -2000,6 +2000,7 @@ static int TestMountedDirectoryCache(PCWSTR Path, PCWSTR Backing, DWORD Timeout)
 
 
 #include "posix-probe.h"
+#include "volume-probe.h"
 
 static int TestLegacyUpperRename(PCWSTR Src, PCWSTR Dst, PCWSTR UpperSrc, PCWSTR Moved,
                                  BOOL Replace, BOOL Directory) {
@@ -2233,6 +2234,8 @@ End:
 }
 
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 4 && !wcscmp(argv[1], L"--overlay-volume"))
+    return TestOverlayVolume(argv[2], argv[3]);
   if ((argc == 4 || argc == 6) && !wcscmp(argv[1], L"--legacy-case-rename"))
     return TestLegacyCaseRename(argv[2], argv[3], argc == 6 ? argv[4] : NULL, argc == 6 ? argv[5] : NULL);
   if (argc == 8 && !wcscmp(argv[1], L"--legacy-lower-dir-rename"))

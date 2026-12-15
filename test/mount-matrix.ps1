@@ -385,6 +385,11 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                     ![IO.Directory]::Exists((Join-Path $Lower 'delete-publication-dir'))) {
                     throw 'Directory delete did not keep its lower counterpart hidden'
                 }
+                if ($drive) {
+                    & $copyProbe '--overlay-volume' $mount $Upper
+                    if ($LASTEXITCODE -ne 0) { throw "Volume operation regression: $Label ($LASTEXITCODE)" }
+                    Write-Host "PASS volume label round-trip, WinFsp control and volume flush / $Label"
+                }
                 $mode = if ($drive) { 'Drive' } else { 'Directory' }
                 Write-Host "=== Official WinFsp suite: $Label / $mode ==="
                 $work = Join-Path $root "$Label-$mode"

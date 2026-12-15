@@ -2090,6 +2090,75 @@ static NTSTATUS QueryNamedSecurity(PCWSTR Path, BOOLEAN Lower,
   return R;
 }
 
+static PCWSTR StreamSuffix(PCWSTR Name) {
+  PCWSTR Leaf = wcsrchr(Name, L'\\');
+  return wcschr(Leaf ? Leaf + 1 : Name, L':');
+}
+
+typedef struct {
+  PWSTR Rel;     /* main-file name */
+  PWSTR Upper;
+  PWSTR Lower;
+  BOOLEAN IsUpper;
+} STREAM_VIEW;
+
+static VOID FreeStreamView(STREAM_VIEW *View) {
+  free(View->Rel);
+  free(View->Upper);
+  free(View->Lower);
+}
+
+static NTSTATUS LookupStreamBase(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PCWSTR Suffix,
+                                  STREAM_VIEW *View) {
+  if (!g_UpperHasStreams)
+    return STATUS_NOT_SUPPORTED;
+  PCWSTR Type = wcschr(Suffix + 1, L':');
+  SIZE_T LeafSize = Type ? (SIZE_T)(Type - Suffix - 1) : wcslen(Suffix + 1);
+  if (!LeafSize || LeafSize > OVL_MAX_COMPONENT ||
+      (Type && _wcsicmp(Type, L":$DATA")) || wcschr(Suffix, L'/') ||
+      wcschr(Suffix, L'\\'))
+    return STATUS_OBJECT_NAME_INVALID;
+
+  SIZE_T Count = (SIZE_T)(Suffix - Name);
+  View->Rel = malloc((Count + 1) * sizeof(WCHAR));
+  if (!View->Rel)
+    return STATUS_NO_MEMORY;
+  memcpy(View->Rel, Name, Count * sizeof(WCHAR));
+  View->Rel[Count] = L'\0';
+  if (!Count || (Count == 1 && Name[0] == L'\\') || ReservedMetadataPath(View->Rel))
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+  NTSTATUS R = CheckLinkParents(Fs, View->Rel, NULL);
+  if (R != STATUS_SUCCESS)
+    return R == STATUS_REPARSE ? STATUS_OBJECT_NAME_NOT_FOUND : R;
+
+  View->Upper = StrCat2(g_UpperRoot, View->Rel);
+  if (!View->Upper)
+    return STATUS_NO_MEMORY;
+  DWORD Attr;
+  R = QueryPathAttributes(View->Upper, &Attr);
+  if (!NT_SUCCESS(R))
+    return R;
+  View->IsUpper = Attr != INVALID_FILE_ATTRIBUTES;
+  if (!View->IsUpper) {
+    BOOLEAN Hidden;
+    R = QueryLowerHidden(View->Rel, TRUE, &Hidden);
+    if (!NT_SUCCESS(R) || Hidden)
+      return Hidden ? STATUS_OBJECT_NAME_NOT_FOUND : R;
+    View->Lower = StrCat2(g_LowerRoot, View->Rel);
+    if (!View->Lower)
+      return STATUS_NO_MEMORY;
+    R = QueryPathAttributes(View->Lower, &Attr);
+    if (!NT_SUCCESS(R) || Attr == INVALID_FILE_ATTRIBUTES)
+      return NT_SUCCESS(R) ? STATUS_OBJECT_NAME_NOT_FOUND : R;
+  }
+  /* Let WinFsp reparse the main name, not a backing handle on the service token. */
+  if (Attr & FILE_ATTRIBUTE_REPARSE_POINT)
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+  if (Attr & FILE_ATTRIBUTE_DIRECTORY)
+    return STATUS_NOT_SUPPORTED; /* Directory streams need directory copy-up. */
+  return STATUS_SUCCESS;
+}
+
 static NTSTATUS OvlGetSecurityByName(FSP_FILE_SYSTEM *Fs, PCWSTR Name,
                                      PUINT32 Attributes, PSECURITY_DESCRIPTOR Sd,
                                      SIZE_T *Size) {
@@ -2208,75 +2277,6 @@ static VOID RollbackCreate(OVL_DESC *Desc) {
       Original.nFileIndexLow == Candidate.nFileIndexLow)
     SetFileInformationByHandle(H, FileDispositionInfo, &Disposition, sizeof Disposition);
   CloseHandle(H);
-}
-
-static PCWSTR StreamSuffix(PCWSTR Name) {
-  PCWSTR Leaf = wcsrchr(Name, L'\\');
-  return wcschr(Leaf ? Leaf + 1 : Name, L':');
-}
-
-typedef struct {
-  PWSTR Rel;     /* main-file name */
-  PWSTR Upper;
-  PWSTR Lower;
-  BOOLEAN IsUpper;
-} STREAM_VIEW;
-
-static VOID FreeStreamView(STREAM_VIEW *View) {
-  free(View->Rel);
-  free(View->Upper);
-  free(View->Lower);
-}
-
-static NTSTATUS LookupStreamBase(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PCWSTR Suffix,
-                                  STREAM_VIEW *View) {
-  if (!g_UpperHasStreams)
-    return STATUS_NOT_SUPPORTED;
-  PCWSTR Type = wcschr(Suffix + 1, L':');
-  SIZE_T LeafSize = Type ? (SIZE_T)(Type - Suffix - 1) : wcslen(Suffix + 1);
-  if (!LeafSize || LeafSize > OVL_MAX_COMPONENT ||
-      (Type && _wcsicmp(Type, L":$DATA")) || wcschr(Suffix, L'/') ||
-      wcschr(Suffix, L'\\'))
-    return STATUS_OBJECT_NAME_INVALID;
-
-  SIZE_T Count = (SIZE_T)(Suffix - Name);
-  View->Rel = malloc((Count + 1) * sizeof(WCHAR));
-  if (!View->Rel)
-    return STATUS_NO_MEMORY;
-  memcpy(View->Rel, Name, Count * sizeof(WCHAR));
-  View->Rel[Count] = L'\0';
-  if (!Count || (Count == 1 && Name[0] == L'\\') || ReservedMetadataPath(View->Rel))
-    return STATUS_OBJECT_NAME_NOT_FOUND;
-  NTSTATUS R = CheckLinkParents(Fs, View->Rel, NULL);
-  if (R != STATUS_SUCCESS)
-    return R == STATUS_REPARSE ? STATUS_OBJECT_NAME_NOT_FOUND : R;
-
-  View->Upper = StrCat2(g_UpperRoot, View->Rel);
-  if (!View->Upper)
-    return STATUS_NO_MEMORY;
-  DWORD Attr;
-  R = QueryPathAttributes(View->Upper, &Attr);
-  if (!NT_SUCCESS(R))
-    return R;
-  View->IsUpper = Attr != INVALID_FILE_ATTRIBUTES;
-  if (!View->IsUpper) {
-    BOOLEAN Hidden;
-    R = QueryLowerHidden(View->Rel, TRUE, &Hidden);
-    if (!NT_SUCCESS(R) || Hidden)
-      return Hidden ? STATUS_OBJECT_NAME_NOT_FOUND : R;
-    View->Lower = StrCat2(g_LowerRoot, View->Rel);
-    if (!View->Lower)
-      return STATUS_NO_MEMORY;
-    R = QueryPathAttributes(View->Lower, &Attr);
-    if (!NT_SUCCESS(R) || Attr == INVALID_FILE_ATTRIBUTES)
-      return NT_SUCCESS(R) ? STATUS_OBJECT_NAME_NOT_FOUND : R;
-  }
-  /* Let WinFsp reparse the main name, not a backing handle on the service token. */
-  if (Attr & FILE_ATTRIBUTE_REPARSE_POINT)
-    return STATUS_OBJECT_NAME_NOT_FOUND;
-  if (Attr & FILE_ATTRIBUTE_DIRECTORY)
-    return STATUS_NOT_SUPPORTED; /* Directory streams need directory copy-up. */
-  return STATUS_SUCCESS;
 }
 
 static NTSTATUS OpenNamedStream(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PCWSTR Suffix,

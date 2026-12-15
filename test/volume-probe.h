@@ -27,8 +27,9 @@ static int TestOverlayVolume(PCWSTR Mount, PCWSTR Upper) {
     goto End;
   RestoreLabel = TRUE;
   if (!GetVolumeInformationW(Mount, Label, ARRAYSIZE(Label), &AfterSerial,
-                              NULL, NULL, AfterFsName, ARRAYSIZE(AfterFsName)) ||
-      wcscmp(Label, FullLabel) || wcscmp(FsName, AfterFsName) || Serial != AfterSerial) {
+                              NULL, NULL, AfterFsName, ARRAYSIZE(AfterFsName)))
+    goto End;
+  if (wcscmp(Label, FullLabel) || wcscmp(FsName, AfterFsName) || Serial != AfterSerial) {
     fprintf(stderr, "Volume label round-trip mismatch: got %ls\n", Label);
     goto End;
   }

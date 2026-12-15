@@ -24,17 +24,15 @@ $patterns = @(
   'getsecurity_test', 'setsecurity_test', 'dirnotify_test', '+oplock*'
   '+security_stress_meta_test', '+querydir_nodup_test', '+querydir_single_test'
   'reparse*'
-  # Overwriting the base currently preserves streams; mapped-stream rename
-  # fails on the backing target. The expire-cache case does not run here.
-  'stream*', '-stream_create_overwrite_test', '-stream_rename_flipflop_test'
-  '-stream_getstreaminfo_expire_cache_test'
+  # Base overwrite preserves streams. The expire-cache case has no external test body.
+  'stream*', '-stream_create_overwrite_test', '-stream_getstreaminfo_expire_cache_test'
 )
 $listArgs = $testFlags + '--list' + $patterns
 $listed = & $testExe @listArgs
 if ($LASTEXITCODE -ne 0) { throw "WinFsp --list failed: $LASTEXITCODE" }
 $cases = @($listed | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\w+_test$' })
 Write-Host "Selected WinFsp cases ($($cases.Count)): $($cases -join ', ')"
-if ($cases.Count -ne 80 -or @($cases | Sort-Object -Unique).Count -ne 80) {
+if ($cases.Count -ne 81 -or @($cases | Sort-Object -Unique).Count -ne 81) {
   throw 'Unexpected test selection for pinned WinFsp v2.2'
 }
 
@@ -65,6 +63,10 @@ $known = @{
   rename_flipflop_test = 'info-test.c:1561:rename_flipflop_dotest'
   rename_mmap_test     = 'info-test.c:1672:rename_mmap_dotest'
   exec_rename_dir_test = 'exec-test.c:336:exec_rename_dir_dotest'
+  # OverlayFS limitation, not an official passthrough failure. Direct NTFS
+  # and MemFS pass; backing MoveFileExW rejects the retained mapped handles.
+  # https://github.com/TRSSo/WinFsp-OverlayFS/actions/runs/49551756755/job/152567596325
+  stream_rename_flipflop_test = 'stream-tests.c:1563:stream_rename_flipflop_dotest'
 }
 $failures = @()
 $expectedWarnings = @($cases | Where-Object { $known.ContainsKey($_) })
@@ -100,6 +102,8 @@ foreach ($name in $expectedWarnings) {
       $output -match ('(?m)^\s*ASSERT\(.+\) failed at ' + [regex]::Escape($known[$name]) + ' \(err=c0000022:5\)\r?$')) {
     $control = if ($name -eq 'delete_access_test') {
       'WinFsp passthrough without backup/restore privileges'
+    } elseif ($name -eq 'stream_rename_flipflop_test') {
+      'OverlayFS mapped ADS directory rename'
     } else { 'WinFsp passthrough' }
     Write-Host "::warning::Known ${control} assertion: $name at $($known[$name])"
     continue

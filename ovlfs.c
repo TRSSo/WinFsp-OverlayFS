@@ -4242,7 +4242,9 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     R = QueryPathAttributes(Desc->UpperPath, &Attr);
     if (NT_SUCCESS(R) && Attr != INVALID_FILE_ATTRIBUTES)
       R = STATUS_FILE_DELETED;
-  } else if (ExtendedFlags == 2 && Desc->IsDirectory && HasLowerDirectory(&Source)) {
+  } else if (!CaseOnly && !Link && Desc->IsDirectory && Desc->UpperExists &&
+             HasLowerDirectory(&Source)) {
+    /* The recursive copy walks the old path even for a legacy rename. */
     R = CheckUpperDirectoryIdentity(Desc);
   }
   if (!NT_SUCCESS(R))

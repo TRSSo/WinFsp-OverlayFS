@@ -2044,7 +2044,48 @@ End:
   return Step ? 202 : 0;
 }
 
+static int TestLegacyMergedDirRename(PCWSTR Src, PCWSTR Dst, PCWSTR UpperSrc,
+                                     PCWSTR Moved, PCWSTR UpperDst) {
+  HANDLE Source = OpenUnderlying(Src, TRUE, DELETE | SYNCHRONIZE, 0);
+  PWSTR OriginalChild = StrCat2(Moved, L"\\upper-child");
+  PWSTR CopiedChild = StrCat2(UpperSrc, L"\\lower-child");
+  NTSTATUS R = STATUS_UNSUCCESSFUL;
+  int Step = 1;
+  if (Source == INVALID_HANDLE_VALUE || !OriginalChild || !CopiedChild ||
+      !MoveFileExW(UpperSrc, Moved, 0) || !CreateDirectoryW(UpperSrc, NULL))
+    goto End;
+
+  Step = 2;
+  R = RenameUpperHandle(Source, Dst, FALSE);
+  if (NT_SUCCESS(R) || !LegacyPathHasByte(OriginalChild, 'u') ||
+      GetFileAttributesW(CopiedChild) != INVALID_FILE_ATTRIBUTES ||
+      GetFileAttributesW(UpperDst) != INVALID_FILE_ATTRIBUTES)
+    goto End;
+
+  Step = 3;
+  CloseHandle(Source);
+  Source = INVALID_HANDLE_VALUE;
+  if (!RemoveDirectoryW(UpperSrc) || !MoveFileExW(Moved, UpperSrc, 0))
+    goto End;
+  Source = OpenUnderlying(Src, TRUE, DELETE | SYNCHRONIZE, 0);
+  if (Source == INVALID_HANDLE_VALUE)
+    goto End;
+  R = RenameUpperHandle(Source, Dst, FALSE);
+  if (NT_SUCCESS(R))
+    Step = 0;
+
+End:
+  if (Step) fprintf(stderr, "Legacy merged directory rename: step=%d status=0x%08lX last=%lu\n",
+                    Step, (ULONG)R, GetLastError());
+  if (Source != INVALID_HANDLE_VALUE) CloseHandle(Source);
+  free(CopiedChild);
+  free(OriginalChild);
+  return Step ? 203 : 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 7 && !wcscmp(argv[1], L"--legacy-merged-rename"))
+    return TestLegacyMergedDirRename(argv[2], argv[3], argv[4], argv[5], argv[6]);
   if (argc == 7 && !wcscmp(argv[1], L"--legacy-lower-rename"))
     return TestLegacyLowerRename(argv[2], argv[3], argv[4], argv[5], !wcscmp(argv[6], L"replace"));
   if (argc == 8 && !wcscmp(argv[1], L"--legacy-upper-rename"))

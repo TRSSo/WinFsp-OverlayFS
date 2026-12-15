@@ -148,8 +148,21 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 & $copyProbe $Lower $Upper 'delete-publication'
                 if ($LASTEXITCODE -ne 0) { throw "Delete publication failed its checks: $LASTEXITCODE" }
                 Write-Host "PASS delete safeguards upper file and directory / $Label"
+                $null = [IO.Directory]::CreateDirectory((Join-Path $Upper 'delete-staged'))
+                & $copyProbe $Lower $Upper 'delete-staged'
+                if ($LASTEXITCODE -ne 0) { throw "Staged directory removal failed its checks: $LASTEXITCODE" }
             }
             if ($phase -eq 'remount') { Test-CopyStageRecovered $Upper $Label }
+            if ($phase -in @('write', 'remount')) {
+                $stageDir = Join-Path $Upper (Get-CopyStageName)
+                $staged = @(Get-ChildItem -LiteralPath $stageDir -Directory -Force -Filter '*.dir')
+                if ($staged.Count -ne [int]($phase -eq 'write') -or
+                    [IO.Directory]::Exists((Join-Path $mount 'delete-staged'))) {
+                    throw "Unexpected staged directory state during $phase"
+                }
+                Assert-Content $Lower 'delete-staged\child.txt' 'hidden lower child'
+                Write-Host "PASS staged directory removal / $Label / $phase"
+            }
             if ($phase -in @('write', 'remount')) {
                 Test-RecreatedDirectory $mount $Lower $phase
                 Test-RelativeLinks $mount $Upper $Lower $phase
@@ -214,6 +227,8 @@ try {
     [IO.File]::WriteAllText((Join-Path $seed 'open-lookup\seed.txt'), 'lower parent')
     [IO.File]::WriteAllText((Join-Path $seed 'delete-publication.txt'), 'lower content')
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'delete-publication-dir'))
+    $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'delete-staged'))
+    [IO.File]::WriteAllText((Join-Path $seed 'delete-staged\child.txt'), 'hidden lower child')
     $data = [byte[]]::new(1MB + 17)
     $data[0] = 37
     $data[$data.Length - 1] = 99

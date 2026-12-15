@@ -788,8 +788,10 @@ static NTSTATUS RenameUpperHandle(HANDLE Handle, PCWSTR NewPath) {
   return W32Err(Error);
 }
 
-static BOOLEAN IsCopyStageName(PCWSTR Name) {
-  if (wcslen(Name) != 38 || wcscmp(Name + 34, L".tmp") != 0)
+static BOOLEAN RemoveEmptyUpperDirectory(PCWSTR DirPath);
+
+static BOOLEAN IsStageName(PCWSTR Name, PCWSTR Suffix) {
+  if (wcslen(Name) != 38 || wcscmp(Name + 34, Suffix) != 0)
     return FALSE;
   for (SIZE_T i = 0; i < 34; ++i) {
     WCHAR C = Name[i];
@@ -813,19 +815,23 @@ static VOID CleanCopyStages(VOID) {
   DWORD Attr = GetFileAttributesW(Dir);
   if (Attr != INVALID_FILE_ATTRIBUTES &&
       (Attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == FILE_ATTRIBUTE_DIRECTORY) {
-    PWSTR Pattern = StrCat2(Dir, L"\\*.tmp");
+    PWSTR Pattern = StrCat2(Dir, L"\\*");
     if (Pattern) {
       WIN32_FIND_DATAW Data;
       HANDLE Find = FindFirstFileExW(Pattern, FindExInfoBasic, &Data,
                                     FindExSearchNameMatch, NULL, 0);
       if (Find != INVALID_HANDLE_VALUE) {
         do {
-          if ((Data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
-              !IsCopyStageName(Data.cFileName))
+          BOOLEAN Directory = (Data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+          if ((Data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+              !IsStageName(Data.cFileName, Directory ? L".dir" : L".tmp"))
             continue;
           PWSTR Path = StrCat3(Dir, L"\\", Data.cFileName);
           if (Path) {
-            DeleteFileW(Path);
+            if (Directory)
+              RemoveEmptyUpperDirectory(Path);
+            else
+              DeleteFileW(Path);
             free(Path);
           }
         } while (FindNextFileW(Find, &Data));
@@ -837,8 +843,8 @@ static VOID CleanCopyStages(VOID) {
   free(Dir);
 }
 
-/* Stage files on the upper volume, outside the merged namespace. */
-static NTSTATUS CreateCopyStage(SECURITY_ATTRIBUTES *Sa, HANDLE *PHandle) {
+/* Stage entries on the upper volume, outside the merged namespace. */
+static NTSTATUS EnsureStageDirectory(PWSTR *PDir) {
   PWSTR Dir = StrCat2(g_UpperRoot, L"\\" COPY_STAGE_DIR);
   if (!Dir)
     return STATUS_NO_MEMORY;
@@ -859,14 +865,28 @@ static NTSTATUS CreateCopyStage(SECURITY_ATTRIBUTES *Sa, HANDLE *PHandle) {
     return STATUS_INVALID_PARAMETER;
   }
 
+  *PDir = Dir;
+  return STATUS_SUCCESS;
+}
+
+static PWSTR NewStagePath(PCWSTR Dir, PCWSTR Suffix) {
   FILETIME Time;
   GetSystemTimeAsFileTime(&Time);
+  WCHAR Name[64];
+  swprintf_s(Name, ARRAYSIZE(Name), L"%08lx-%08lx%08lx-%08lx%ls", GetCurrentProcessId(),
+             Time.dwHighDateTime, Time.dwLowDateTime, (DWORD)InterlockedIncrement(&g_CopyStageSequence), Suffix);
+  return StrCat3(Dir, L"\\", Name);
+}
+
+static NTSTATUS CreateCopyStage(SECURITY_ATTRIBUTES *Sa, HANDLE *PHandle) {
+  PWSTR Dir;
+  NTSTATUS R = EnsureStageDirectory(&Dir);
+  if (!NT_SUCCESS(R))
+    return R;
+
   DWORD Error = ERROR_FILE_EXISTS;
   for (int i = 0; i < 16; ++i) {
-    WCHAR Name[64];
-    swprintf_s(Name, ARRAYSIZE(Name), L"%08lx-%08lx%08lx-%08lx.tmp", GetCurrentProcessId(),
-               Time.dwHighDateTime, Time.dwLowDateTime, (DWORD)InterlockedIncrement(&g_CopyStageSequence));
-    PWSTR Path = StrCat3(Dir, L"\\", Name);
+    PWSTR Path = NewStagePath(Dir, L".tmp");
     if (!Path) {
       Error = ERROR_NOT_ENOUGH_MEMORY;
       break;
@@ -1858,6 +1878,42 @@ static BOOLEAN RemoveEmptyUpperDirectory(PCWSTR DirPath) {
   return Ok && RemoveDirectoryW(DirPath);
 }
 
+/* Moving the directory commits its logical removal before any child marker
+   can be cleared. If the move fails, the original directory remains intact. */
+static BOOLEAN DeleteUpperDirectory(PCWSTR DirPath) {
+  PWSTR Markers = StrCat3(DirPath, L"\\", WHITEOUT_DIR);
+  if (!Markers)
+    return FALSE;
+  DWORD Attr;
+  NTSTATUS R = QueryPathAttributes(Markers, &Attr);
+  free(Markers);
+  if (!NT_SUCCESS(R))
+    return FALSE;
+  if (Attr == INVALID_FILE_ATTRIBUTES)
+    return RemoveDirectoryW(DirPath);
+  if ((Attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != FILE_ATTRIBUTE_DIRECTORY)
+    return FALSE;
+
+  PWSTR Dir;
+  if (!NT_SUCCESS(EnsureStageDirectory(&Dir)))
+    return FALSE;
+  BOOLEAN Moved = FALSE;
+  for (int I = 0; I < 16; ++I) {
+    PWSTR Stage = NewStagePath(Dir, L".dir");
+    if (!Stage)
+      break;
+    Moved = MoveFileExW(DirPath, Stage, MOVEFILE_WRITE_THROUGH);
+    DWORD Error = Moved ? ERROR_SUCCESS : GetLastError();
+    if (Moved)
+      RemoveEmptyUpperDirectory(Stage); /* Retry any residual cleanup on mount. */
+    free(Stage);
+    if (Error != ERROR_FILE_EXISTS && Error != ERROR_ALREADY_EXISTS)
+      break;
+  }
+  free(Dir);
+  return Moved;
+}
+
 /* WinFsp holds the file-node locks for last-handle cleanup. The backing
    handle itself can outlive this callback until Close. */
 static VOID TrimUpperAllocation(OVL_DESC *Desc) {
@@ -1922,7 +1978,7 @@ static VOID OvlCleanup(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName,
 
   BOOL Deleted;
   if (Desc->IsDirectory) {
-    Deleted = RemoveEmptyUpperDirectory(Desc->UpperPath);
+    Deleted = DeleteUpperDirectory(Desc->UpperPath);
   } else {
     SetFileAttributesW(Desc->UpperPath, FILE_ATTRIBUTE_NORMAL);
     Deleted = DeleteFileW(Desc->UpperPath);

@@ -195,6 +195,50 @@ function Test-OverlayState([string] $Mount, [string] $Upper, [string] $Lower, [s
     Assert-Pristine $Lower
 }
 
+function Test-RecreatedDirectory([string] $Mount, [string] $Lower, [string] $Phase) {
+    $name = 'reset-dir'
+    $root = Join-Path $Mount $name
+    $nested = Join-Path $root 'child'
+    if ($Phase -eq 'write') {
+        Assert-Content $root 'old.txt' 'old root data'
+        Assert-Content $nested 'old.txt' 'old nested data'
+        [IO.File]::Delete((Join-Path $nested 'old.txt'))
+        [IO.Directory]::Delete($nested)
+        [IO.File]::Delete((Join-Path $root 'old.txt'))
+        [IO.Directory]::Delete($root)
+        if ([IO.Directory]::Exists($root)) { throw 'Deleted lower directory is still visible' }
+        $null = [IO.Directory]::CreateDirectory($root)
+        if ([IO.Directory]::GetFileSystemEntries($root).Length) { throw 'Recreated directory is not empty' }
+        $null = [IO.Directory]::CreateDirectory($nested)
+        [IO.File]::WriteAllText((Join-Path $nested 'new.txt'), 'new data')
+
+        # Moving away leaves the source whiteout; moving back must keep it.
+        $moved = Join-Path $Mount 'reset-moved'
+        [IO.Directory]::Move($root, $moved)
+        if ([IO.Directory]::Exists($root)) { throw 'Moving upper directory revealed the lower directory' }
+        [IO.Directory]::Move($moved, $root)
+    }
+    if ([IO.Directory]::GetFileSystemEntries($root).Length -ne 1 -or
+        [IO.Directory]::GetFileSystemEntries($nested).Length -ne 1 -or
+        @(Get-ChildItem -LiteralPath $root -Filter 'old.txt').Count -ne 0 -or
+        @(Get-ChildItem -LiteralPath $nested -Filter 'old.txt').Count -ne 0) {
+        throw 'A recreated directory exposed old directory entries'
+    }
+    foreach ($dir in @($root, $nested)) {
+        $missing = $false
+        try { $null = [IO.File]::ReadAllText((Join-Path $dir 'old.txt')) }
+        catch {
+            if ($_.Exception.GetBaseException() -isnot [IO.FileNotFoundException]) { throw }
+            $missing = $true
+        }
+        if (!$missing) { throw "Direct open exposed lower data in $dir" }
+    }
+    Assert-Content $nested 'new.txt' 'new data'
+    Assert-Content $Lower "$name\old.txt" 'old root data'
+    Assert-Content $Lower "$name\child\old.txt" 'old nested data'
+    Write-Host "PASS recreated directory / $Phase / lower tree stays hidden"
+}
+
 function Test-AtomicCopyUp([string] $Mount, [string] $Upper, [string] $Lower,
                            [string] $Probe, [string] $Label) {
     $stageName = Get-CopyStageName

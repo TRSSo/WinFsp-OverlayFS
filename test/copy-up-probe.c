@@ -2187,56 +2187,74 @@ End:
 
 #include "posix-rename.h"
 
-static int TestPosixMountedRename(PCWSTR Src, PCWSTR Dst, BOOL LowerTarget) {
-  HANDLE Source = INVALID_HANDLE_VALUE, Old = INVALID_HANDLE_VALUE;
+static int TestPosixMountedRename(PCWSTR Src, PCWSTR Dst, BOOL LowerTarget, BOOL LowerSource) {
+  HANDLE Source = INVALID_HANDLE_VALUE, OldTarget = INVALID_HANDLE_VALUE;
+  HANDLE OldSource = INVALID_HANDLE_VALUE, WriteTarget = INVALID_HANDLE_VALUE;
   DWORD ReadWrite = GENERIC_READ | GENERIC_WRITE;
   PCWSTR Leaf = wcsrchr(Dst, L'\\');
   CHAR Before = LowerTarget ? 'l' : 't';
+  CHAR SourceByte = LowerSource ? 's' : 'a';
   NTSTATUS R = STATUS_UNSUCCESSFUL;
   int Step = 1;
   if (!Leaf)
     goto End;
-  Old = OpenPosixProbeFile(Dst, LowerTarget ? GENERIC_READ : ReadWrite, OPEN_EXISTING);
-  Source = OpenPosixProbeFile(Src, ReadWrite | DELETE, OPEN_EXISTING);
-  if (!ReadPosixProbeByte(Old, Before) || !ReadPosixProbeByte(Source, 'a'))
+  OldTarget = OpenPosixProbeFile(Dst, LowerTarget ? GENERIC_READ : ReadWrite, OPEN_EXISTING);
+  if (LowerSource)
+    OldSource = OpenPosixProbeFile(Src, GENERIC_READ, OPEN_EXISTING);
+  /* No write access on a lower source: rename itself must perform copy-up. */
+  Source = OpenPosixProbeFile(Src, (LowerSource ? GENERIC_READ : ReadWrite) | DELETE, OPEN_EXISTING);
+  if (!ReadPosixProbeByte(OldTarget, Before) || !ReadPosixProbeByte(Source, SourceByte) ||
+      (LowerSource && !ReadPosixProbeByte(OldSource, SourceByte)))
     goto End;
 
   Step = 2;
   R = ProbePosixReplace(Source, Leaf + 1);
   if (!NT_SUCCESS(R) || !PosixPathIs(Src, 0) ||
-      !PosixPathIs(Dst, 'a') || !ReadPosixProbeByte(Old, Before))
+      !PosixPathIs(Dst, SourceByte) || !ReadPosixProbeByte(OldTarget, Before))
     goto End;
 
   Step = 3;
-  if (SetFilePointer(Source, 0, NULL, FILE_BEGIN) != 0 ||
-      !WritePosixProbeByte(Source, 'b') || !PosixPathIs(Dst, 'b') ||
-      !ReadPosixProbeByte(Old, Before))
+  HANDLE Writer = Source;
+  if (LowerSource)
+    Writer = WriteTarget = OpenPosixProbeFile(Dst, ReadWrite, OPEN_EXISTING);
+  if (Writer == INVALID_HANDLE_VALUE || SetFilePointer(Writer, 0, NULL, FILE_BEGIN) != 0 ||
+      !WritePosixProbeByte(Writer, 'b') || !PosixPathIs(Dst, 'b') ||
+      !ReadPosixProbeByte(Source, 'b') || !ReadPosixProbeByte(OldTarget, Before) ||
+      (LowerSource && !ReadPosixProbeByte(OldSource, SourceByte)))
     goto End;
-  if (!LowerTarget && (SetFilePointer(Old, 0, NULL, FILE_BEGIN) != 0 ||
-      !WritePosixProbeByte(Old, 'x') || !ReadPosixProbeByte(Old, 'x') ||
+  if (!LowerTarget && (SetFilePointer(OldTarget, 0, NULL, FILE_BEGIN) != 0 ||
+      !WritePosixProbeByte(OldTarget, 'x') || !ReadPosixProbeByte(OldTarget, 'x') ||
       !ReadPosixProbeByte(Source, 'b') || !PosixPathIs(Dst, 'b')))
     goto End;
 
   Step = 4;
-  CloseHandle(Old);
-  Old = INVALID_HANDLE_VALUE;
+  CloseHandle(OldTarget);
+  OldTarget = INVALID_HANDLE_VALUE;
   CloseHandle(Source);
   Source = INVALID_HANDLE_VALUE;
+  if (WriteTarget != INVALID_HANDLE_VALUE) {
+    CloseHandle(WriteTarget);
+    WriteTarget = INVALID_HANDLE_VALUE;
+  }
   if (PosixPathIs(Dst, 'b') && DeleteFileW(Dst) &&
-      PosixPathIs(Dst, 0) && PosixPathIs(Src, 0))
+      PosixPathIs(Dst, 0) && PosixPathIs(Src, 0) &&
+      (!LowerSource || ReadPosixProbeByte(OldSource, SourceByte)))
     Step = 0;
 
 End:
-  if (Step) fprintf(stderr, "Mounted POSIX replace failed: %ls step=%d status=0x%08lX last=%lu\n",
-                    Dst, Step, (ULONG)R, GetLastError());
+  if (Step) fprintf(stderr, "Mounted POSIX replace failed: %ls lower source=%d step=%d status=0x%08lX last=%lu\n",
+                    Dst, LowerSource, Step, (ULONG)R, GetLastError());
+  if (WriteTarget != INVALID_HANDLE_VALUE) CloseHandle(WriteTarget);
   if (Source != INVALID_HANDLE_VALUE) CloseHandle(Source);
-  if (Old != INVALID_HANDLE_VALUE) CloseHandle(Old);
+  if (OldTarget != INVALID_HANDLE_VALUE) CloseHandle(OldTarget);
+  if (OldSource != INVALID_HANDLE_VALUE) CloseHandle(OldSource);
   return Step ? 183 : 0;
 }
 
 int wmain(int argc, wchar_t **argv) {
-  if (argc == 5 && !wcscmp(argv[1], L"--posix-mounted-rename"))
-    return TestPosixMountedRename(argv[3], argv[4], !wcscmp(argv[2], L"lower"));
+  if (argc == 6 && !wcscmp(argv[1], L"--posix-mounted-rename"))
+    return TestPosixMountedRename(argv[4], argv[5], !wcscmp(argv[2], L"lower"),
+                                  !wcscmp(argv[3], L"lower"));
   if (argc == 4 && !wcscmp(argv[1], L"--posix-mounted-unlink"))
     return TestPosixMountedUnlink(argv[3], !wcscmp(argv[2], L"lower"));
   if (argc == 4 && !wcscmp(argv[1], L"--posix-boundary"))

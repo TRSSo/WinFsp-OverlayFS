@@ -93,9 +93,11 @@ function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase
     foreach ($kind in $cases) {
         $name = "posix-probe-$Phase-$kind"
         if ($kind -ne 'lower') { [IO.File]::WriteAllText((Join-Path $Upper $name), 'u') }
-        [IO.File]::WriteAllText((Join-Path $Upper "posix-rename-$Phase-$kind-src"), 'a')
+        [IO.File]::WriteAllText((Join-Path $Upper "posix-rename-$Phase-upper-$kind-src"), 'a')
         if ($kind -ne 'lower') {
-            [IO.File]::WriteAllText((Join-Path $Upper "posix-rename-$Phase-$kind-dst"), 't')
+            foreach ($sourceLayer in @('upper', 'lower')) {
+                [IO.File]::WriteAllText((Join-Path $Upper "posix-rename-$Phase-$sourceLayer-$kind-dst"), 't')
+            }
         }
     }
     # O: is not visible to the PowerShell provider until the mount is ready.
@@ -111,13 +113,18 @@ function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase
             if ($kind -ne 'upper') { Assert-Content $Lower $name 'l' }
             Write-Host "PASS live mounted POSIX unlink / $Label / $Phase / $kind"
 
-            $src = "posix-rename-$Phase-$kind-src"
-            $dst = "posix-rename-$Phase-$kind-dst"
-            & $copyProbe '--posix-mounted-rename' $kind ([IO.Path]::Combine($Mount, $src)) ([IO.Path]::Combine($Mount, $dst))
-            if ($LASTEXITCODE -ne 0) { throw "Mounted POSIX replace failed: $Label / $Phase / $kind" }
-            Assert-Content $Lower $src 's'
-            if ($kind -ne 'upper') { Assert-Content $Lower $dst 'l' }
-            Write-Host "PASS live mounted POSIX replace / $Label / $Phase / $kind"
+            foreach ($sourceLayer in @('upper', 'lower')) {
+                $src = "posix-rename-$Phase-$sourceLayer-$kind-src"
+                $dst = "posix-rename-$Phase-$sourceLayer-$kind-dst"
+                if ([IO.File]::Exists((Join-Path $Upper $src)) -ne ($sourceLayer -eq 'upper')) {
+                    throw "Unexpected source placement before POSIX rename: $src"
+                }
+                & $copyProbe '--posix-mounted-rename' $kind $sourceLayer ([IO.Path]::Combine($Mount, $src)) ([IO.Path]::Combine($Mount, $dst))
+                if ($LASTEXITCODE -ne 0) { throw "Mounted POSIX replace failed: $Label / $Phase / $sourceLayer / $kind" }
+                Assert-Content $Lower $src 's'
+                if ($kind -ne 'upper') { Assert-Content $Lower $dst 'l' }
+                Write-Host "PASS live mounted POSIX replace / $Label / $Phase / $sourceLayer / $kind"
+            }
         }
     } finally {
         Stop-Filesystem $server
@@ -421,10 +428,14 @@ try {
     [IO.File]::WriteAllText((Join-Path $seed 'ads-live.txt'), 'ADS host main data')
     foreach ($phase in @('write', 'remount')) {
         foreach ($kind in @('upper', 'shadow', 'lower')) {
-            [IO.File]::WriteAllText((Join-Path $seed "posix-rename-$Phase-$kind-src"), 's')
             if ($kind -ne 'upper') {
                 [IO.File]::WriteAllText((Join-Path $seed "posix-probe-$Phase-$kind"), 'l')
-                [IO.File]::WriteAllText((Join-Path $seed "posix-rename-$Phase-$kind-dst"), 'l')
+            }
+            foreach ($sourceLayer in @('upper', 'lower')) {
+                [IO.File]::WriteAllText((Join-Path $seed "posix-rename-$Phase-$sourceLayer-$kind-src"), 's')
+                if ($kind -ne 'upper') {
+                    [IO.File]::WriteAllText((Join-Path $seed "posix-rename-$Phase-$sourceLayer-$kind-dst"), 'l')
+                }
             }
         }
     }

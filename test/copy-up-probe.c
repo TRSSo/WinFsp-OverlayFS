@@ -1,6 +1,7 @@
 /* Test-only barriers and injected backing I/O failures. */
 #include <windows.h>
 #include <wchar.h>
+#include <stdlib.h>
 
 static HANDLE Ready, Resume;
 static LONG Writes;
@@ -14,6 +15,22 @@ static BOOL FailFindNext, ProbeDelete;
 static PCWSTR UnreadableAttributes, LookupPath;
 static DWORD LookupError;
 static HANDLE FailedAllocationHandle;
+static SIZE_T FailAllocationOfSize;
+static BOOL FailNewFileInfo;
+
+static void *TestCalloc(SIZE_T Count, SIZE_T Size) {
+  if (Count == 1 && Size == FailAllocationOfSize)
+    return NULL;
+  return calloc(Count, Size);
+}
+
+static BOOL WINAPI TestGetFileInformation(HANDLE Handle, LPBY_HANDLE_FILE_INFORMATION Info) {
+  if (FailNewFileInfo) {
+    SetLastError(ERROR_READ_FAULT);
+    return FALSE;
+  }
+  return GetFileInformationByHandle(Handle, Info);
+}
 
 static BOOL WINAPI TestSetFileInfo(HANDLE File, FILE_INFO_BY_HANDLE_CLASS Class,
                                    LPVOID Info, DWORD Size) {
@@ -131,6 +148,8 @@ static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
 #define MoveFileExW TestMoveFileEx
 #define CreateFileW TestCreateFile
 #define SetFileInformationByHandle TestSetFileInfo
+#define GetFileInformationByHandle TestGetFileInformation
+#define calloc TestCalloc
 #define DeleteFileW TestDeleteFile
 #define RemoveDirectoryW TestRemoveDirectory
 #define FindNextFileW TestFindNextFile
@@ -142,6 +161,8 @@ static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
 #undef FindNextFileW
 #undef RemoveDirectoryW
 #undef DeleteFileW
+#undef calloc
+#undef GetFileInformationByHandle
 #undef SetFileInformationByHandle
 #undef CreateFileW
 #undef MoveFileExW
@@ -756,6 +777,38 @@ static int TestOverwriteAllocation(BOOL RealLimit) {
   return Removed ? 0 : 69;
 }
 
+static int TestCreateRollback(BOOL Directory) {
+  static WCHAR FileName[] = L"\\create-rollback.txt", DirName[] = L"\\create-rollback-dir";
+  PWSTR Name = Directory ? DirName : FileName;
+  PWSTR Upper = StrCat2(g_UpperRoot, Name);
+  if (!Upper || !NT_SUCCESS(MakeWhiteout(Name)))
+    return 70;
+
+  for (int I = 0; I < 2; ++I) {
+    PVOID Context = NULL;
+    FSP_FSCTL_OPEN_FILE_INFO Info = {0};
+    FailAllocationOfSize = I ? 0 : sizeof(OVL_DESC);
+    FailNewFileInfo = I != 0;
+    NTSTATUS R = OvlCreate(NULL, Name, Directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE,
+                           ProbeAccess, FILE_ATTRIBUTE_NORMAL, NULL, 0, &Context, &Info.FileInfo);
+    FailAllocationOfSize = 0;
+    FailNewFileInfo = FALSE;
+    if (Context)
+      OvlClose(NULL, Context);
+    BOOLEAN Hidden;
+    if (R != (I ? W32Err(ERROR_READ_FAULT) : STATUS_NO_MEMORY) || Context ||
+        GetFileAttributesW(Upper) != INVALID_FILE_ATTRIBUTES ||
+        !NT_SUCCESS(QueryWhiteout(Name, &Hidden)) || !Hidden) {
+      fprintf(stderr, "Create failure changed backing state: directory=%d phase=%d status=0x%08lX\n",
+              Directory, I, (ULONG)R);
+      return 71;
+    }
+  }
+
+  free(Upper);
+  return 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
   if (argc != 7 && argc != 5 && argc != 4 && argc != 3)
     return 2;
@@ -782,6 +835,10 @@ int wmain(int argc, wchar_t **argv) {
       Result = TestNamedLookup();
     } else if (!wcscmp(argv[3], L"rename-lookup")) {
       Result = TestRenameLookupError();
+    } else if (!wcscmp(argv[3], L"create-rollback")) {
+      Result = TestCreateRollback(FALSE);
+      if (!Result)
+        Result = TestCreateRollback(TRUE);
     } else if (!wcscmp(argv[3], L"create-lookup")) {
       Result = TestCreateLookupError();
     } else if (!wcscmp(argv[3], L"open-lookup")) {

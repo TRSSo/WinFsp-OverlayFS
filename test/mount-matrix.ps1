@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory)] [string] $OverlayPath,
     [Parameter(Mandatory)] [string] $CopyProbePath,
+    [switch] $Benchmark,
     [string] $WinFspVersion = $env:WINFSP_VER,
     [string] $WinFspArchive = $env:WINFSP_TESTS_NAME,
     [string] $WinFspSha256 = $env:WINFSP_TESTS_SHA256,
@@ -247,6 +248,11 @@ public static class MatrixWinFsp {
     if ((Get-FileHash -LiteralPath $image).Hash -ne $hash) { throw 'DwarFS image changed' }
     Assert-Pristine $seed
     if ($failures.Count) { throw "Mount matrix failures:`n$($failures -join [Environment]::NewLine)" }
+    if ($Benchmark) {
+        & (Join-Path $PSScriptRoot 'benchmark/mount.ps1') -OverlayPath $overlayExe `
+            -Dwarfs $dwarfsExe[0].FullName -MkDwarfs $mkdwarfsExe[0].FullName -Sdk $sdk `
+            -WorkDir (Join-Path $root 'benchmark') -ResultPath (Join-Path $env:GITHUB_WORKSPACE 'windows-mount-bench.csv')
+    }
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }

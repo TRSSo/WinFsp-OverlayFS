@@ -1412,22 +1412,20 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
     }
   }
 
-  BOOLEAN IsDir2 = FALSE;
-  BY_HANDLE_FILE_INFORMATION Bh;
-  if (GetFileInformationByHandle(h, &Bh))
-    IsDir2 = (Bh.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+  R = GetFileInfoFromHandle(h, FileInfo);
+  if (!NT_SUCCESS(R)) {
+    CloseHandle(h);
+    free(Upper);
+    free(Lower);
+    return R;
+  }
 
-  OVL_DESC *d = AllocDesc(FileName, Upper, Lower, h, IsDir2,
+  BOOLEAN IsDir = (FileInfo->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+  OVL_DESC *d = AllocDesc(FileName, Upper, Lower, h, IsDir,
                           UpperExists || Copied, LowerExists);
   if (!d) {
     CloseHandle(h);
     return STATUS_NO_MEMORY;
-  }
-
-  R = GetFileInfoFromHandle(h, FileInfo);
-  if (!NT_SUCCESS(R)) {
-    FreeDesc(d);
-    return R;
   }
 
   d->GrantedAccess = GrantedAccess;

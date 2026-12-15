@@ -781,6 +781,7 @@ static NTSTATUS GetRelativeLinkByName(FSP_FILE_SYSTEM *Fs, PVOID Context,
   DWORD Attr = GetFileAttributesW(Path);
   DWORD Error = Attr == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
   if (MissingPath(Error)) {
+    DWORD UpperError = Error;
     free(Path);
     BOOLEAN Hidden;
     NTSTATUS R = QueryLowerHidden(Name, TRUE, &Hidden);
@@ -791,6 +792,9 @@ static NTSTATUS GetRelativeLinkByName(FSP_FILE_SYSTEM *Fs, PVOID Context,
       return STATUS_NO_MEMORY;
     Attr = GetFileAttributesW(Path);
     Error = Attr == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+    /* A missing lower parent does not make a known upper parent disappear. */
+    if (Error == ERROR_PATH_NOT_FOUND && UpperError == ERROR_FILE_NOT_FOUND)
+      Error = ERROR_FILE_NOT_FOUND;
   }
   if (Error != ERROR_SUCCESS || !(Attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
     free(Path);

@@ -1194,37 +1194,49 @@ static NTSTATUS OvlGetSecurityByName(FSP_FILE_SYSTEM *Fs, PCWSTR Name,
   if (!Upper)
     return STATUS_NO_MEMORY;
   NTSTATUS R = QueryNamedSecurity(Upper, FALSE, Attributes, Sd, Size);
-  if (R != STATUS_OBJECT_NAME_NOT_FOUND && R != STATUS_OBJECT_PATH_NOT_FOUND) {
-    free(Upper);
-    return R;
-  }
-  /* A missing parent in one layer is not a missing parent in the overlay. */
-  PWSTR Last = wcsrchr(Upper, L'\\');
-  BOOLEAN UpperParentExists = FALSE;
-  if (Last) {
-    if (Last >= Upper + wcslen(g_UpperRoot))
-      *Last = L'\0';
-    DWORD Attr = GetFileAttributesW(Upper);
-    UpperParentExists = Attr != INVALID_FILE_ATTRIBUTES && (Attr & FILE_ATTRIBUTE_DIRECTORY);
-  }
-  free(Upper);
+  if (R != STATUS_OBJECT_NAME_NOT_FOUND && R != STATUS_OBJECT_PATH_NOT_FOUND)
+    goto Done;
+
   PWSTR Marker = WhiteoutPathOf(Name);
-  if (!Marker)
-    return STATUS_NO_MEMORY;
+  if (!Marker) {
+    R = STATUS_NO_MEMORY;
+    goto Done;
+  }
   DWORD MarkerAttr = GetFileAttributesW(Marker);
   DWORD Error = MarkerAttr == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
   free(Marker);
-  if (Error == ERROR_SUCCESS)
-    return STATUS_OBJECT_NAME_NOT_FOUND;
-  if (!MissingPath(Error))
-    return W32Err(Error);
+  if (Error == ERROR_SUCCESS) {
+    R = STATUS_OBJECT_NAME_NOT_FOUND;
+    goto Done;
+  }
+  if (!MissingPath(Error)) {
+    R = W32Err(Error);
+    goto Done;
+  }
   PWSTR Lower = StrCat2(g_LowerRoot, Name);
-  if (!Lower)
-    return STATUS_NO_MEMORY;
+  if (!Lower) {
+    R = STATUS_NO_MEMORY;
+    goto Done;
+  }
   R = QueryNamedSecurity(Lower, TRUE, Attributes, Sd, Size);
   free(Lower);
-  return R == STATUS_OBJECT_PATH_NOT_FOUND && UpperParentExists
-             ? STATUS_OBJECT_NAME_NOT_FOUND : R;
+
+  /* Only a missing lower parent can require checking the upper parent.
+     A successful lower lookup and whiteouts never need this extra I/O. */
+  if (R == STATUS_OBJECT_PATH_NOT_FOUND) {
+    PWSTR Last = wcsrchr(Upper, L'\\');
+    if (Last) {
+      if (Last >= Upper + wcslen(g_UpperRoot))
+        *Last = L'\0';
+      DWORD Attr = GetFileAttributesW(Upper);
+      if (Attr != INVALID_FILE_ATTRIBUTES && (Attr & FILE_ATTRIBUTE_DIRECTORY))
+        R = STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+  }
+
+Done:
+  free(Upper);
+  return R;
 }
 
 static NTSTATUS OvlGetSecurity(FSP_FILE_SYSTEM *Fs, PVOID FileContext,

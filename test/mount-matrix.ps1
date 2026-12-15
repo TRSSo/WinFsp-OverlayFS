@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory)] [string] $OverlayPath,
     [Parameter(Mandatory)] [string] $CopyProbePath,
-    [string] $PosixMountPath,
+    [switch] $Posix,
     [switch] $Benchmark,
     [string] $WinFspVersion = $env:WINFSP_VER,
     [string] $WinFspArchive = $env:WINFSP_TESTS_NAME,
@@ -20,7 +20,6 @@ if (!$WinFspVersion -or !$WinFspArchive -or !$WinFspSha256 -or
 }
 $overlayExe = (Resolve-Path -LiteralPath $OverlayPath).Path
 $copyProbe = (Resolve-Path -LiteralPath $CopyProbePath).Path
-$posixExe = if ($PosixMountPath) { (Resolve-Path -LiteralPath $PosixMountPath).Path }
 $root = Join-Path $env:RUNNER_TEMP ("overlay matrix " + [guid]::NewGuid())
 $sdk = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'WinFsp'
 $bin = Join-Path $sdk 'bin'
@@ -234,7 +233,7 @@ function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase
     }
     # O: is not visible to the PowerShell provider until the mount is ready.
     $ready = [IO.Path]::Combine($Mount, 'config.txt')
-    $server = Start-Filesystem $posixExe @('-l', $Lower, '-u', $Upper, '-m', $MountPoint)
+    $server = Start-Filesystem $overlayExe @('-l', $Lower, '-u', $Upper, '-m', $MountPoint, '--posix')
     try {
         Wait-Path $ready $server
         foreach ($kind in $cases) {
@@ -302,7 +301,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
         $overlay = Start-Filesystem $overlayExe @('-l', $Lower, '-u', $Upper, '-m', $mountPoint, '-i', [string]$cacheTimeoutMs)
         try {
             Wait-Path $visible $overlay
-            if ($posixExe -and $phase -eq 'remount') {
+            if ($Posix -and $phase -eq 'remount') {
                 $dir = Join-Path $mount 'posix-directory-write-markers'
                 if (![IO.Directory]::Exists($dir) -or [IO.File]::Exists((Join-Path $dir 'child'))) {
                     throw 'Remount lost the recreated marked directory or exposed its hidden child'
@@ -571,7 +570,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             Stop-Filesystem $overlay
         }
         Wait-Path $visible $null -Unmounted
-        if ($posixExe -and $phase -in @('write', 'remount')) {
+        if ($Posix -and $phase -in @('write', 'remount')) {
             try { Test-PosixLiveMount $mount $mountPoint $Upper $Lower $Label $phase }
             catch { $errors.Add(('POSIX {0}: {1}' -f $phase, $_.Exception.GetBaseException().Message)) }
         }
@@ -685,7 +684,7 @@ try {
     Expand-Archive -LiteralPath $winfspZip -DestinationPath $winfspSuite
     $env:PATH = "$bin;$env:PATH"
     $winfspTestExe = Join-Path $winfspSuite 'winfsp-tests-x64.exe'
-    if ($posixExe) {
+    if ($Posix) {
         $control = Join-Path $root 'native-posix-control'
         $null = [IO.Directory]::CreateDirectory($control)
         & (Join-Path $PSScriptRoot 'posix-official.ps1') -Mount $control -WorkDir $control -TestExe $winfspTestExe -Probe $copyProbe -Mode NTFS

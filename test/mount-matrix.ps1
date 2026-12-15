@@ -303,6 +303,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-VolumeAbsoluteLinks $mount $Lower $copyProbe $phase
                 Test-OpaqueReparseData $mount (Join-Path $root "$Label-host-targets") $Upper $copyProbe $phase
                 Test-MountedStreams $mount $Lower $Upper $Label $phase
+                Test-PosixWhiteout $mount $Upper $Lower $copyProbe $Label $phase
                 Test-PosixBoundary $mount $Upper $copyProbe $Label $phase
                 Test-MountedDirectoryCache $mount $Upper $copyProbe $Label $phase $cacheTimeoutMs
                 Test-MountedStreamCache $mount $Upper $copyProbe $Label $phase $cacheTimeoutMs
@@ -374,6 +375,9 @@ try {
     if ($fs -ne 'NTFS') { throw "Expected NTFS runner backing volume, got $fs" }
     [IO.File]::WriteAllText((Join-Path $seed 'config.txt'), 'seed')
     [IO.File]::WriteAllText((Join-Path $seed 'ads-live.txt'), 'ADS host main data')
+    foreach ($name in @('posix-unlink-shadow', 'posix-unlink-lower')) {
+        [IO.File]::WriteAllBytes((Join-Path $seed $name), [byte[]]@(108))
+    }
     foreach ($phase in @('write', 'remount')) {
         $cacheDir = Join-Path $seed "dir-cache-$phase"
         $null = [IO.Directory]::CreateDirectory($cacheDir)

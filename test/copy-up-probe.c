@@ -2040,6 +2040,104 @@ End:
   return Result;
 }
 
+
+static BOOL PosixPathIs(PCWSTR Path, CHAR Byte) {
+  HANDLE H = OpenPosixProbeFile(Path, GENERIC_READ, OPEN_EXISTING);
+  if (H == INVALID_HANDLE_VALUE)
+    return !Byte && GetLastError() == ERROR_FILE_NOT_FOUND;
+  BOOL Ok = Byte && ReadPosixProbeByte(H, Byte);
+  CloseHandle(H);
+  return Ok;
+}
+
+/* Test seam: commit the existing whiteout before detaching the upper
+   name by handle. The public mount still rejects extended disposition. */
+static NTSTATUS ProbePosixDetach(PCWSTR Rel, HANDLE Backing, BOOL *Attempted) {
+  *Attempted = FALSE;
+  HANDLE Marker;
+  NTSTATUS R = PrepareWhiteout(Rel, &Marker);
+  if (!NT_SUCCESS(R))
+    return R;
+  if (Backing != INVALID_HANDLE_VALUE) {
+    ULONG Flags = 3; /* DELETE | POSIX_SEMANTICS */
+    *Attempted = TRUE;
+    if (!SetFileInformationByHandle(Backing, FileDispositionInfoEx, &Flags, sizeof Flags))
+      R = W32Err(GetLastError());
+  }
+  return FinishWhiteout(Marker, R);
+}
+
+static int TestPosixWhiteout(PCWSTR Mount, BOOL Shadow) {
+  PCWSTR Rel = Shadow ? L"\\posix-unlink-shadow" : L"\\posix-unlink-lower";
+  PWSTR Visible = StrCat2(Mount, Rel), Upper = StrCat2(g_UpperRoot, Rel);
+  PWSTR Lower = StrCat2(g_LowerRoot, Rel), Marker = WhiteoutPathOf(Rel);
+  HANDLE Held = INVALID_HANDLE_VALUE, Del = INVALID_HANDLE_VALUE, New = INVALID_HANDLE_VALUE;
+  BOOL Attempted;
+  NTSTATUS R = STATUS_UNSUCCESSFUL;
+  int Step = 1;
+  if (!Visible || !Upper || !Lower || !Marker)
+    goto End;
+  if (Shadow) {
+    New = OpenPosixProbeFile(Upper, GENERIC_WRITE, CREATE_NEW);
+    if (!WritePosixProbeByte(New, 'u'))
+      goto End;
+    CloseHandle(New);
+    New = INVALID_HANDLE_VALUE;
+  }
+  CHAR Old = Shadow ? 'u' : 'l';
+  Held = OpenPosixProbeFile(Shadow ? Upper : Lower, GENERIC_READ, OPEN_EXISTING);
+  if (!ReadPosixProbeByte(Held, Old) || !PosixPathIs(Visible, Old))
+    goto End;
+
+  if (Shadow) {
+    Step = 2;
+    Del = OpenPosixProbeFile(Upper, DELETE, OPEN_EXISTING);
+    if (Del == INVALID_HANDLE_VALUE)
+      goto End;
+    BlockedMarker = Marker;
+    R = ProbePosixDetach(Rel, Del, &Attempted);
+    BlockedMarker = NULL;
+    if (NT_SUCCESS(R) || Attempted || !PosixPathIs(Visible, 'u'))
+      goto End;
+    Step = 3;
+    /* An actual native failure: Held was opened without DELETE. */
+    R = ProbePosixDetach(Rel, Held, &Attempted);
+    if (NT_SUCCESS(R) || !Attempted || !PosixPathIs(Marker, 0) || !PosixPathIs(Visible, 'u'))
+      goto End;
+  }
+  Step = 4;
+  R = ProbePosixDetach(Rel, Del, &Attempted);
+  if (!NT_SUCCESS(R) || Attempted != Shadow)
+    goto End;
+  if (Del != INVALID_HANDLE_VALUE) {
+    CloseHandle(Del);
+    Del = INVALID_HANDLE_VALUE;
+  }
+  Step = 5;
+  if (!PosixPathIs(Visible, 0) || !ReadPosixProbeByte(Held, Old) || !PosixPathIs(Lower, 'l'))
+    goto End;
+  Step = 6;
+  New = OpenPosixProbeFile(Visible, GENERIC_WRITE, CREATE_NEW);
+  if (!WritePosixProbeByte(New, 'n'))
+    goto End;
+  CloseHandle(New);
+  New = INVALID_HANDLE_VALUE;
+  Step = 7;
+  if (PosixPathIs(Visible, 'n') && ReadPosixProbeByte(Held, Old) &&
+      DeleteFileW(Visible) && PosixPathIs(Visible, 0) && PosixPathIs(Lower, 'l'))
+    Step = 0;
+
+End:
+  if (New != INVALID_HANDLE_VALUE) CloseHandle(New);
+  if (Del != INVALID_HANDLE_VALUE) CloseHandle(Del);
+  if (Held != INVALID_HANDLE_VALUE) CloseHandle(Held);
+  if (Step)
+    fprintf(stderr, "Whiteout unlink probe: shadow=%d step=%d status=0x%08lX\n",
+            Shadow, Step, (ULONG)R);
+  free(Visible); free(Upper); free(Lower); free(Marker);
+  return Step ? 181 : 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
   if (argc == 4 && !wcscmp(argv[1], L"--posix-boundary"))
     return TestPosixBoundary(argv[3], !wcscmp(argv[2], L"native"));
@@ -2072,6 +2170,14 @@ int wmain(int argc, wchar_t **argv) {
       !QueryVolumeFeatures(g_LowerRoot, &g_LowerHasAcls, &g_LowerHasStreams, &g_LowerHasEas) ||
       (g_LowerHasEas && !LoadEaFunctions()))
     return 3;
+  if (argc == 5 && !wcscmp(argv[3], L"posix-whiteout")) {
+    InitializeCriticalSection(&g_CopyUpCs);
+    int Result = TestPosixWhiteout(argv[4], TRUE);
+    if (!Result)
+      Result = TestPosixWhiteout(argv[4], FALSE);
+    DeleteCriticalSection(&g_CopyUpCs);
+    return Result;
+  }
   if (argc == 4) {
     int Result;
     if (!wcscmp(argv[3], L"enum")) {

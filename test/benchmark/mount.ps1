@@ -122,6 +122,47 @@ try {
         }
     }
     $samples | Export-Csv -LiteralPath $ResultPath -NoTypeInformation
+
+    # A separate binary records Win32 call timings. Do not mix its
+    # instrumented timings into the ordinary startup/batch measurements.
+    $profileExe = Join-Path $WorkDir 'open-profile.exe'
+    & cl.exe /nologo /utf-8 /O2 /W3 /I (Join-Path $Sdk 'inc') (Join-Path $PSScriptRoot 'profile-open.c') "/Fo:$(Join-Path $WorkDir 'open-profile.obj')" /link "/LIBPATH:$(Join-Path $Sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$profileExe"
+    if ($LASTEXITCODE -ne 0) { throw 'Profile build failed' }
+
+    $profileUpper = Join-Path $WorkDir 'profile-upper'
+    $profileMount = Join-Path $WorkDir 'profile-mount'
+    $profilePath = [IO.Path]::ChangeExtension($ResultPath, '.profile.csv')
+    $null = [IO.Directory]::CreateDirectory($profileUpper)
+    $token = [guid]::NewGuid().ToString('N')
+    $commandName = "overlay-profile-command-$token"
+    $ackName = "overlay-profile-ack-$token"
+    $command = [Threading.EventWaitHandle]::new($false, 'AutoReset', $commandName)
+    $ack = [Threading.EventWaitHandle]::new($false, 'AutoReset', $ackName)
+    try {
+        $child = Start-BenchProcess $profileExe @('-l', $mounts.direct, '-u', $profileUpper, '-m', 'profile-mount', $commandName, $ackName, $profilePath) $WorkDir
+        $processes.Add($child)
+        Wait-BenchMount $child $profileMount
+        $null = Get-Sample 'batch' $profileMount
+        $null = $command.Set()
+        if (!$ack.WaitOne(5000)) { throw 'Profile did not start' }
+        $traceSamples = @(1..3 | ForEach-Object { Get-Sample 'batch' $profileMount })
+        $null = $command.Set()
+        if (!$ack.WaitOne(5000)) { throw 'Profile did not finish' }
+        $profile = Import-Csv -LiteralPath $profilePath
+        if ([long]($profile | Where-Object category -eq 'CreateFile.lower').calls -lt 6144) {
+            throw 'Profile did not cover the lower-layer open workload'
+        }
+        Write-Host ("PROFILE warm batches={0} opens_per_batch=2048 diagnostic_median_ms={1:F3}" -f $traceSamples.Count, (Get-Median $traceSamples))
+        foreach ($row in ($profile | Sort-Object { [long]$_.ticks } -Descending)) {
+            if ([long]$row.calls -eq 0) { continue }
+            $ms = 1000.0 * [long]$row.ticks / [long]$row.frequency
+            Write-Host ("PROFILE {0} calls={1} total_ms={2:F3} mean_us={3:F3}" -f $row.category, $row.calls, $ms, (1000 * $ms / [long]$row.calls))
+        }
+    } finally {
+        $command.Dispose()
+        $ack.Dispose()
+    }
+
 } finally {
     for ($i = $processes.Count - 1; $i -ge 0; $i--) {
         $process = $processes[$i]

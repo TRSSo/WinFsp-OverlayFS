@@ -1,0 +1,239 @@
+/* Diagnostic build only. The production binary has no timers or hooks. */
+#include <windows.h>
+#include <stdio.h>
+#include <winfsp/winfsp.h>
+
+#define PROFILE_BUCKETS(X) \
+  X(UpperOpen, "CreateFile.upper") \
+  X(LowerOpen, "CreateFile.lower") \
+  X(OtherOpen, "CreateFile.other") \
+  X(Whiteout, "Attributes.whiteout") \
+  X(UpperAttrs, "Attributes.upper") \
+  X(LowerAttrs, "Attributes.lower") \
+  X(OtherAttrs, "Attributes.other") \
+  X(HandleInfo, "Handle.basic_info") \
+  X(Allocation, "Handle.allocation_info") \
+  X(NormalizedName, "Handle.normalized_name") \
+  X(Security, "Handle.security") \
+  X(Close, "Handle.close") \
+  X(CallbackOpen, "Callback.open_inclusive") \
+  X(CallbackSecurity, "Callback.security_by_name_inclusive") \
+  X(CallbackRead, "Callback.read_inclusive")
+
+#define ENUM(Id, Name) Id,
+typedef enum { PROFILE_BUCKETS(ENUM) BucketCount } BUCKET_ID;
+#undef ENUM
+#define LABEL(Id, Name) Name,
+static const char *BucketNames[] = { PROFILE_BUCKETS(LABEL) };
+#undef LABEL
+
+typedef struct {
+  volatile LONG64 Calls;
+  volatile LONG64 Ticks;
+} BUCKET;
+
+static BUCKET Profile[BucketCount];
+static volatile LONG Enabled;
+static HANDLE Command, Ack;
+static PCWSTR ReportPath;
+
+static LONGLONG Now(void) {
+  LARGE_INTEGER T;
+  QueryPerformanceCounter(&T);
+  return T.QuadPart;
+}
+
+static LONGLONG Begin(void) {
+  return InterlockedCompareExchange(&Enabled, 0, 0) ? Now() : 0;
+}
+
+static void Record(BUCKET_ID Id, LONGLONG Start) {
+  if (Start) {
+    LONGLONG Delta = Now() - Start;
+    InterlockedIncrement64(&Profile[Id].Calls);
+    InterlockedAdd64(&Profile[Id].Ticks, Delta);
+  }
+}
+
+static HANDLE WINAPI ProfileCreateFile(PCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES,
+                                       DWORD, DWORD, HANDLE);
+static DWORD WINAPI ProfileAttributes(PCWSTR);
+static BOOL WINAPI ProfileHandleInfo(HANDLE, LPBY_HANDLE_FILE_INFORMATION);
+static BOOL WINAPI ProfileAllocation(HANDLE, FILE_INFO_BY_HANDLE_CLASS, LPVOID, DWORD);
+static DWORD WINAPI ProfileNormalizedName(HANDLE, LPWSTR, DWORD, DWORD);
+static BOOL WINAPI ProfileSecurity(HANDLE, SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, DWORD, LPDWORD);
+static BOOL WINAPI ProfileClose(HANDLE);
+static NTSTATUS ProfileFsCreate(PWSTR, const FSP_FSCTL_VOLUME_PARAMS *,
+                                const FSP_FILE_SYSTEM_INTERFACE *, FSP_FILE_SYSTEM **);
+
+#define wmain OverlayMain
+#define CreateFileW ProfileCreateFile
+#define GetFileAttributesW ProfileAttributes
+#define GetFileInformationByHandle ProfileHandleInfo
+#define GetFileInformationByHandleEx ProfileAllocation
+#define GetFinalPathNameByHandleW ProfileNormalizedName
+#define GetKernelObjectSecurity ProfileSecurity
+#define CloseHandle ProfileClose
+#define FspFileSystemCreate ProfileFsCreate
+#include "../../ovlfs.c"
+#undef FspFileSystemCreate
+#undef CloseHandle
+#undef GetKernelObjectSecurity
+#undef GetFinalPathNameByHandleW
+#undef GetFileInformationByHandleEx
+#undef GetFileInformationByHandle
+#undef GetFileAttributesW
+#undef CreateFileW
+#undef wmain
+
+static BOOL UnderRoot(PCWSTR Path, PCWSTR Root) {
+  if (!Root)
+    return FALSE;
+  SIZE_T Len = wcslen(Root);
+  return _wcsnicmp(Path, Root, Len) == 0 &&
+         (Root[Len - 1] == L'\\' || Path[Len] == L'\\' || !Path[Len]);
+}
+
+/* Classification and counter updates happen outside the timed API. Preserve
+   GetLastError because caller code maps errors to NTSTATUS. */
+#define TIMED_BEGIN LONGLONG Start = Begin()
+#define TIMED_END(Id) do {                         \
+    if (Start) {                                  \
+      DWORD Error = GetLastError();               \
+      LONGLONG Delta = Now() - Start;              \
+      BUCKET_ID Which = (Id);                      \
+      InterlockedIncrement64(&Profile[Which].Calls); \
+      InterlockedAdd64(&Profile[Which].Ticks, Delta); \
+      SetLastError(Error);                        \
+    }                                             \
+  } while (0)
+
+static HANDLE WINAPI ProfileCreateFile(PCWSTR Path, DWORD Access, DWORD Share,
+    LPSECURITY_ATTRIBUTES Security, DWORD Disposition, DWORD Flags, HANDLE Template) {
+  TIMED_BEGIN;
+  HANDLE H = CreateFileW(Path, Access, Share, Security, Disposition, Flags, Template);
+  TIMED_END(UnderRoot(Path, g_UpperRoot) ? UpperOpen :
+            UnderRoot(Path, g_LowerRoot) ? LowerOpen : OtherOpen);
+  return H;
+}
+
+static DWORD WINAPI ProfileAttributes(PCWSTR Path) {
+  TIMED_BEGIN;
+  DWORD Result = GetFileAttributesW(Path);
+  TIMED_END(UnderRoot(Path, g_UpperRoot) ?
+                (wcsstr(Path, L"\\" WHITEOUT_DIR L"\\") ? Whiteout : UpperAttrs) :
+            UnderRoot(Path, g_LowerRoot) ? LowerAttrs : OtherAttrs);
+  return Result;
+}
+
+static BOOL WINAPI ProfileHandleInfo(HANDLE H, LPBY_HANDLE_FILE_INFORMATION Data) {
+  TIMED_BEGIN;
+  BOOL Result = GetFileInformationByHandle(H, Data);
+  TIMED_END(HandleInfo);
+  return Result;
+}
+
+static BOOL WINAPI ProfileAllocation(HANDLE H, FILE_INFO_BY_HANDLE_CLASS Class,
+                                     LPVOID Data, DWORD Size) {
+  TIMED_BEGIN;
+  BOOL Result = GetFileInformationByHandleEx(H, Class, Data, Size);
+  TIMED_END(Allocation);
+  return Result;
+}
+
+static DWORD WINAPI ProfileNormalizedName(HANDLE H, LPWSTR Name, DWORD Size, DWORD Flags) {
+  TIMED_BEGIN;
+  DWORD Result = GetFinalPathNameByHandleW(H, Name, Size, Flags);
+  TIMED_END(NormalizedName);
+  return Result;
+}
+
+static BOOL WINAPI ProfileSecurity(HANDLE H, SECURITY_INFORMATION Flags,
+                                   PSECURITY_DESCRIPTOR Desc, DWORD Size, LPDWORD Needed) {
+  TIMED_BEGIN;
+  BOOL Result = GetKernelObjectSecurity(H, Flags, Desc, Size, Needed);
+  TIMED_END(Security);
+  return Result;
+}
+
+static BOOL WINAPI ProfileClose(HANDLE H) {
+  TIMED_BEGIN;
+  BOOL Result = CloseHandle(H);
+  TIMED_END(Close);
+  return Result;
+}
+
+static NTSTATUS ProfileOpen(FSP_FILE_SYSTEM *Fs, PCWSTR Name, UINT32 Options,
+                            UINT32 Granted, PVOID *Context, FSP_FSCTL_FILE_INFO *Info) {
+  LONGLONG Start = Begin();
+  NTSTATUS R = OvlOpen(Fs, Name, Options, Granted, Context, Info);
+  Record(CallbackOpen, Start);
+  return R;
+}
+
+static NTSTATUS ProfileSecurityByName(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PUINT32 Attr,
+                                     PSECURITY_DESCRIPTOR Desc, SIZE_T *Size) {
+  LONGLONG Start = Begin();
+  NTSTATUS R = OvlGetSecurityByName(Fs, Name, Attr, Desc, Size);
+  Record(CallbackSecurity, Start);
+  return R;
+}
+
+static NTSTATUS ProfileRead(FSP_FILE_SYSTEM *Fs, PVOID Context, PVOID Buffer,
+                            UINT64 Offset, ULONG Size, PULONG Bytes) {
+  LONGLONG Start = Begin();
+  NTSTATUS R = OvlRead(Fs, Context, Buffer, Offset, Size, Bytes);
+  Record(CallbackRead, Start);
+  return R;
+}
+
+static NTSTATUS ProfileFsCreate(PWSTR Device, const FSP_FSCTL_VOLUME_PARAMS *Params,
+                                const FSP_FILE_SYSTEM_INTERFACE *Original, FSP_FILE_SYSTEM **Fs) {
+  static FSP_FILE_SYSTEM_INTERFACE Wrapped;
+  Wrapped = *Original;
+  Wrapped.Open = ProfileOpen;
+  Wrapped.GetSecurityByName = ProfileSecurityByName;
+  Wrapped.Read = ProfileRead;
+  return FspFileSystemCreate(Device, Params, &Wrapped, Fs);
+}
+
+static DWORD WINAPI Collect(LPVOID Unused) {
+  (void)Unused;
+  if (WaitForSingleObject(Command, 60000) != WAIT_OBJECT_0)
+    return 1;
+  InterlockedExchange(&Enabled, 1);
+  SetEvent(Ack);
+  if (WaitForSingleObject(Command, 60000) != WAIT_OBJECT_0)
+    return 2;
+  InterlockedExchange(&Enabled, 0);
+  LARGE_INTEGER Frequency;
+  QueryPerformanceFrequency(&Frequency);
+  FILE *Report = _wfopen(ReportPath, L"wb");
+  if (!Report)
+    return 3;
+  fputs("category,calls,ticks,frequency\n", Report);
+  for (unsigned i = 0; i < BucketCount; ++i)
+    fprintf(Report, "%s,%lld,%lld,%lld\n", BucketNames[i],
+            InterlockedCompareExchange64(&Profile[i].Calls, 0, 0),
+            InterlockedCompareExchange64(&Profile[i].Ticks, 0, 0),
+            Frequency.QuadPart);
+  fclose(Report);
+  SetEvent(Ack);
+  return 0;
+}
+
+int wmain(int argc, WCHAR **argv) {
+  if (argc < 4)
+    return 2;
+  Command = OpenEventW(SYNCHRONIZE, FALSE, argv[argc - 3]);
+  Ack = OpenEventW(EVENT_MODIFY_STATE, FALSE, argv[argc - 2]);
+  ReportPath = argv[argc - 1];
+  if (!Command || !Ack)
+    return 3;
+  HANDLE Thread = CreateThread(NULL, 0, Collect, NULL, 0, NULL);
+  if (!Thread)
+    return 4;
+  CloseHandle(Thread);
+  argv[argc - 3] = NULL;
+  return OverlayMain(argc - 3, argv);
+}

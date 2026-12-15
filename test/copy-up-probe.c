@@ -16,6 +16,22 @@ static PCWSTR UnreadableAttributes, LookupPath;
 static DWORD LookupError;
 static HANDLE FailedAllocationHandle, FailedBasicInfoHandle;
 static BOOL FailCopySourceTime;
+static PCWSTR DirectoryCollisionPath;
+static BOOL DirectoryCollisionFile;
+
+static BOOL WINAPI TestCreateDirectory(PCWSTR Path, LPSECURITY_ATTRIBUTES Sa) {
+  if (DirectoryCollisionPath && !wcscmp(Path, DirectoryCollisionPath)) {
+    if (DirectoryCollisionFile) {
+      HANDLE File = CreateFileW(Path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, CREATE_NEW,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+      if (File != INVALID_HANDLE_VALUE)
+        CloseHandle(File);
+    } else if (CreateDirectoryW(Path, NULL)) {
+      SetFileAttributesW(Path, FILE_ATTRIBUTE_HIDDEN);
+    }
+  }
+  return CreateDirectoryW(Path, Sa);
+}
 
 static BOOL WINAPI TestGetFileTime(HANDLE File, LPFILETIME Created,
                                    LPFILETIME Accessed, LPFILETIME Written) {
@@ -197,6 +213,7 @@ static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
 #define WriteFile TestWriteFile
 #define MoveFileExW TestMoveFileEx
 #define CreateFileW TestCreateFile
+#define CreateDirectoryW TestCreateDirectory
 #define SetFileAttributesW TestSetFileAttributes
 #define GetFileTime TestGetFileTime
 #define SetFileTime TestSetFileTime
@@ -220,6 +237,7 @@ static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
 #undef SetFileTime
 #undef GetFileTime
 #undef SetFileAttributesW
+#undef CreateDirectoryW
 #undef CreateFileW
 #undef MoveFileExW
 #undef WriteFile
@@ -848,6 +866,43 @@ static int TestOverwriteAllocation(BOOL RealLimit) {
   return Removed ? 0 : 69;
 }
 
+static int TestCopyDirectoryMetadata(void) {
+  const WCHAR Name[] = L"\\copy-directory-time";
+  PWSTR Dst = StrCat2(g_UpperRoot, Name);
+  if (!Dst)
+    return 93;
+
+  FailCopySourceTime = TRUE;
+  NTSTATUS R = EnsureUpperDir(Name);
+  FailCopySourceTime = FALSE;
+  if (R != W32Err(ERROR_READ_FAULT) || GetFileAttributesW(Dst) != INVALID_FILE_ATTRIBUTES) {
+    fprintf(stderr, "Read failure published a copied directory: status=0x%08lX\n", (ULONG)R);
+    return 94;
+  }
+
+  DirectoryCollisionPath = Dst;
+  DirectoryCollisionFile = TRUE;
+  R = EnsureUpperDir(Name);
+  DirectoryCollisionPath = NULL;
+  if (R != STATUS_OBJECT_PATH_NOT_FOUND || !DeleteFileW(Dst)) {
+    fprintf(stderr, "Directory copy-up accepted a colliding upper file: status=0x%08lX\n", (ULONG)R);
+    return 95;
+  }
+
+  DirectoryCollisionPath = Dst;
+  DirectoryCollisionFile = FALSE;
+  R = EnsureUpperDir(Name);
+  DirectoryCollisionPath = NULL;
+  DWORD Attr = GetFileAttributesW(Dst);
+  if (!NT_SUCCESS(R) || Attr == INVALID_FILE_ATTRIBUTES || !(Attr & FILE_ATTRIBUTE_HIDDEN) ||
+      !RemoveDirectoryW(Dst)) {
+    fprintf(stderr, "Directory copy-up changed the winning directory: status=0x%08lX\n", (ULONG)R);
+    return 96;
+  }
+  free(Dst);
+  return NT_SUCCESS(EnsureUpperDir(Name)) ? 0 : 97;
+}
+
 static int TestCopySourceTimeError(void) {
   const WCHAR Name[] = L"\\copy-source-time.txt";
   PWSTR Src = StrCat2(g_LowerRoot, Name);
@@ -1071,6 +1126,8 @@ int wmain(int argc, wchar_t **argv) {
       Result = TestNamedLookup();
     } else if (!wcscmp(argv[3], L"rename-lookup")) {
       Result = TestRenameLookupError();
+    } else if (!wcscmp(argv[3], L"copy-directory-time")) {
+      Result = TestCopyDirectoryMetadata();
     } else if (!wcscmp(argv[3], L"copy-source-time")) {
       Result = TestCopySourceTimeError();
     } else if (!wcscmp(argv[3], L"append-interleaving")) {

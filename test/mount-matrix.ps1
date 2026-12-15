@@ -110,6 +110,13 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 $upperTime = [IO.File]::GetLastWriteTimeUtc((Join-Path $Upper 'copy-source-time.txt'))
                 if ($upperTime -ne $lowerTime) { throw "Copy-up did not preserve LastWriteTime: $lowerTime -> $upperTime" }
                 Write-Host "PASS copy-up preserves source timestamps on retry / $Label"
+                & $copyProbe $Lower $Upper 'copy-directory-time'
+                if ($LASTEXITCODE -ne 0) { throw "Directory copy-up metadata check failed: $LASTEXITCODE" }
+                $lowerTime = [IO.Directory]::GetLastWriteTimeUtc((Join-Path $Lower 'copy-directory-time'))
+                $upperTime = [IO.Directory]::GetLastWriteTimeUtc((Join-Path $Upper 'copy-directory-time'))
+                if ($upperTime -ne $lowerTime) { throw "Directory copy-up lost LastWriteTime: $lowerTime -> $upperTime" }
+                Assert-Content $mount 'copy-directory-time\seed.txt' 'lower directory'
+                Write-Host "PASS directory copy-up handles metadata errors and collisions / $Label"
                 & $copyProbe $Lower $Upper 'enum'
                 if ($LASTEXITCODE -ne 0) { throw "Injected directory-read failure failed its checks: $LASTEXITCODE" }
                 Write-Host "PASS directory read error and continuation retry / $Label"
@@ -287,6 +294,10 @@ try {
     $copyTimeSeed = Join-Path $seed 'copy-source-time.txt'
     [IO.File]::WriteAllText($copyTimeSeed, 'copy-up metadata')
     [IO.File]::SetLastWriteTimeUtc($copyTimeSeed, [datetime]::new(2021, 1, 1, 0, 0, 0, [DateTimeKind]::Utc))
+    $copyDirSeed = Join-Path $seed 'copy-directory-time'
+    $null = [IO.Directory]::CreateDirectory($copyDirSeed)
+    [IO.File]::WriteAllText((Join-Path $copyDirSeed 'seed.txt'), 'lower directory')
+    [IO.Directory]::SetLastWriteTimeUtc($copyDirSeed, [datetime]::new(2021, 1, 1, 0, 0, 0, [DateTimeKind]::Utc))
     [IO.File]::WriteAllText((Join-Path $seed 'remove-me.txt'), 'lower')
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'reset-dir\child'))
     [IO.File]::WriteAllText((Join-Path $seed 'reset-dir\old.txt'), 'old root data')

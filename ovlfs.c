@@ -64,7 +64,7 @@ typedef struct _OVL_DESC {
   PVOID DirBuffer; /* ReadDirectory 缓存 */
   BOOLEAN IsDirectory;
   BOOLEAN UpperExists;
-  BOOLEAN LowerExists;
+  DWORD LowerAttributes;
   BOOLEAN IsLink;
   UINT32 GrantedAccess;
 } OVL_DESC;
@@ -169,7 +169,7 @@ static VOID FreeDesc(OVL_DESC *Desc) {
 
 /* 分配并初始化一个新的文件描述符 */
 static OVL_DESC *AllocDesc(PCWSTR Rel, PWSTR Upper, PWSTR Lower, HANDLE Handle,
-                           BOOLEAN IsDir, BOOLEAN UpExists, BOOLEAN LoExists) {
+                           BOOLEAN IsDir, BOOLEAN UpExists, DWORD LowerAttributes) {
   OVL_DESC *d = calloc(1, sizeof *d);
   PWSTR RelName = StrDup(Rel);
   if (!d || !RelName) {
@@ -185,7 +185,7 @@ static OVL_DESC *AllocDesc(PCWSTR Rel, PWSTR Upper, PWSTR Lower, HANDLE Handle,
   d->LowerPath = Lower;
   d->IsDirectory = IsDir;
   d->UpperExists = UpExists;
-  d->LowerExists = LoExists;
+  d->LowerAttributes = LowerAttributes;
   return d;
 }
 
@@ -382,14 +382,21 @@ static BOOLEAN QueryPersistentAcls(PCWSTR Path, BOOLEAN *HasAcls) {
   return Ok;
 }
 
-static BOOLEAN IsLowerExists(PCWSTR Rel, PWSTR *Path) {
+static DWORD GetLowerAttributes(PCWSTR Rel, PWSTR *Path) {
   PWSTR p = StrCat2(g_LowerRoot, Rel);
-  if (p && GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES) {
+  DWORD Attr = p ? GetFileAttributesW(p) : INVALID_FILE_ATTRIBUTES;
+  if (Attr != INVALID_FILE_ATTRIBUTES)
     *Path = p;
-    return TRUE;
-  }
-  free(p);
-  return FALSE;
+  else
+    free(p);
+  return Attr;
+}
+
+/* A lower file remains relevant for whiteouts, but never for enumeration.
+   A lower directory symlink is not a directory to merge either. */
+static BOOLEAN HasLowerDirectory(const OVL_DESC *Desc) {
+  return (Desc->LowerAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ==
+         FILE_ATTRIBUTE_DIRECTORY;
 }
 
 static BOOLEAN ReservedMetadataPath(PCWSTR Path) {
@@ -727,13 +734,12 @@ static NTSTATUS EnsureUpperDir(PCWSTR Rel) {
     return NT_SUCCESS(R) ? STATUS_OBJECT_PATH_NOT_FOUND : R;
   }
   PWSTR Lower;
-  if (!IsLowerExists(Rel, &Lower)) {
+  DWORD LowerAttr = GetLowerAttributes(Rel, &Lower);
+  if (LowerAttr == INVALID_FILE_ATTRIBUTES) {
     free(Upper);
     return STATUS_OBJECT_PATH_NOT_FOUND;
   }
-  DWORD LowerAttr = GetFileAttributesW(Lower);
-  R = LowerAttr == INVALID_FILE_ATTRIBUTES ? W32Err(GetLastError()) :
-      (LowerAttr & FILE_ATTRIBUTE_REPARSE_POINT) ? STATUS_NOT_SUPPORTED :
+  R = (LowerAttr & FILE_ATTRIBUTE_REPARSE_POINT) ? STATUS_NOT_SUPPORTED :
       !(LowerAttr & FILE_ATTRIBUTE_DIRECTORY) ? STATUS_OBJECT_PATH_NOT_FOUND :
       CopyUpperDirectory(Lower, Upper);
   if (NT_SUCCESS(R))
@@ -1380,7 +1386,7 @@ static NTSTATUS OvlCanDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   }
 
   /* 检查 lower 层是否有未被 whiteout 隐藏的条目 */
-  if (Desc->LowerExists && Desc->LowerPath) {
+  if (HasLowerDirectory(Desc)) {
     PWSTR Pat = StrCat2(Desc->LowerPath, L"\\*");
     if (!Pat)
       return STATUS_NO_MEMORY;
@@ -1532,14 +1538,15 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
     return R;
   }
   PWSTR Lower = NULL;
-  BOOLEAN LowerExists = !ParentHidden && IsLowerExists(FileName, &Lower);
+  DWORD LowerAttr = ParentHidden ? INVALID_FILE_ATTRIBUTES : GetLowerAttributes(FileName, &Lower);
+  BOOLEAN LowerExists = LowerAttr != INVALID_FILE_ATTRIBUTES;
   BOOLEAN IsDir = (CreateOptions & FILE_DIRECTORY_FILE) != 0;
   BOOLEAN Hidden = FALSE;
   if (LowerExists)
     R = QueryWhiteout(FileName, &Hidden);
   if (NT_SUCCESS(R) && (GetFileAttributesW(Upper) != INVALID_FILE_ATTRIBUTES ||
       (LowerExists && (!Hidden || (!IsDir &&
-                       (GetFileAttributesW(Lower) & FILE_ATTRIBUTE_DIRECTORY))))))
+                       (LowerAttr & FILE_ATTRIBUTE_DIRECTORY))))))
     R = STATUS_OBJECT_NAME_COLLISION;
   if (NT_SUCCESS(R))
     R = EnsureUpperParents(FileName);
@@ -1553,7 +1560,7 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   if (IsDir) {
     free(Lower);
     Lower = NULL;
-    LowerExists = FALSE;
+    LowerAttr = INVALID_FILE_ATTRIBUTES;
   }
 
   SECURITY_ATTRIBUTES Sa = {sizeof Sa, SecurityDescriptor, FALSE};
@@ -1588,7 +1595,7 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   if (!IsDir)
     RemoveWhiteout(FileName);
 
-  OVL_DESC *d = AllocDesc(FileName, Upper, Lower, h, IsDir, TRUE, LowerExists);
+  OVL_DESC *d = AllocDesc(FileName, Upper, Lower, h, IsDir, TRUE, LowerAttr);
   if (!d) {
     CloseHandle(h);
     return STATUS_NO_MEMORY;
@@ -1630,7 +1637,7 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
     }
   }
   PWSTR Lower = 0;
-  BOOLEAN LowerExists = FALSE;
+  DWORD LowerAttr = INVALID_FILE_ATTRIBUTES;
   BOOLEAN Copied = FALSE;
   BOOLEAN Hidden;
   NTSTATUS R = QueryLowerHidden(FileName, TRUE, &Hidden);
@@ -1642,7 +1649,8 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   }
 
   if (UpperExists) {
-    LowerExists = !Hidden && IsLowerExists(FileName, &Lower);
+    if (!Hidden)
+      LowerAttr = GetLowerAttributes(FileName, &Lower);
   } else {
     if (Hidden) {
       free(Upper);
@@ -1659,19 +1667,16 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
     if (!Writable && (GrantedAccess & FILE_READ_ATTRIBUTES) &&
         (CreateOptions & (FILE_DIRECTORY_FILE | FILE_NON_DIRECTORY_FILE)) == FILE_NON_DIRECTORY_FILE) {
       h = OpenUnderlying(Lower, FALSE, GrantedAccess, CreateOptions | FILE_OPEN_REPARSE_POINT);
-      if (h != INVALID_HANDLE_VALUE) {
-        LowerExists = TRUE;
+      if (h != INVALID_HANDLE_VALUE)
         goto Opened;
-      }
     }
 
-    DWORD LowerAttr = GetFileAttributesW(Lower);
+    LowerAttr = GetFileAttributesW(Lower);
     if (LowerAttr == INVALID_FILE_ATTRIBUTES) {
       free(Upper);
       free(Lower);
       return STATUS_OBJECT_NAME_NOT_FOUND;
     }
-    LowerExists = TRUE;
     BOOLEAN IsDir = (LowerAttr & FILE_ATTRIBUTE_DIRECTORY) != 0;
     if ((LowerAttr & FILE_ATTRIBUTE_REPARSE_POINT) &&
         !(CreateOptions & FILE_OPEN_REPARSE_POINT)) {
@@ -1721,8 +1726,10 @@ Opened:
   }
 
   BOOLEAN IsDir = (FileInfo->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+  if (!UpperExists && LowerAttr == INVALID_FILE_ATTRIBUTES)
+    LowerAttr = FileInfo->FileAttributes; /* Fast lower open used the handle. */
   OVL_DESC *d = AllocDesc(FileName, Upper, Lower, h, IsDir,
-                          UpperExists || Copied, LowerExists);
+                          UpperExists || Copied, LowerAttr);
   if (!d) {
     CloseHandle(h);
     return STATUS_NO_MEMORY;
@@ -1819,7 +1826,7 @@ static VOID OvlCleanup(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName,
     if (!DeleteFileW(Desc->UpperPath))
       return;
   }
-  if (Desc->LowerExists)
+  if (Desc->LowerAttributes != INVALID_FILE_ATTRIBUTES)
     MakeWhiteout(Desc->RelName);
 }
 
@@ -2096,7 +2103,8 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
 
   BOOLEAN HandleIsUpper = Desc->UpperExists;
   /* 先把 Lower 中混合的文件全部递归 Copy-Up 到 Upper，避免 Rename 时丢失 */
-  if (Desc->LowerExists && (!Desc->UpperExists || (!CaseOnly && Desc->IsDirectory))) {
+  if (Desc->LowerAttributes != INVALID_FILE_ATTRIBUTES &&
+      (!Desc->UpperExists || (!CaseOnly && Desc->IsDirectory && HasLowerDirectory(Desc)))) {
     R = CaseOnly ? EnsureUpperWritable(Desc) : EnsureUpperRecursive(Desc->RelName);
     if (!NT_SUCCESS(R)) {
       free(NewUpper);
@@ -2121,7 +2129,7 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     return R;
   }
 
-  if (Desc->LowerExists && !CaseOnly) {
+  if (Desc->LowerAttributes != INVALID_FILE_ATTRIBUTES && !CaseOnly) {
     R = MakeWhiteout(Desc->RelName);
     if (!NT_SUCCESS(R))
       return R;
@@ -2137,10 +2145,10 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   Desc->RelName = RelName;
 
   free(Desc->LowerPath);
-  Desc->LowerExists = !LowerHidden && IsLowerExists(Desc->RelName, &Desc->LowerPath);
-  if (!Desc->LowerExists)
-    Desc->LowerPath = 0;
-  else if (Desc->IsDirectory && !CaseOnly)
+  Desc->LowerPath = NULL;
+  Desc->LowerAttributes = LowerHidden ? INVALID_FILE_ATTRIBUTES :
+      GetLowerAttributes(Desc->RelName, &Desc->LowerPath);
+  if (Desc->IsDirectory && !CaseOnly && HasLowerDirectory(Desc))
     CreateWhiteoutsRecursive(Desc->RelName, Desc->UpperPath, Desc->LowerPath);
 
   if (!HandleIsUpper) {
@@ -2239,7 +2247,7 @@ static NTSTATUS OvlReadDirectory(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     }
     if (Desc->UpperExists)
       R = OvlEnumLayer(Desc->UpperPath, TRUE, &Set, &Desc->DirBuffer, &R);
-    if (NT_SUCCESS(R) && Desc->LowerExists)
+    if (NT_SUCCESS(R) && HasLowerDirectory(Desc))
       R = OvlEnumLayer(Desc->LowerPath, FALSE, &Set, &Desc->DirBuffer, &R);
     NameSetFree(&Set);
     FspFileSystemReleaseDirectoryBuffer(&Desc->DirBuffer);

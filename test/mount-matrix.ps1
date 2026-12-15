@@ -106,6 +106,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-RecreatedDirectory $mount $Lower $phase
                 Test-RelativeLinks $mount $Upper $Lower $phase
                 Test-ShadowedDirectory $mount $Upper $Lower $phase
+                Test-DirectoryOverLowerFile $mount $Upper $Lower $phase
                 $mode = if ($drive) { 'Drive' } else { 'Directory' }
                 Write-Host "=== Official WinFsp suite: $Label / $mode ==="
                 $work = Join-Path $root "$Label-$mode"
@@ -132,6 +133,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $seed 'reset-dir\old.txt'), 'old root data')
     [IO.File]::WriteAllText((Join-Path $seed 'reset-dir\child\old.txt'), 'old nested data')
     [IO.File]::WriteAllText((Join-Path $root 'outside-probe.txt'), 'outside fixture')
+    [IO.File]::WriteAllText((Join-Path $seed 'lower-file-shadowed-by-dir'), 'unchanged lower file')
     $data = [byte[]]::new(1MB + 17)
     $data[0] = 37
     $data[$data.Length - 1] = 99

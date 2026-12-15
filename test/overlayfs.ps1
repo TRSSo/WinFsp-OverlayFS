@@ -451,3 +451,44 @@ function Test-ShadowedDirectory([string] $Mount, [string] $Upper, [string] $Lowe
     Assert-Content $Lower $lowerChild 'lower shadowed child'
     Write-Host "PASS shadowed directory / $Phase / direct and link paths stay hidden"
 }
+
+
+function Test-DirectoryOverLowerFile([string] $Mount, [string] $Upper, [string] $Lower, [string] $Phase) {
+    $name = 'lower-file-shadowed-by-dir'
+    $directory = Join-Path $Mount $name
+    $child = Join-Path $directory 'upper-child.txt'
+    $metadata = ([string][char]0xF03A) + 'whiteout' + [char]0xF02E
+    $marker = [IO.Path]::Combine($Upper, $metadata, $name)
+    if ($Phase -eq 'write') {
+        Assert-Content $Mount $name 'unchanged lower file'
+        $null = [IO.Directory]::CreateDirectory((Join-Path $Upper $name))
+        if ([IO.Directory]::GetFileSystemEntries($directory).Length) {
+            throw 'Empty upper directory over lower file is not empty'
+        }
+        [IO.File]::WriteAllText($child, 'upper child')
+        $entries = [IO.Directory]::GetFileSystemEntries($directory)
+        if ($entries.Length -ne 1 -or [IO.Path]::GetFileName($entries[0]) -ne 'upper-child.txt') {
+            throw 'Upper directory over lower file did not enumerate its child'
+        }
+
+        $notEmpty = $false
+        try { [IO.Directory]::Delete($directory) }
+        catch {
+            $e = $_.Exception.GetBaseException()
+            # ERROR_DIR_NOT_EMPTY
+            if ($e -isnot [IO.IOException] -or ($e.HResult -band 0xFFFF) -ne 145) { throw }
+            $notEmpty = $true
+        }
+        if (!$notEmpty) { throw 'Deleting a nonempty upper directory succeeded' }
+        Assert-Content $directory 'upper-child.txt' 'upper child'
+
+        [IO.File]::Delete($child)
+        [IO.Directory]::Delete($directory)
+    }
+    if ([IO.File]::Exists($directory) -or [IO.Directory]::Exists($directory) -or
+        ![IO.File]::Exists($marker)) {
+        throw 'Deleting the upper directory did not keep the lower regular file hidden'
+    }
+    Assert-Content $Lower $name 'unchanged lower file'
+    Write-Host "PASS directory over lower file / $Phase / enumerate, delete, retain whiteout"
+}

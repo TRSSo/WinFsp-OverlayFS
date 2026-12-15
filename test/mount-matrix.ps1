@@ -129,6 +129,14 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 if ($LASTEXITCODE -ne 0) { throw "Rename destination lookup failed its checks: $LASTEXITCODE" }
                 Assert-Content $mount 'rename-lookup-dst.txt' 'source content'
                 Write-Host "PASS rename stops on destination lookup errors / $Label"
+                & $copyProbe $Lower $Upper 'create-lookup'
+                if ($LASTEXITCODE -ne 0) { throw "Create lookup failed its checks: $LASTEXITCODE" }
+                $createPath = Join-Path $mount 'create-lookup.txt'
+                [IO.File]::Open($createPath, [IO.FileMode]::CreateNew).Dispose()
+                if (![IO.File]::Exists((Join-Path $Upper 'create-lookup.txt'))) {
+                    throw 'CreateNew did not publish an upper file after the backing error cleared'
+                }
+                Write-Host "PASS create stops on backing lookup errors and can retry / $Label"
             }
             if ($phase -eq 'remount') { Test-CopyStageRecovered $Upper $Label }
             if ($phase -in @('write', 'remount')) {

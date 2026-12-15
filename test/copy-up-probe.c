@@ -378,6 +378,35 @@ static int TestRenameLookupError(void) {
   return 0;
 }
 
+static int TestCreateLookupError(void) {
+  static const WCHAR Name[] = L"\\create-lookup.txt";
+  PWSTR Upper = StrCat2(g_UpperRoot, Name);
+  PWSTR Lower = StrCat2(g_LowerRoot, Name);
+  if (!Upper || !Lower)
+    return 37;
+
+  PCWSTR Paths[] = {Upper, Lower};
+  for (SIZE_T I = 0; I < ARRAYSIZE(Paths); ++I) {
+    PVOID Context = NULL;
+    FSP_FSCTL_OPEN_FILE_INFO Info = {0};
+    UnreadableAttributes = Paths[I];
+    NTSTATUS R = OvlCreate(NULL, Name, FILE_NON_DIRECTORY_FILE, ProbeAccess,
+                          FILE_ATTRIBUTE_NORMAL, NULL, 0, &Context, &Info.FileInfo);
+    UnreadableAttributes = NULL;
+    if (Context)
+      OvlClose(NULL, Context);
+    if (R != W32Err(ERROR_ACCESS_DENIED) || Context ||
+        GetFileAttributesW(Upper) != INVALID_FILE_ATTRIBUTES) {
+      fprintf(stderr, "Create ignored lookup error: layer=%zu status=0x%08lX\n", I, (ULONG)R);
+      return 38;
+    }
+  }
+
+  free(Upper);
+  free(Lower);
+  return 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
   if (argc != 7 && argc != 5 && argc != 4 && argc != 3)
     return 2;
@@ -400,6 +429,8 @@ int wmain(int argc, wchar_t **argv) {
       Result = TestNamedLookup();
     } else if (!wcscmp(argv[3], L"rename-lookup")) {
       Result = TestRenameLookupError();
+    } else if (!wcscmp(argv[3], L"create-lookup")) {
+      Result = TestCreateLookupError();
     } else {
       Result = !wcscmp(argv[3], L"delete") ? TestDeleteScan() : 2;
     }

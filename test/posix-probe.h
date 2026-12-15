@@ -1167,19 +1167,21 @@ End:
   return Step ? 195 : 0;
 }
 
-static int TestPosixLowerDirectoryShadow(PCWSTR Src, PCWSTR Dst, PCWSTR BackingSrc,
-                                        PCWSTR BackingDst, BOOL Directory) {
-  HANDLE Source = OpenUnderlying(Src, TRUE, DELETE | SYNCHRONIZE, 0);
+static int TestPosixLowerShadow(PCWSTR Src, PCWSTR Dst, PCWSTR BackingSrc, PCWSTR BackingDst,
+                                BOOL SourceDir, BOOL ShadowDir, BOOL Replace) {
+  HANDLE Source = OpenUnderlying(Src, SourceDir, DELETE | SYNCHRONIZE |
+                                 (SourceDir ? 0 : GENERIC_READ), 0);
+  ULONG Flags = Replace ? 3 : 2;
   NTSTATUS R = STATUS_UNSUCCESSFUL;
   int Step = 1;
-  PWSTR Replacement = Directory ? StrCat2(BackingSrc, L"\\sentinel") : StrDup(BackingSrc);
-  PWSTR CopiedChild = Directory ? StrCat2(BackingSrc, L"\\lower-child") : NULL;
-  if (Source == INVALID_HANDLE_VALUE || !Replacement || (Directory && !CopiedChild) ||
+  PWSTR Replacement = ShadowDir ? StrCat2(BackingSrc, L"\\sentinel") : StrDup(BackingSrc);
+  PWSTR CopiedChild = SourceDir && ShadowDir ? StrCat2(BackingSrc, L"\\lower-child") : NULL;
+  if (Source == INVALID_HANDLE_VALUE || !Replacement || (SourceDir && ShadowDir && !CopiedChild) ||
       GetFileAttributesW(BackingSrc) != INVALID_FILE_ATTRIBUTES)
     goto End;
 
   Step = 2;
-  if (Directory && !CreateDirectoryW(BackingSrc, NULL))
+  if (ShadowDir && !CreateDirectoryW(BackingSrc, NULL))
     goto End;
   HANDLE New = OpenPosixProbeFile(Replacement, GENERIC_WRITE, CREATE_NEW);
   BOOL Wrote = WritePosixProbeByte(New, 'u');
@@ -1188,21 +1190,22 @@ static int TestPosixLowerDirectoryShadow(PCWSTR Src, PCWSTR Dst, PCWSTR BackingS
     goto End;
 
   Step = 3;
-  R = ProbeRenamePathEx(Source, Src, Dst, 2);
+  R = ProbeRenamePathEx(Source, Src, Dst, Flags);
   if (R != STATUS_FILE_DELETED || !PosixPathIs(Replacement, 'u') ||
-      (Directory && !PosixPathIs(CopiedChild, 0)) ||
-      GetFileAttributesW(BackingDst) != INVALID_FILE_ATTRIBUTES)
+      (CopiedChild && !PosixPathIs(CopiedChild, 0)) ||
+      !PosixPathIs(BackingDst, Replace ? 't' : 0))
     goto End;
 
   Step = 4;
-  if (!DeleteFileW(Replacement) || (Directory && !RemoveDirectoryW(BackingSrc)))
+  if (!DeleteFileW(Replacement) || (ShadowDir && !RemoveDirectoryW(BackingSrc)))
     goto End;
-  R = ProbeRenamePathEx(Source, Src, Dst, 2);
-  if (NT_SUCCESS(R) && GetFileAttributesW(BackingDst) != INVALID_FILE_ATTRIBUTES)
+  R = ProbeRenamePathEx(Source, Src, Dst, Flags);
+  if (NT_SUCCESS(R) && (SourceDir ? GetFileAttributesW(BackingDst) != INVALID_FILE_ATTRIBUTES :
+                      PosixPathIs(BackingDst, 'l') && ReadPosixProbeByte(Source, 'l')))
     Step = 0;
 
 End:
-  if (Step) fprintf(stderr, "POSIX lower directory shadow: %ls step=%d status=0x%08lX last=%lu\n",
+  if (Step) fprintf(stderr, "POSIX lower shadow: %ls step=%d status=0x%08lX last=%lu\n",
                     Src, Step, (ULONG)R, GetLastError());
   if (Source != INVALID_HANDLE_VALUE) CloseHandle(Source);
   free(CopiedChild);
@@ -1211,9 +1214,10 @@ End:
 }
 
 static int RunPosixProbe(int argc, wchar_t **argv) {
-  if (argc == 7 && !wcscmp(argv[1], L"--posix-lower-directory-shadow"))
-    return TestPosixLowerDirectoryShadow(argv[2], argv[3], argv[4], argv[5],
-                                        !wcscmp(argv[6], L"directory"));
+  if (argc == 9 && !wcscmp(argv[1], L"--posix-lower-shadow"))
+    return TestPosixLowerShadow(argv[2], argv[3], argv[4], argv[5],
+                                !wcscmp(argv[6], L"directory"), !wcscmp(argv[7], L"directory"),
+                                !wcscmp(argv[8], L"replace"));
   if (argc == 9 && !wcscmp(argv[1], L"--posix-directory-rename-anchor"))
     return TestPosixDirectoryRenameAnchor(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7],
                                           !wcscmp(argv[8], L"merged"));

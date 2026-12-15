@@ -4234,19 +4234,17 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   if (!NT_SUCCESS(R))
     return R;
   ULONG ExtendedFlags = CaseOnly || Link ? 0 : NativeRenameFlags(Fs, ReplaceIfExists);
-  if (ExtendedFlags == 2 && Desc->IsDirectory && HasLowerDirectory(&Source)) {
+  if ((ExtendedFlags & 2u) && !Desc->UpperExists) {
     /* Path-based copy-up must not adopt an upper entry the handle never opened. */
-    if (Desc->UpperExists) {
-      R = CheckUpperDirectoryIdentity(Desc);
-    } else {
-      DWORD Attr;
-      R = QueryPathAttributes(Desc->UpperPath, &Attr);
-      if (NT_SUCCESS(R) && Attr != INVALID_FILE_ATTRIBUTES)
-        R = STATUS_FILE_DELETED;
-    }
-    if (!NT_SUCCESS(R))
-      return R;
+    DWORD Attr;
+    R = QueryPathAttributes(Desc->UpperPath, &Attr);
+    if (NT_SUCCESS(R) && Attr != INVALID_FILE_ATTRIBUTES)
+      R = STATUS_FILE_DELETED;
+  } else if (ExtendedFlags == 2 && Desc->IsDirectory && HasLowerDirectory(&Source)) {
+    R = CheckUpperDirectoryIdentity(Desc);
   }
+  if (!NT_SUCCESS(R))
+    return R;
   /* An upper destination can hide a lower entry from the collision check.
      Resolve the metadata that the renamed handle will need before moving. */
   BOOLEAN LowerHidden;
@@ -4274,7 +4272,9 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   /* 先把 Lower 中混合的文件全部递归 Copy-Up 到 Upper，避免 Rename 时丢失 */
   if (!Link && Source.LowerAttributes != INVALID_FILE_ATTRIBUTES &&
       (!Desc->UpperExists || (!CaseOnly && Desc->IsDirectory && HasLowerDirectory(&Source)))) {
-    if (CaseOnly)
+    /* Keep the file handle on the copy we published even if the later native
+       move fails. A retry must not mistake our own copy for an unrelated entry. */
+    if (CaseOnly || ((ExtendedFlags & 2u) && !Desc->IsDirectory))
       R = EnsureUpperWritable(Desc);
     else {
       /* Copy-up publishes at the old name before moving to the new directory.

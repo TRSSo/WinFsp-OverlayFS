@@ -9,6 +9,11 @@ function New-PosixSeed($Seed) {
             $shadow = Join-Path $seed "posix-lower-dir-shadow-$Phase-$kind\source"
             $null = [IO.Directory]::CreateDirectory($shadow)
             [IO.File]::WriteAllText((Join-Path $shadow 'lower-child'), 'l')
+            foreach ($mode in @('no-replace', 'replace')) {
+                $file = Join-Path $seed "posix-lower-file-shadow-$Phase-$kind-$mode"
+                $null = [IO.Directory]::CreateDirectory($file)
+                [IO.File]::WriteAllText((Join-Path $file 'source'), 'l')
+            }
         }
         [IO.File]::WriteAllText((Join-Path $seed "legacy-readonly-delete-$Phase-shadow"), 'l')
         foreach ($layer in @('upper', 'lower')) {
@@ -437,7 +442,7 @@ function Test-PosixLowerDirectoryShadow($Mount, $Upper, $Lower, $Label, $Phase) 
         $null = [IO.Directory]::CreateDirectory((Join-Path $Upper $stem))
         $src = "$stem\source"
         $dst = "$stem\dest"
-        & $copyProbe '--posix-lower-directory-shadow' ([IO.Path]::Combine($Mount, $src)) ([IO.Path]::Combine($Mount, $dst)) (Join-Path $Upper $src) (Join-Path $Upper $dst) $kind
+        & $copyProbe '--posix-lower-shadow' ([IO.Path]::Combine($Mount, $src)) ([IO.Path]::Combine($Mount, $dst)) (Join-Path $Upper $src) (Join-Path $Upper $dst) 'directory' $kind 'no-replace'
         if ($LASTEXITCODE -ne 0) { $failed += $kind; continue }
         Assert-Content $Mount "$dst\lower-child" 'l'
         Assert-Content $Lower "$src\lower-child" 'l'
@@ -445,6 +450,27 @@ function Test-PosixLowerDirectoryShadow($Mount, $Upper, $Lower, $Label, $Phase) 
         Write-Host "PASS POSIX lower directory shadow / $Label / $Phase / $kind"
     }
     if ($failed.Count) { throw "POSIX lower directory shadow failed: $Label / $Phase / $failed" }
+}
+
+function Test-PosixLowerFileShadow($Mount, $Upper, $Lower, $Label, $Phase) {
+    $failed = @()
+    foreach ($kind in @('file', 'directory')) {
+        foreach ($mode in @('no-replace', 'replace')) {
+            $stem = "posix-lower-file-shadow-$Phase-$kind-$mode"
+            $null = [IO.Directory]::CreateDirectory((Join-Path $Upper $stem))
+            $src = "$stem\source"
+            $dst = "$stem\dest"
+            $backingDst = Join-Path $Upper $dst
+            if ($mode -eq 'replace') { [IO.File]::WriteAllText($backingDst, 't') }
+            & $copyProbe '--posix-lower-shadow' ([IO.Path]::Combine($Mount, $src)) ([IO.Path]::Combine($Mount, $dst)) (Join-Path $Upper $src) $backingDst 'file' $kind $mode
+            if ($LASTEXITCODE -ne 0) { $failed += "$kind/$mode"; continue }
+            Assert-Content $Mount $dst 'l'
+            Assert-Content $Lower $src 'l'
+            if ([IO.File]::Exists((Join-Path $Mount $src))) { throw "POSIX rename exposed old lower file: $src" }
+            Write-Host "PASS POSIX lower file shadow / $Label / $Phase / $kind / $mode"
+        }
+    }
+    if ($failed.Count) { throw "POSIX lower file shadow failed: $Label / $Phase / $failed" }
 }
 
 function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase) {
@@ -498,6 +524,7 @@ function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase
         Test-PosixRenameAnchor $Mount $Upper $Label $Phase
         Test-PosixDirectoryRenameAnchor $Mount $Upper $Lower $Label $Phase
         Test-PosixLowerDirectoryShadow $Mount $Upper $Lower $Label $Phase
+        Test-PosixLowerFileShadow $Mount $Upper $Lower $Label $Phase
         Test-ReadonlyRenameCases $Mount $Upper $Lower $Label $Phase
         Test-PosixDirectoryCases $Mount $Upper $Lower $Label $Phase
         Test-PosixLinkCases $Mount $Upper $Lower $Label $Phase

@@ -26,6 +26,7 @@ static void *TestCalloc(SIZE_T Count, SIZE_T Size) {
 
 static BOOL WINAPI TestGetFileInformation(HANDLE Handle, LPBY_HANDLE_FILE_INFORMATION Info) {
   if (FailNewFileInfo) {
+    FailNewFileInfo = FALSE;
     SetLastError(ERROR_READ_FAULT);
     return FALSE;
   }

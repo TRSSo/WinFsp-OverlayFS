@@ -1616,19 +1616,37 @@ static NTSTATUS OvlSetSecurity(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
              ? STATUS_SUCCESS : W32Err(GetLastError());
 }
 
-/* Undo an unsuccessful create using the new object, not its pathname. */
+/* Undo an unsuccessful create without removing a different entry.
+   Some backing filesystems cannot reopen a directory by handle. */
 static VOID RollbackCreate(OVL_DESC *Desc) {
   HANDLE H = Desc->Handle;
-  if (!(Desc->GrantedAccess & DELETE)) {
-    H = ReOpenFile(H, DELETE, OVL_SHARE, FILE_FLAG_OVERLAPPED |
-                   (Desc->IsDirectory ? FILE_FLAG_BACKUP_SEMANTICS : 0));
-    if (H == INVALID_HANDLE_VALUE)
+  DWORD Flags = FILE_FLAG_OVERLAPPED | FILE_FLAG_OPEN_REPARSE_POINT |
+                (Desc->IsDirectory ? FILE_FLAG_BACKUP_SEMANTICS : 0);
+  if (!(Desc->GrantedAccess & DELETE))
+    H = ReOpenFile(H, DELETE, OVL_SHARE, Flags);
+  FILE_DISPOSITION_INFO Disposition = {TRUE};
+  if (H != INVALID_HANDLE_VALUE) {
+    BOOL Done = SetFileInformationByHandle(H, FileDispositionInfo, &Disposition, sizeof Disposition);
+    if (H != Desc->Handle)
+      CloseHandle(H);
+    if (Done)
       return;
   }
-  FILE_DISPOSITION_INFO Disposition = {TRUE};
-  SetFileInformationByHandle(H, FileDispositionInfo, &Disposition, sizeof Disposition);
-  if (H != Desc->Handle)
-    CloseHandle(H);
+
+  /* A pathname fallback must identify the same object, and must not follow a link. */
+  H = CreateFileW(Desc->UpperPath, DELETE | FILE_READ_ATTRIBUTES, OVL_SHARE, NULL,
+                  OPEN_EXISTING, Flags, NULL);
+  if (H == INVALID_HANDLE_VALUE)
+    return;
+  BY_HANDLE_FILE_INFORMATION Original, Candidate;
+  if (GetFileInformationByHandle(Desc->Handle, &Original) &&
+      GetFileInformationByHandle(H, &Candidate) &&
+      (Original.nFileIndexHigh || Original.nFileIndexLow) &&
+      Original.dwVolumeSerialNumber == Candidate.dwVolumeSerialNumber &&
+      Original.nFileIndexHigh == Candidate.nFileIndexHigh &&
+      Original.nFileIndexLow == Candidate.nFileIndexLow)
+    SetFileInformationByHandle(H, FileDispositionInfo, &Disposition, sizeof Disposition);
+  CloseHandle(H);
 }
 
 /* 创建新文件或目录 */

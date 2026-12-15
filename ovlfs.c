@@ -86,7 +86,6 @@ typedef struct _OVL_DESC {
   BOOLEAN StreamOnDirectory;
   BOOLEAN WriteThrough;
   UINT8 PosixDisposition;
-  BOOLEAN IgnoreReadonlyDelete;
   UINT32 GrantedAccess;
   HANDLE PosixDeleteHandle;
   HANDLE PendingRenameDirectory;
@@ -2297,27 +2296,25 @@ static NTSTATUS CheckDelete(const OVL_DESC *Desc) {
 
 /* Check the opened file, not a new occupant of the backing pathname.
    WinFsp Cleanup cannot report a later read-only rejection. */
-static NTSTATUS CheckLegacyDelete(OVL_DESC *View) {
+static NTSTATUS CheckLegacyDelete(OVL_DESC *View, BOOLEAN IgnoreReadonly) {
   if (View->IsDirectory)
     return QueryLinkState(View, &View->IsLink);
   FILE_ATTRIBUTE_TAG_INFO Info;
   if (!GetFileInformationByHandleEx(View->Handle, FileAttributeTagInfo, &Info, sizeof Info))
     return W32Err(GetLastError());
   View->IsLink = !!(Info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
-  return (Info.FileAttributes & FILE_ATTRIBUTE_READONLY) && !View->IgnoreReadonlyDelete ?
+  return (Info.FileAttributes & FILE_ATTRIBUTE_READONLY) && !IgnoreReadonly ?
       STATUS_CANNOT_DELETE : STATUS_SUCCESS;
 }
 
-static NTSTATUS OvlCanDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName) {
-  (void)Fs;
-  (void)FileName;
+static NTSTATUS CheckLegacyDisposition(PVOID FileContext, BOOLEAN IgnoreReadonly) {
   OVL_DESC View = *(OVL_DESC *)FileContext;
   if (View.IsStream)
     return View.UpperExists ? STATUS_SUCCESS : STATUS_CANNOT_DELETE;
   PWSTR Temporary;
   NTSTATUS R = ResolveMutationLower(&View, &Temporary);
   if (NT_SUCCESS(R))
-    R = CheckLegacyDelete(&View);
+    R = CheckLegacyDelete(&View, IgnoreReadonly);
   if (NT_SUCCESS(R))
     R = CheckDelete(&View);
   free(Temporary);
@@ -2325,6 +2322,50 @@ static NTSTATUS OvlCanDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR File
 }
 
 
+
+static NTSTATUS OvlCanDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName) {
+  (void)Fs;
+  (void)FileName;
+  return CheckLegacyDisposition(FileContext, FALSE);
+}
+
+/* Legacy delete is committed on the last cleanup, which may belong to
+   a different handle than SetDelete. WinFsp does not forward the ignore
+   flag in Cleanup. A pending name cannot be reused until cleanup/cancel. */
+typedef struct _OVL_IGNORE_READONLY {
+  struct _OVL_IGNORE_READONLY *Next;
+  WCHAR Name[1];
+} OVL_IGNORE_READONLY;
+
+static OVL_IGNORE_READONLY *g_IgnoreReadonly;
+
+static BOOLEAN TakeIgnoreReadonly(PCWSTR Name) {
+  EnterCriticalSection(&g_CopyUpCs);
+  OVL_IGNORE_READONLY **Slot = &g_IgnoreReadonly;
+  while (*Slot && _wcsicmp((*Slot)->Name, Name))
+    Slot = &(*Slot)->Next;
+  OVL_IGNORE_READONLY *Entry = *Slot;
+  if (Entry)
+    *Slot = Entry->Next;
+  LeaveCriticalSection(&g_CopyUpCs);
+  free(Entry);
+  return Entry != NULL;
+}
+
+static NTSTATUS RememberIgnoreReadonly(PCWSTR Name) {
+  SIZE_T Chars = wcslen(Name) + 1;
+  OVL_IGNORE_READONLY *Entry = malloc(FIELD_OFFSET(OVL_IGNORE_READONLY, Name) +
+                                      Chars * sizeof(WCHAR));
+  if (!Entry)
+    return STATUS_NO_MEMORY;
+  memcpy(Entry->Name, Name, Chars * sizeof(WCHAR));
+  TakeIgnoreReadonly(Name);
+  EnterCriticalSection(&g_CopyUpCs);
+  Entry->Next = g_IgnoreReadonly;
+  g_IgnoreReadonly = Entry;
+  LeaveCriticalSection(&g_CopyUpCs);
+  return STATUS_SUCCESS;
+}
 
 /* A merged-empty directory may still contain a private whiteout directory.
    Validate its type and report when the whole directory needs to be staged. */
@@ -2393,7 +2434,8 @@ static NTSTATUS OvlSetDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR File
                              BOOLEAN DeleteFile) {
   OVL_DESC *Desc = FileContext;
   if (!DeleteFile) {
-    Desc->IgnoreReadonlyDelete = FALSE;
+    if (!Desc->IsDirectory && !Desc->IsStream)
+      TakeIgnoreReadonly(FileName);
     ClearPosixDisposition(Desc);
     return STATUS_SUCCESS;
   }
@@ -2404,11 +2446,10 @@ static NTSTATUS OvlSetDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR File
       Request->Req.SetInformation.FileInformationClass == 64 /* FileDispositionInformationEx */ ?
       Request->Req.SetInformation.Info.DispositionEx.Flags : 0;
   if (!(Flags & 2)) { /* FILE_DISPOSITION_POSIX_SEMANTICS */
-    BOOLEAN Previous = Desc->IgnoreReadonlyDelete;
-    Desc->IgnoreReadonlyDelete = !!(Flags & 0x10);
-    NTSTATUS R = OvlCanDelete(Fs, FileContext, FileName);
-    if (!NT_SUCCESS(R))
-      Desc->IgnoreReadonlyDelete = Previous;
+    BOOLEAN IgnoreReadonly = !!(Flags & 0x10) && !Desc->IsStream && !Desc->IsDirectory;
+    NTSTATUS R = CheckLegacyDisposition(FileContext, IgnoreReadonly);
+    if (NT_SUCCESS(R) && IgnoreReadonly)
+      R = RememberIgnoreReadonly(FileName);
     return R;
   }
 
@@ -3468,7 +3509,7 @@ static VOID TrimUpperAllocation(OVL_DESC *Desc) {
     CloseHandle(H);
 }
 
-static VOID DeleteEntry(const OVL_DESC *Desc) {
+static VOID DeleteEntry(const OVL_DESC *Desc, BOOLEAN IgnoreReadonly) {
   if (!NT_SUCCESS(CheckDelete(Desc)))
     return;
   if (!Desc->UpperExists) {
@@ -3486,10 +3527,14 @@ static VOID DeleteEntry(const OVL_DESC *Desc) {
   if (Desc->IsDirectory) {
     Deleted = Desc->IsLink ? RemoveDirectoryW(Desc->UpperPath) :
                             DeleteUpperDirectory(Desc->UpperPath);
-  } else if (Desc->IgnoreReadonlyDelete) {
+  } else if (IgnoreReadonly) {
     ULONG Disposition = 0x11; /* DELETE | IGNORE_READONLY, not POSIX */
-    Deleted = SetFileInformationByHandle(Desc->Handle, FileDispositionInfoEx,
-                                         &Disposition, sizeof Disposition);
+    HANDLE H = Desc->GrantedAccess & DELETE ? Desc->Handle :
+        ReOpenFile(Desc->Handle, DELETE, OVL_SHARE, FILE_FLAG_OPEN_REPARSE_POINT);
+    Deleted = H != INVALID_HANDLE_VALUE &&
+        SetFileInformationByHandle(H, FileDispositionInfoEx, &Disposition, sizeof Disposition);
+    if (H != INVALID_HANDLE_VALUE && H != Desc->Handle)
+      CloseHandle(H);
   } else {
     /* DeleteFileW performs native name cleanup even while a mapping retains
        the backing data handle. Never modify the target's attributes. */
@@ -3575,9 +3620,11 @@ static VOID OvlCleanup(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName,
   /* DELETE_ON_CLOSE may reach Cleanup without passing through CanDelete. */
   OVL_DESC View = *Desc;
   PWSTR Temporary;
+  BOOLEAN IgnoreReadonly = !View.IsDirectory &&
+      TakeIgnoreReadonly(FileName ? FileName : View.RelName);
   if (NT_SUCCESS(ResolveMutationLower(&View, &Temporary)) &&
-      NT_SUCCESS(CheckLegacyDelete(&View)))
-    DeleteEntry(&View);
+      NT_SUCCESS(CheckLegacyDelete(&View, IgnoreReadonly)))
+    DeleteEntry(&View, IgnoreReadonly);
   free(Temporary);
 }
 

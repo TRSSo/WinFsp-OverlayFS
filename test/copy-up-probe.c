@@ -147,8 +147,23 @@ static BOOL WINAPI TestMoveFileEx(PCWSTR OldName, PCWSTR NewName, DWORD Flags) {
   return FALSE;
 }
 
+static HANDLE AppendProbeFile, InterleavedWriter;
+
 static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
                                 LPDWORD Written, LPOVERLAPPED Overlapped) {
+  if (File == AppendProbeFile) {
+    /* Complete a second handle's write after OverlayFS chose its offset. */
+    AppendProbeFile = NULL;
+    LARGE_INTEGER Zero = {0};
+    DWORD Count;
+    if (!SetFilePointerEx(InterleavedWriter, Zero, NULL, FILE_END) ||
+        !WriteFile(InterleavedWriter, "other", 5, &Count, NULL))
+      return FALSE;
+    if (Count != 5) {
+      SetLastError(ERROR_WRITE_FAULT);
+      return FALSE;
+    }
+  }
   if (!Ready)
     return WriteFile(File, Buffer, Length, Written, Overlapped);
   LONG Number = InterlockedIncrement(&Writes);
@@ -821,6 +836,50 @@ static int TestOverwriteAllocation(BOOL RealLimit) {
   return Removed ? 0 : 69;
 }
 
+static int TestAppendInterleaving(BOOL Async) {
+  PWSTR Path = StrCat2(g_UpperRoot, L"\\append-interleaving-probe");
+  if (!Path)
+    return 83;
+  HANDLE Writer = CreateFileW(Path, GENERIC_READ | GENERIC_WRITE, OVL_SHARE,
+                              NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (Writer == INVALID_HANDLE_VALUE)
+    return 84;
+  DWORD Count;
+  if (!WriteFile(Writer, "seed", 4, &Count, NULL) || Count != 4)
+    return 85;
+  HANDLE Appender = CreateFileW(Path, FILE_WRITE_DATA | FILE_READ_ATTRIBUTES |
+                                (Async ? 0 : SYNCHRONIZE), OVL_SHARE, NULL, OPEN_EXISTING,
+                                Async ? FILE_FLAG_OVERLAPPED : FILE_ATTRIBUTE_NORMAL, NULL);
+  if (Appender == INVALID_HANDLE_VALUE)
+    return 86;
+
+  OVL_DESC Desc = {0};
+  Desc.Handle = Appender;
+  Desc.GrantedAccess = Async ? 0 : SYNCHRONIZE;
+  FSP_FSCTL_FILE_INFO Info = {0};
+  ULONG Transferred;
+  char Data[] = "overlay";
+  AppendProbeFile = Appender;
+  InterleavedWriter = Writer;
+  NTSTATUS R = OvlWrite(NULL, &Desc, Data, 7, TRUE, FALSE, &Transferred, &Info);
+  AppendProbeFile = InterleavedWriter = NULL;
+  const LARGE_INTEGER Zero = {0};
+  char Snapshot[17] = {0};
+  if (!NT_SUCCESS(R) || Transferred != 7 || Info.FileSize != 16 ||
+      !SetFilePointerEx(Writer, Zero, NULL, FILE_BEGIN) ||
+      !ReadFile(Writer, Snapshot, sizeof Snapshot, &Count, NULL) || Count != 16 ||
+      memcmp(Snapshot, "seedotheroverlay", 16)) {
+    fprintf(stderr, "Interleaved append lost data: async=%d status=0x%08lX size=%llu\n",
+            Async, (ULONG)R, Info.FileSize);
+    return 87;
+  }
+  CloseHandle(Appender);
+  CloseHandle(Writer);
+  BOOL Removed = DeleteFileW(Path);
+  free(Path);
+  return Removed ? 0 : 88;
+}
+
 static int TestConstrainedWrites(void) {
   PWSTR Path = StrCat2(g_UpperRoot, L"\\constrained-write-probe");
   if (!Path)
@@ -973,6 +1032,10 @@ int wmain(int argc, wchar_t **argv) {
       Result = TestNamedLookup();
     } else if (!wcscmp(argv[3], L"rename-lookup")) {
       Result = TestRenameLookupError();
+    } else if (!wcscmp(argv[3], L"append-interleaving")) {
+      Result = TestAppendInterleaving(FALSE);
+      if (!Result)
+        Result = TestAppendInterleaving(TRUE);
     } else if (!wcscmp(argv[3], L"constrained-write")) {
       Result = TestConstrainedWrites();
     } else if (!wcscmp(argv[3], L"basic-info")) {

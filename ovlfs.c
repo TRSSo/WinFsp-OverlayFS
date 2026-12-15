@@ -2131,20 +2131,17 @@ static NTSTATUS OvlWrite(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PVOID Buffer,
   if (Length == 0)
     return GetFileInfoFromHandle(Desc->Handle, FileInfo);
 
-  if (WriteToEndOfFile || ConstrainedIo) {
+  if (ConstrainedIo) {
     LARGE_INTEGER fs;
     if (!GetFileSizeEx(Desc->Handle, &fs))
       return W32Err(GetLastError());
-    if (WriteToEndOfFile)
-      Offset = (UINT64)fs.QuadPart;
-    if (ConstrainedIo) {
-      if (Offset >= (UINT64)fs.QuadPart)
-        return GetFileInfoFromHandle(Desc->Handle, FileInfo);
-      UINT64 Remaining = (UINT64)fs.QuadPart - Offset;
-      if (Length > Remaining)
-        Length = (ULONG)Remaining;
-    }
-  }
+    if (WriteToEndOfFile || Offset >= (UINT64)fs.QuadPart)
+      return GetFileInfoFromHandle(Desc->Handle, FileInfo);
+    UINT64 Remaining = (UINT64)fs.QuadPart - Offset;
+    if (Length > Remaining)
+      Length = (ULONG)Remaining;
+  } else if (WriteToEndOfFile)
+    Offset = (UINT64)-1; /* Let the backing filesystem resolve EOF at write time. */
 
   NTSTATUS R = TransferData(Desc, TRUE, Buffer, Offset, Length, PBytesTransferred);
   if (!NT_SUCCESS(R))

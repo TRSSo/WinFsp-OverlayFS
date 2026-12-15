@@ -1,11 +1,27 @@
 /* Test-only barriers and injected backing I/O failures. */
 #include <windows.h>
+#include <wchar.h>
 
 static HANDLE Ready, Resume;
 static LONG Writes;
 static BOOL FailSecondWrite;
 static PCWSTR ExpectedMoveMarker;
 static BOOL SawMoveMarker;
+static PCWSTR SourceOpenPath, DestinationOpenPath;
+static BOOL DenySourceOpen;
+static const DWORD ProbeAccess = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+
+static HANDLE WINAPI TestCreateFile(PCWSTR Path, DWORD Access, DWORD Share,
+                                    LPSECURITY_ATTRIBUTES Security, DWORD Disposition,
+                                    DWORD Flags, HANDLE Template) {
+  if (Disposition == OPEN_EXISTING && Access == ProbeAccess &&
+      ((DenySourceOpen && SourceOpenPath && !wcscmp(Path, SourceOpenPath)) ||
+       (DestinationOpenPath && !wcscmp(Path, DestinationOpenPath)))) {
+    SetLastError(ERROR_ACCESS_DENIED);
+    return INVALID_HANDLE_VALUE;
+  }
+  return CreateFileW(Path, Access, Share, Security, Disposition, Flags, Template);
+}
 
 static BOOL WINAPI TestMoveFileEx(PCWSTR OldName, PCWSTR NewName, DWORD Flags) {
   if (!ExpectedMoveMarker)
@@ -37,7 +53,9 @@ static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
 #define wmain OverlayProductionMain
 #define WriteFile TestWriteFile
 #define MoveFileExW TestMoveFileEx
+#define CreateFileW TestCreateFile
 #include "../ovlfs.c"
+#undef CreateFileW
 #undef MoveFileExW
 #undef WriteFile
 #undef wmain
@@ -71,16 +89,69 @@ static int TestRenameRollback(PCWSTR OldLeaf, PCWSTR NewLeaf) {
   return 0;
 }
 
+static int TestRenameHandle(void) {
+  static const WCHAR OldName[] = L"\\rename-handle-src";
+  static const WCHAR NewName[] = L"\\rename-handle-dst";
+  OVL_DESC Desc = {0};
+  Desc.RelName = StrDup(OldName);
+  Desc.UpperPath = StrCat2(g_UpperRoot, OldName);
+  Desc.LowerAttributes = GetLowerAttributes(OldName, &Desc.LowerPath);
+  Desc.IsDirectory = TRUE;
+  Desc.GrantedAccess = ProbeAccess;
+  PWSTR Marker = WhiteoutPathOf(OldName);
+  PWSTR Destination = StrCat2(g_UpperRoot, NewName);
+  if (!Desc.RelName || !Desc.UpperPath || !Desc.LowerPath || !Marker || !Destination)
+    return 9;
+  Desc.Handle = OpenUnderlying(Desc.LowerPath, TRUE, ProbeAccess, 0);
+  if (Desc.Handle == INVALID_HANDLE_VALUE)
+    return 10;
+
+  HANDLE LowerHandle = Desc.Handle;
+  SourceOpenPath = Desc.UpperPath;
+  DestinationOpenPath = Destination;
+  DenySourceOpen = TRUE;
+  NTSTATUS R = OvlRename(NULL, &Desc, OldName, NewName, FALSE);
+  if (R != W32Err(ERROR_ACCESS_DENIED) || Desc.Handle != LowerHandle || Desc.UpperExists ||
+      wcscmp(Desc.RelName, OldName) ||
+      GetFileAttributesW(Marker) != INVALID_FILE_ATTRIBUTES ||
+      GetFileAttributesW(Destination) != INVALID_FILE_ATTRIBUTES) {
+    fprintf(stderr, "Upper open failure changed the published rename state: status=0x%08lX\n", (ULONG)R);
+    return 11;
+  }
+
+  DenySourceOpen = FALSE;
+  R = OvlRename(NULL, &Desc, OldName, NewName, FALSE);
+  BY_HANDLE_FILE_INFORMATION Info;
+  if (!NT_SUCCESS(R) || !Desc.UpperExists || Desc.Handle == LowerHandle ||
+      !GetFileInformationByHandle(Desc.Handle, &Info) ||
+      !(Info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+      GetFileAttributesW(Destination) == INVALID_FILE_ATTRIBUTES ||
+      GetFileAttributesW(Marker) == INVALID_FILE_ATTRIBUTES) {
+    fprintf(stderr, "Rename did not carry the prepared handle to the destination: status=0x%08lX\n", (ULONG)R);
+    return 12;
+  }
+
+  CloseHandle(Desc.Handle);
+  free(Desc.UpperPath);
+  free(Desc.LowerPath);
+  free(Desc.RelName);
+  free(Marker);
+  free(Destination);
+  return 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
-  if (argc != 7 && argc != 5)
+  if (argc != 7 && argc != 5 && argc != 3)
     return 2;
   g_LowerRoot = NormalizeRootDir(argv[1]);
   g_UpperRoot = NormalizeRootDir(argv[2]);
   if (!g_LowerRoot || !g_UpperRoot ||
       !QueryPersistentAcls(g_LowerRoot, &g_LowerHasAcls))
     return 3;
-  if (argc == 5) {
-    int Result = TestRenameRollback(argv[3], argv[4]);
+  if (argc == 3 || argc == 5) {
+    InitializeCriticalSection(&g_CopyUpCs);
+    int Result = argc == 3 ? TestRenameHandle() : TestRenameRollback(argv[3], argv[4]);
+    DeleteCriticalSection(&g_CopyUpCs);
     free(g_LowerRoot);
     free(g_UpperRoot);
     return Result;

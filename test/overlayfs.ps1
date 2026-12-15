@@ -643,11 +643,19 @@ function Test-RenamePublication([string] $Mount, [string] $Upper, [string] $Lowe
         }
         [IO.File]::Delete($marker)
         Write-Host 'PASS failed native moves remove only newly created markers'
+        & $Probe $Lower $Upper
+        if ($LASTEXITCODE -ne 0) { throw "Injected backing-handle open failed its checks: $LASTEXITCODE" }
     }
     if ([IO.Directory]::Exists($source) -or
         ![IO.File]::Exists([IO.Path]::Combine($Upper, 'publish-src', $metadata, 'folder'))) {
         throw 'A successful move did not keep the old lower directory hidden'
     }
+    if ([IO.Directory]::Exists((Join-Path $Mount 'rename-handle-src')) -or
+        ![IO.Directory]::Exists((Join-Path $Mount 'rename-handle-dst')) -or
+        ![IO.Directory]::Exists((Join-Path $Lower 'rename-handle-src'))) {
+        throw 'The handle-backed rename is not visible in the expected layer'
+    }
+    Write-Host "PASS rename retains the prepared upper handle / $Phase"
     Assert-Content $target 'child.txt' 'lower source'
     Assert-Content $Lower 'publish-src\folder\child.txt' 'lower source'
     Write-Host "PASS rename publication / $Phase / source whiteout required"

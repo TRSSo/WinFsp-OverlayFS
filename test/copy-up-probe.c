@@ -1517,7 +1517,43 @@ static int TestEaCopy(BOOLEAN Directory) {
   return Good ? 0 : 154;
 }
 
+static int TestEaCreate(PCWSTR Path, BOOLEAN Directory) {
+  BYTE Entry[] = {
+    0,0,0,0, 0,8,4,0, 'A','P','P','.','T','E','S','T',0, 0,0x13,0x37,0xff
+  };
+  PWSTR Normalized = NormalizeRootDir(Path);
+  if (!Normalized || !LoadEaFunctions()) {
+    free(Normalized);
+    return 156;
+  }
+  UINT32 Options = Directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE;
+  HANDLE H = INVALID_HANDLE_VALUE;
+  Entry[8] = ':';
+  NTSTATUS R = CreateWithEas(Normalized, Options, GENERIC_READ | GENERIC_WRITE,
+                              FILE_ATTRIBUTE_NORMAL, NULL, 0, Entry, sizeof Entry, &H);
+  if (NT_SUCCESS(R))
+    CloseHandle(H);
+  if (R != STATUS_INVALID_EA_NAME || GetFileAttributesW(Normalized) != INVALID_FILE_ATTRIBUTES) {
+    fprintf(stderr, "Invalid create EA published a name: %08lX\n", (ULONG)R);
+    free(Normalized);
+    return 157;
+  }
+
+  Entry[8] = 'A';
+  R = CreateWithEas(Normalized, Options, GENERIC_READ | GENERIC_WRITE,
+                      FILE_ATTRIBUTE_NORMAL, NULL, Directory ? 0 : 65536, Entry, sizeof Entry, &H);
+  if (NT_SUCCESS(R))
+    CloseHandle(H);
+  int Result = NT_SUCCESS(R) ? NativeEaProbe(L"check", Normalized) : 158;
+  if (Result)
+    fprintf(stderr, "EA create failed: directory=%d, status=%08lX\n", Directory, (ULONG)R);
+  free(Normalized);
+  return Result;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 4 && !wcscmp(argv[1], L"--create-with-ea"))
+    return TestEaCreate(argv[3], !wcscmp(argv[2], L"directory"));
   if (argc == 4 && !wcscmp(argv[1], L"--native-ea"))
     return LoadEaFunctions() ? NativeEaProbe(argv[2], argv[3]) : 150;
   if (argc == 4 && !wcscmp(argv[1], L"--match-eas"))

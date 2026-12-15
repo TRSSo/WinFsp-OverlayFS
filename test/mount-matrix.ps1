@@ -131,6 +131,23 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 }
                 Write-Host "PASS DwarFS EA bytes preserved / $Label / $phase"
             }
+            if ($phase -in @('write','remount')) {
+                foreach ($kind in @('file','directory')) {
+                    $name = "ea-new-$kind"
+                    $path = Join-Path $mount $name
+                    if ($phase -eq 'write') {
+                        & $copyProbe '--create-with-ea' $kind $path
+                        if ($LASTEXITCODE -ne 0) { throw "Atomic EA $kind creation failed: $LASTEXITCODE" }
+                    }
+                    Assert-NativeEa 'check' $path
+                    Assert-NativeEa 'check' (Join-Path $Upper $name)
+                    if ([IO.File]::Exists((Join-Path $Lower $name)) -or
+                        [IO.Directory]::Exists((Join-Path $Lower $name))) {
+                        throw "EA creation modified the lower layer: $name"
+                    }
+                }
+                Write-Host "PASS atomic EA file and directory creation / $Label / $phase"
+            }
             Write-Host "PASS $Label / $phase (lower preserved)"
             if ($phase -eq 'write') {
                 Test-AtomicCopyUp $mount $Upper $Lower $copyProbe $Label

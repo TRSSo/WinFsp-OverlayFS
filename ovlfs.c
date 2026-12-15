@@ -16,6 +16,7 @@
  *   ovlfs -u C:\upper -l C:\lower -m O: [-i 1000] [-t 0] [-D 1]
  */
 
+#include <limits.h>
 #include <locale.h>
 #include <stdio.h>
 #include <windows.h>
@@ -51,6 +52,10 @@ static OVL_SET_EA g_SetEa;
 typedef NTSTATUS (NTAPI *OVL_QUERY_INFO)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG,
                                          FILE_INFORMATION_CLASS);
 static OVL_QUERY_INFO g_QueryInfo;
+typedef NTSTATUS (NTAPI *OVL_NT_CREATE)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES,
+                                        PIO_STATUS_BLOCK, PLARGE_INTEGER, ULONG,
+                                        ULONG, ULONG, ULONG, PVOID, ULONG);
+static OVL_NT_CREATE g_NtCreate;
 #define OVL_SEC (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)
 #define OVL_SHARE (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
 static CRITICAL_SECTION g_CopyUpCs;
@@ -452,7 +457,8 @@ static BOOLEAN LoadEaFunctions(void) {
   g_QueryEa = (OVL_QUERY_EA)GetProcAddress(Nt, "NtQueryEaFile");
   g_SetEa = (OVL_SET_EA)GetProcAddress(Nt, "NtSetEaFile");
   g_QueryInfo = (OVL_QUERY_INFO)GetProcAddress(Nt, "NtQueryInformationFile");
-  return g_QueryEa && g_SetEa && g_QueryInfo;
+  g_NtCreate = (OVL_NT_CREATE)GetProcAddress(Nt, "NtCreateFile");
+  return g_QueryEa && g_SetEa && g_QueryInfo && g_NtCreate;
 }
 
 static DWORD GetLowerAttributes(PCWSTR Rel, PWSTR *Path) {
@@ -2562,17 +2568,61 @@ done:
   return R;
 }
 
+/* The backing filesystem validates and attaches the EA list as part of
+   FILE_CREATE. Never publish a name first and attach its EAs afterward. */
+static NTSTATUS CreateWithEas(PCWSTR Path, UINT32 Options, UINT32 Access,
+                              UINT32 Attr, PSECURITY_DESCRIPTOR Sd, UINT64 Size,
+                              PVOID Ea, ULONG EaLength, PHANDLE Handle) {
+  if (wcsncmp(Path, L"\\\\?\\", 4) && wcsncmp(Path, L"\\\\.\\", 4))
+    return STATUS_OBJECT_PATH_SYNTAX_BAD;
+  SIZE_T NameChars = wcslen(Path);
+  if (NameChars > (USHRT_MAX / sizeof(WCHAR)) - 1)
+    return STATUS_NAME_TOO_LONG;
+  if (Size > MAXLONGLONG)
+    return STATUS_INVALID_PARAMETER;
+
+  /* NormalizeRootDir supplies an extended DOS/device prefix. Both
+     spellings map to the NT DOS-device namespace, including UNC paths. */
+  PWSTR NtPath = StrCat2(L"\\??\\", Path + 4);
+  if (!NtPath)
+    return STATUS_NO_MEMORY;
+  UNICODE_STRING Name;
+  Name.Length = (USHORT)(NameChars * sizeof(WCHAR));
+  Name.MaximumLength = Name.Length + sizeof(WCHAR);
+  Name.Buffer = NtPath;
+  OBJECT_ATTRIBUTES Obj;
+  InitializeObjectAttributes(&Obj, &Name, OBJ_CASE_INSENSITIVE, NULL, Sd);
+  IO_STATUS_BLOCK Io = {0};
+  LARGE_INTEGER Allocation;
+  Allocation.QuadPart = (LONGLONG)Size;
+  BOOLEAN IsDir = !!(Options & FILE_DIRECTORY_FILE);
+  ULONG CreateOptions = (IsDir ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE) |
+      (Options & (FILE_WRITE_THROUGH | FILE_NO_EA_KNOWLEDGE)) |
+      FILE_OPEN_REPARSE_POINT;
+  if (Access & SYNCHRONIZE)
+    CreateOptions |= FILE_SYNCHRONOUS_IO_NONALERT;
+  NTSTATUS R = g_NtCreate(Handle, Access, &Obj, &Io,
+                          !IsDir && Size ? &Allocation : NULL,
+                          Attr ? Attr : FILE_ATTRIBUTE_NORMAL, OVL_SHARE,
+                          FILE_CREATE, CreateOptions, Ea, EaLength);
+  free(NtPath);
+  return R;
+}
+
 /* 创建新文件或目录 */
-static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
+static NTSTATUS OvlCreateCore(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
                           UINT32 CreateOptions, UINT32 GrantedAccess,
                           UINT32 FileAttributes,
                           PSECURITY_DESCRIPTOR SecurityDescriptor,
-                          UINT64 AllocationSize, PVOID *PFileContext,
-                          FSP_FSCTL_FILE_INFO *FileInfo) {
+                          UINT64 AllocationSize, PVOID Ea, ULONG EaLength,
+                          PVOID *PFileContext, FSP_FSCTL_FILE_INFO *FileInfo) {
+  if (EaLength && !g_UpperHasEas)
+    return STATUS_EAS_NOT_SUPPORTED;
   PCWSTR Stream = StreamSuffix(FileName);
   if (Stream)
-    return OpenNamedStream(Fs, FileName, Stream, CreateOptions, GrantedAccess,
-                           TRUE, TRUE, AllocationSize, PFileContext, FileInfo);
+    return EaLength ? STATUS_EAS_NOT_SUPPORTED :
+        OpenNamedStream(Fs, FileName, Stream, CreateOptions, GrantedAccess,
+                        TRUE, TRUE, AllocationSize, PFileContext, FileInfo);
   if (ReservedMetadataPath(FileName))
     return STATUS_ACCESS_DENIED;
   PWSTR Upper = StrCat2(g_UpperRoot, FileName);
@@ -2635,15 +2685,22 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
     Flags |= FILE_FLAG_WRITE_THROUGH;
   if (!(GrantedAccess & SYNCHRONIZE))
     Flags |= FILE_FLAG_OVERLAPPED;
-  HANDLE h = CreateFileW(Upper, GrantedAccess, OVL_SHARE, &Sa, CREATE_NEW, Flags, 0);
-  if (h == INVALID_HANDLE_VALUE) {
-    R = W32Err(GetLastError());
+  HANDLE h = INVALID_HANDLE_VALUE;
+  if (EaLength)
+    R = CreateWithEas(Upper, CreateOptions, GrantedAccess, FileAttributes, SecurityDescriptor,
+                      AllocationSize, Ea, EaLength, &h);
+  else {
+    h = CreateFileW(Upper, GrantedAccess, OVL_SHARE, &Sa, CREATE_NEW, Flags, 0);
+    if (h == INVALID_HANDLE_VALUE)
+      R = W32Err(GetLastError());
+  }
+  if (!NT_SUCCESS(R)) {
     FreeDesc(d);
     return R;
   }
   d->Handle = h;
 
-  if (!IsDir && AllocationSize) {
+  if (!EaLength && !IsDir && AllocationSize) {
     FILE_ALLOCATION_INFO Info;
     Info.AllocationSize.QuadPart = (LONGLONG)AllocationSize;
     if (!SetFileInformationByHandle(h, FileAllocationInfo, &Info, sizeof Info))
@@ -2661,6 +2718,13 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   SetOpenedName(h, FileName, FileInfo);
   *PFileContext = d;
   return STATUS_SUCCESS;
+}
+
+static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName, UINT32 Options,
+                          UINT32 Access, UINT32 Attr, PSECURITY_DESCRIPTOR Sd,
+                          UINT64 Allocation, PVOID *Context,
+                          FSP_FSCTL_FILE_INFO *Info) {
+  return OvlCreateCore(Fs, FileName, Options, Access, Attr, Sd, Allocation, NULL, 0, Context, Info);
 }
 
 /* Preserve FILE_NO_EA_KNOWLEDGE for existing objects, before copy-up. */
@@ -3562,16 +3626,15 @@ static NTSTATUS OvlSetFileSize(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   return GetFileInfoFromHandle(Desc->Handle, FileInfo);
 }
 
-/* Do not silently discard caller-supplied EAs on create or overwrite. */
+/* Do not interpret an atomic reparse buffer as an EA list. */
 static NTSTATUS OvlCreateEx(FSP_FILE_SYSTEM *Fs, PWSTR Name, UINT32 Options,
                             UINT32 Access, UINT32 Attr, PSECURITY_DESCRIPTOR Sd,
                             UINT64 Allocation, PVOID Extra, ULONG Length,
                             BOOLEAN IsReparse, PVOID *Context,
                             FSP_FSCTL_FILE_INFO *Info) {
-  (void)Extra;
-  if (Length)
-    return IsReparse ? STATUS_NOT_SUPPORTED : STATUS_EAS_NOT_SUPPORTED;
-  return OvlCreate(Fs, Name, Options, Access, Attr, Sd, Allocation, Context, Info);
+  if (IsReparse && Length)
+    return STATUS_NOT_SUPPORTED;
+  return OvlCreateCore(Fs, Name, Options, Access, Attr, Sd, Allocation, Extra, Length, Context, Info);
 }
 
 static NTSTATUS OvlOverwriteEx(FSP_FILE_SYSTEM *Fs, PVOID FileContext, UINT32 Attr,

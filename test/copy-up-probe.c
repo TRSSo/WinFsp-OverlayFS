@@ -10,7 +10,28 @@ static BOOL SawMoveMarker;
 static PCWSTR SourceOpenPath, DestinationOpenPath;
 static BOOL DenySourceOpen;
 static const DWORD ProbeAccess = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-static BOOL FailFindNext;
+static BOOL FailFindNext, ProbeDelete;
+static PCWSTR UnreadableMarker;
+
+static HANDLE WINAPI TestFindFirstFileEx(PCWSTR Path, FINDEX_INFO_LEVELS Level, LPVOID Data,
+                                        FINDEX_SEARCH_OPS Search, LPVOID Filter, DWORD Flags) {
+  HANDLE H = FindFirstFileExW(Path, Level, Data, Search, Filter, Flags);
+  /* Directory order differs by backing FS. Simulate having scanned only ".". */
+  if (H != INVALID_HANDLE_VALUE && ProbeDelete && FailFindNext) {
+    WIN32_FIND_DATAW *Entry = Data;
+    Entry->cFileName[0] = L'.';
+    Entry->cFileName[1] = L'\0';
+  }
+  return H;
+}
+
+static DWORD WINAPI TestGetFileAttributes(PCWSTR Path) {
+  if (UnreadableMarker && !wcscmp(Path, UnreadableMarker)) {
+    SetLastError(ERROR_ACCESS_DENIED);
+    return INVALID_FILE_ATTRIBUTES;
+  }
+  return GetFileAttributesW(Path);
+}
 
 static BOOL WINAPI TestFindNextFile(HANDLE Find, LPWIN32_FIND_DATAW Data) {
   if (FailFindNext) {
@@ -65,7 +86,11 @@ static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
 #define MoveFileExW TestMoveFileEx
 #define CreateFileW TestCreateFile
 #define FindNextFileW TestFindNextFile
+#define FindFirstFileExW TestFindFirstFileEx
+#define GetFileAttributesW TestGetFileAttributes
 #include "../ovlfs.c"
+#undef GetFileAttributesW
+#undef FindFirstFileExW
 #undef FindNextFileW
 #undef CreateFileW
 #undef MoveFileExW
@@ -183,6 +208,47 @@ static int TestDirectoryReadFailure(BOOL Upper) {
   return 0;
 }
 
+static int TestDeleteScan(void) {
+  OVL_DESC Desc = {0};
+  Desc.RelName = L"\\delete-check";
+  Desc.UpperPath = StrCat2(g_UpperRoot, L"\\delete-upper-check");
+  Desc.LowerAttributes = GetLowerAttributes(Desc.RelName, &Desc.LowerPath);
+  Desc.IsDirectory = TRUE;
+  PWSTR Marker = WhiteoutPathOf(Desc.RelName);
+  PWSTR ChildMarker = WhiteoutPathOf(L"\\delete-check\\child.txt");
+  if (!Desc.UpperPath || !Desc.LowerPath || !Marker || !ChildMarker)
+    return 16;
+
+  ProbeDelete = TRUE;
+  for (int Upper = 0; Upper <= 1; ++Upper) {
+    Desc.UpperExists = Upper;
+    FailFindNext = TRUE;
+    NTSTATUS R = OvlCanDelete(NULL, &Desc, Desc.RelName);
+    if (R != W32Err(ERROR_READ_FAULT) || FailFindNext) {
+      fprintf(stderr, "Delete scan lost the backing error: upper=%d status=0x%08lX\n", Upper, (ULONG)R);
+      return 17;
+    }
+  }
+  Desc.UpperExists = FALSE;
+  FailFindNext = TRUE;
+  OvlCleanup(NULL, &Desc, Desc.RelName, FspCleanupDelete);
+  if (FailFindNext || GetFileAttributesW(Marker) != INVALID_FILE_ATTRIBUTES)
+    return 18;
+
+  UnreadableMarker = ChildMarker;
+  NTSTATUS R = OvlCanDelete(NULL, &Desc, Desc.RelName);
+  UnreadableMarker = NULL;
+  if (R != W32Err(ERROR_ACCESS_DENIED) ||
+      OvlCanDelete(NULL, &Desc, Desc.RelName) != STATUS_DIRECTORY_NOT_EMPTY)
+    return 19;
+
+  free(ChildMarker);
+  free(Marker);
+  free(Desc.UpperPath);
+  free(Desc.LowerPath);
+  return 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
   if (argc != 7 && argc != 5 && argc != 4 && argc != 3)
     return 2;
@@ -191,10 +257,15 @@ int wmain(int argc, wchar_t **argv) {
   if (!g_LowerRoot || !g_UpperRoot ||
       !QueryPersistentAcls(g_LowerRoot, &g_LowerHasAcls))
     return 3;
-  if (argc == 4 && !wcscmp(argv[3], L"enum")) {
-    int Result = TestDirectoryReadFailure(TRUE);
-    if (!Result)
-      Result = TestDirectoryReadFailure(FALSE);
+  if (argc == 4) {
+    int Result;
+    if (!wcscmp(argv[3], L"enum")) {
+      Result = TestDirectoryReadFailure(TRUE);
+      if (!Result)
+        Result = TestDirectoryReadFailure(FALSE);
+    } else {
+      Result = !wcscmp(argv[3], L"delete") ? TestDeleteScan() : 2;
+    }
     free(g_LowerRoot);
     free(g_UpperRoot);
     return Result;

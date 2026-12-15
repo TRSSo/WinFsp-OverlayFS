@@ -106,6 +106,14 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 & $copyProbe $Lower $Upper 'enum'
                 if ($LASTEXITCODE -ne 0) { throw "Injected directory-read failure failed its checks: $LASTEXITCODE" }
                 Write-Host "PASS directory read error and continuation retry / $Label"
+                $deleteUpper = Join-Path $Upper 'delete-upper-check'
+                $null = [IO.Directory]::CreateDirectory($deleteUpper)
+                [IO.File]::WriteAllText((Join-Path $deleteUpper 'child.txt'), 'upper child')
+                & $copyProbe $Lower $Upper 'delete'
+                if ($LASTEXITCODE -ne 0) { throw "Injected delete-scan failure failed its checks: $LASTEXITCODE" }
+                Assert-Content $mount 'delete-upper-check\child.txt' 'upper child'
+                Assert-Content $mount 'delete-check\child.txt' 'lower child'
+                Write-Host "PASS delete scan preserves directory on backing errors / $Label"
             }
             if ($phase -eq 'remount') { Test-CopyStageRecovered $Upper $Label }
             if ($phase -in @('write', 'remount')) {
@@ -156,6 +164,8 @@ try {
     [IO.File]::WriteAllText((Join-Path $seed 'publish-src\folder\child.txt'), 'lower source')
     [IO.File]::WriteAllText((Join-Path $seed 'rollback-file.txt'), 'lower rollback file')
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'rename-handle-src'))
+    $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'delete-check'))
+    [IO.File]::WriteAllText((Join-Path $seed 'delete-check\child.txt'), 'lower child')
     $data = [byte[]]::new(1MB + 17)
     $data[0] = 37
     $data[$data.Length - 1] = 99

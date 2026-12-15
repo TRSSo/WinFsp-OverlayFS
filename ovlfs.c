@@ -446,11 +446,6 @@ static NTSTATUS QueryWhiteout(PCWSTR Rel, BOOLEAN *Hidden) {
   return MissingPath(Error) ? STATUS_SUCCESS : W32Err(Error);
 }
 
-static BOOLEAN WhiteoutExistsAt(PCWSTR Rel) {
-  BOOLEAN Hidden;
-  return NT_SUCCESS(QueryWhiteout(Rel, &Hidden)) && Hidden;
-}
-
 /* A directory recreated in upper keeps its entry's whiteout. Upper
    names still win, but no backing lower entry below it is visible. */
 static NTSTATUS QueryLowerHidden(PCWSTR Rel, BOOLEAN IncludeLeaf, BOOLEAN *Hidden) {
@@ -1399,7 +1394,10 @@ static NTSTATUS OvlCanDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
         FindClose(F);
         return STATUS_DIRECTORY_NOT_EMPTY;
       } while (FindNextFileW(F, &Fd));
+      DWORD Error = GetLastError();
       FindClose(F);
+      if (Error != ERROR_NO_MORE_FILES)
+        return W32Err(Error);
     }
   }
 
@@ -1427,14 +1425,22 @@ static NTSTATUS OvlCanDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
           FindClose(F);
           return STATUS_NO_MEMORY;
         }
-        BOOLEAN Hidden = WhiteoutExistsAt(ChildRel);
+        BOOLEAN Hidden;
+        NTSTATUS R = QueryWhiteout(ChildRel, &Hidden);
         free(ChildRel);
+        if (!NT_SUCCESS(R)) {
+          FindClose(F);
+          return R;
+        }
         if (!Hidden) {
           FindClose(F);
           return STATUS_DIRECTORY_NOT_EMPTY;
         }
       } while (FindNextFileW(F, &Fd));
+      DWORD Error = GetLastError();
       FindClose(F);
+      if (Error != ERROR_NO_MORE_FILES)
+        return W32Err(Error);
     }
   }
 

@@ -240,6 +240,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-LowerLinkMove $mount $Lower $Upper $copyProbe $phase
                 Test-VolumeAbsoluteLinks $mount $Lower $copyProbe $phase
                 Test-OpaqueReparseData $mount (Join-Path $root "$Label-host-targets") $Upper $copyProbe $phase
+                Test-MountedStreams $mount $Lower $Upper $Label $phase
                 if ($Label -eq 'ntfs-ntfs') {
                     Test-StreamCopyUp $mount $Lower $Upper $copyProbe $phase
                 }
@@ -301,6 +302,7 @@ try {
     $fs = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($seed)).DriveFormat
     if ($fs -ne 'NTFS') { throw "Expected NTFS runner backing volume, got $fs" }
     [IO.File]::WriteAllText((Join-Path $seed 'config.txt'), 'seed')
+    [IO.File]::WriteAllText((Join-Path $seed 'ads-live.txt'), 'ADS host main data')
     [IO.File]::WriteAllText((Join-Path $seed 'rooted-target.txt'), 'rooted lower target')
     $copyTimeSeed = Join-Path $seed 'copy-source-time.txt'
     [IO.File]::WriteAllText($copyTimeSeed, 'copy-up metadata')
@@ -383,6 +385,9 @@ try {
     $ntfsLower = Join-Path $root 'ntfs-lower'
     Copy-Item -LiteralPath $seed -Destination $ntfsLower -Recurse
     New-RelativeLinkFixture $ntfsLower
+    $adsDeleteLower = Join-Path $ntfsLower 'ads-delete-lower.txt'
+    [IO.File]::WriteAllText($adsDeleteLower, 'lower base')
+    Set-Content -LiteralPath $adsDeleteLower -Stream Old -NoNewline -Value 'lower stream'
     $streamFixture = Join-Path $ntfsLower 'stream-copy-probe.bin'
     [IO.File]::WriteAllText($streamFixture, 'base before copy')
     Set-Content -LiteralPath $streamFixture -Stream Zone.Identifier -NoNewline -Value '[ZoneTransfer] ZoneId=3'

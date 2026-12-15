@@ -371,6 +371,49 @@ function Test-CopyStageRecovered([string] $Upper, [string] $Label) {
 }
 
 
+function Test-MountedStreams([string] $Mount, [string] $Lower, [string] $Upper,
+                              [string] $Label, [string] $Phase) {
+    $name = 'ads-live.txt'
+    $path = Join-Path $Mount $name
+    $moved = Join-Path $Mount 'ads-live-moved.txt'
+    if ($Phase -eq 'write') {
+        if ($Label -eq 'ntfs-ntfs') {
+            $source = Join-Path $Mount 'ads-delete-lower.txt'
+            if ((Get-Content -LiteralPath $source -Stream Old -Raw) -ne 'lower stream') {
+                throw 'Could not read the lower ADS through the overlay'
+            }
+            $upperSource = Join-Path $Upper 'ads-delete-lower.txt'
+            if ([IO.File]::Exists($upperSource)) { throw 'Reading a stream caused copy-up' }
+            Remove-Item -LiteralPath $source -Stream Old
+            if ((Get-Item -LiteralPath $source -Stream *).Stream -contains 'Old') {
+                throw 'Deleted lower stream reappeared'
+            }
+            Assert-Content $Mount 'ads-delete-lower.txt' 'lower base'
+            if ((Get-Content -LiteralPath (Join-Path $Lower 'ads-delete-lower.txt') -Stream Old -Raw) -ne 'lower stream') {
+                throw 'Deleting a merged stream changed the lower stream'
+            }
+        }
+        Set-Content -LiteralPath $path -Stream 'KeepData' -Value 'new data' -NoNewline
+        Set-Content -LiteralPath $path -Stream 'DeleteMe' -Value 'extra' -NoNewline
+        if ((Get-Content -LiteralPath $path -Stream KeepData -Raw) -ne 'new data') {
+            throw 'Could not read the ADS just created'
+        }
+        Set-Content -LiteralPath $path -Stream 'KeepData' -Value 'overwritten' -NoNewline
+        Remove-Item -LiteralPath $path -Stream DeleteMe
+        Assert-Content $Mount $name 'ADS host main data'
+        [IO.File]::Move($path, $moved)
+    }
+    $streams = @(Get-Item -LiteralPath $moved -Stream *)
+    if ($streams.Stream -notcontains 'KeepData' -or $streams.Stream -contains 'DeleteMe' -or
+        (Get-Content -LiteralPath $moved -Stream KeepData -Raw) -ne 'overwritten') {
+        throw 'ADS listing, removal or rename did not preserve the expected state'
+    }
+    Assert-Content $Mount 'ads-live-moved.txt' 'ADS host main data'
+    Assert-Content $Lower $name 'ADS host main data'
+    if ([IO.File]::Exists($path)) { throw 'ADS host rename exposed the old lower path' }
+    Write-Host "PASS mounted file ADS / $Label / $Phase"
+}
+
 function Assert-BackingStreams([string] $Root) {
     $path = Join-Path $Root 'stream-copy-probe.bin'
     $mark = Get-Content -LiteralPath $path -Stream Zone.Identifier -Raw

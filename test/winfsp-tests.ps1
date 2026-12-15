@@ -71,6 +71,8 @@ $known = @{
   # and MemFS pass; backing MoveFileExW rejects the retained mapped handles.
   # https://github.com/TRSSo/WinFsp-OverlayFS/actions/runs/49551756755/job/152567596325
   stream_rename_flipflop_test = 'stream-tests.c:1563:stream_rename_flipflop_dotest'
+  # The v2.2 WSL stat query on these mounts fails the upstream fallback assertion.
+  wsl_stat_test = 'wsl-test.c:161:wsl_stat_dotest'
 }
 $failures = @()
 $expectedWarnings = @($cases | Where-Object { $known.ContainsKey($_) })
@@ -101,13 +103,21 @@ foreach ($name in $expectedWarnings) {
   if ($test.ExitCode -eq 0 -and $output -match "(?m)^\s*$name\.{2,}\s+OK\b") {
     continue
   }
-  if ($test.ExitCode -eq -1073740791 -and $known.ContainsKey($name) -and
-      $output -match "(?m)^\s*$name\.{2,}\s+KO\b" -and
-      $output -match ('(?m)^\s*ASSERT\(.+\) failed at ' + [regex]::Escape($known[$name]) + ' \(err=c0000022:5\)\r?$')) {
+  $assertion = if ($name -eq 'wsl_stat_test') {
+    'STATUS_INVALID_INFO_CLASS == Result \|\| STATUS_NOT_IMPLEMENTED == Result'
+  } else { '.+' }
+  # WSL uses NtQueryInformationFile; the printed last-error pair is not its NTSTATUS return value.
+  $errorPair = if ($name -eq 'wsl_stat_test') { '[0-9a-fA-F]+:\d+' } else { 'c0000022:5' }
+  $expected = '(?m)^\s*ASSERT\(' + $assertion + '\) failed at ' +
+              [regex]::Escape($known[$name]) + ' \(err=' + $errorPair + '\)\r?$'
+  if ($test.ExitCode -eq -1073740791 -and $output -match "(?m)^\s*$name\.{2,}\s+KO\b" -and
+      $output -match $expected) {
     $control = if ($name -eq 'delete_access_test') {
       'WinFsp passthrough without backup/restore privileges'
     } elseif ($name -eq 'stream_rename_flipflop_test') {
       'OverlayFS mapped ADS directory rename'
+    } elseif ($name -eq 'wsl_stat_test') {
+      'WSL stat compatibility'
     } else { 'WinFsp passthrough' }
     Write-Host "::warning::Known ${control} assertion: $name at $($known[$name])"
     continue

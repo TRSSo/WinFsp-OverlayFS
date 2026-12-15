@@ -117,6 +117,13 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 & $copyProbe $Lower $Upper 'allocation'
                 if ($LASTEXITCODE -ne 0) { throw "Allocation cleanup failed its checks: $LASTEXITCODE" }
                 Write-Host "PASS last-handle allocation cleanup / $Label"
+                $lookupUpper = Join-Path $Upper 'lookup-check'
+                $null = [IO.Directory]::CreateDirectory($lookupUpper)
+                [IO.File]::WriteAllText((Join-Path $lookupUpper 'shared.txt'), 'upper data')
+                & $copyProbe $Lower $Upper 'lookup'
+                if ($LASTEXITCODE -ne 0) { throw "Injected named lookup failed its checks: $LASTEXITCODE" }
+                Assert-Content $mount 'lookup-check\shared.txt' 'upper data'
+                Write-Host "PASS named lookup falls back only on missing paths / $Label"
             }
             if ($phase -eq 'remount') { Test-CopyStageRecovered $Upper $Label }
             if ($phase -in @('write', 'remount')) {
@@ -169,6 +176,8 @@ try {
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'rename-handle-src'))
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'delete-check'))
     [IO.File]::WriteAllText((Join-Path $seed 'delete-check\child.txt'), 'lower child')
+    $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'lookup-check'))
+    [IO.File]::WriteAllText((Join-Path $seed 'lookup-check\shared.txt'), 'lower')
     $data = [byte[]]::new(1MB + 17)
     $data[0] = 37
     $data[$data.Length - 1] = 99

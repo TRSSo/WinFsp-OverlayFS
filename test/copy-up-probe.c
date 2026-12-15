@@ -11,10 +11,15 @@ static PCWSTR SourceOpenPath, DestinationOpenPath;
 static BOOL DenySourceOpen;
 static const DWORD ProbeAccess = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 static BOOL FailFindNext, ProbeDelete;
-static PCWSTR UnreadableMarker;
+static PCWSTR UnreadableMarker, LookupPath;
+static DWORD LookupError;
 
 static HANDLE WINAPI TestFindFirstFileEx(PCWSTR Path, FINDEX_INFO_LEVELS Level, LPVOID Data,
                                         FINDEX_SEARCH_OPS Search, LPVOID Filter, DWORD Flags) {
+  if (LookupPath && !wcscmp(Path, LookupPath)) {
+    SetLastError(LookupError);
+    return INVALID_HANDLE_VALUE;
+  }
   HANDLE H = FindFirstFileExW(Path, Level, Data, Search, Filter, Flags);
   /* Directory order differs by backing FS. Simulate having scanned only ".". */
   if (H != INVALID_HANDLE_VALUE && ProbeDelete && FailFindNext) {
@@ -305,6 +310,37 @@ static int TestAllocationCleanup(BOOL ReadOnly, BOOL Nonempty) {
   return Removed ? 0 : 33;
 }
 
+static int TestNamedLookup(void) {
+  OVL_DESC Parent = {0};
+  Parent.RelName = L"\\lookup-check";
+  PWSTR Upper = StrCat2(g_UpperRoot, L"\\lookup-check\\shared.txt");
+  if (!Upper)
+    return 20;
+  UINT64 Storage[(sizeof(FSP_FSCTL_DIR_INFO) + MAX_PATH * sizeof(WCHAR) + 7) / 8];
+  FSP_FSCTL_DIR_INFO *Info = (PVOID)Storage;
+  NTSTATUS R = OvlGetDirInfoByName(NULL, &Parent, L"shared.txt", Info);
+  if (!NT_SUCCESS(R) || Info->FileInfo.FileSize != 10)
+    return 21;
+
+  const DWORD Errors[] = {ERROR_ACCESS_DENIED, ERROR_READ_FAULT,
+                          ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+  LookupPath = Upper;
+  for (SIZE_T I = 0; I < ARRAYSIZE(Errors); ++I) {
+    LookupError = Errors[I];
+    R = OvlGetDirInfoByName(NULL, &Parent, L"shared.txt", Info);
+    if (MissingPath(LookupError) ? (!NT_SUCCESS(R) || Info->FileInfo.FileSize != 5)
+                                 : (R != W32Err(LookupError))) {
+      fprintf(stderr, "Unexpected named lookup: error=%lu status=0x%08lX\n",
+              LookupError, (ULONG)R);
+      return 22;
+    }
+  }
+  LookupPath = NULL;
+  free(Upper);
+  R = OvlGetDirInfoByName(NULL, &Parent, L"absent.txt", Info);
+  return R == STATUS_OBJECT_NAME_NOT_FOUND ? 0 : 23;
+}
+
 int wmain(int argc, wchar_t **argv) {
   if (argc != 7 && argc != 5 && argc != 4 && argc != 3)
     return 2;
@@ -319,14 +355,14 @@ int wmain(int argc, wchar_t **argv) {
       Result = TestDirectoryReadFailure(TRUE);
       if (!Result)
         Result = TestDirectoryReadFailure(FALSE);
+    } else if (!wcscmp(argv[3], L"allocation")) {
+      Result = TestAllocationCleanup(FALSE, FALSE);
+      if (!Result)
+        Result = TestAllocationCleanup(TRUE, TRUE);
+    } else if (!wcscmp(argv[3], L"lookup")) {
+      Result = TestNamedLookup();
     } else {
-      if (!wcscmp(argv[3], L"allocation")) {
-        Result = TestAllocationCleanup(FALSE, FALSE);
-        if (!Result)
-          Result = TestAllocationCleanup(TRUE, TRUE);
-      } else {
-        Result = !wcscmp(argv[3], L"delete") ? TestDeleteScan() : 2;
-      }
+      Result = !wcscmp(argv[3], L"delete") ? TestDeleteScan() : 2;
     }
     free(g_LowerRoot);
     free(g_UpperRoot);

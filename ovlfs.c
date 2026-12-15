@@ -2372,9 +2372,15 @@ static NTSTATUS OvlGetDirInfoByName(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   /* The fast path uses the long name and attributes, not the DOS alias. */
   HANDLE F = FindFirstFileExW(Upper, FindExInfoBasic, &Fd,
                              FindExSearchNameMatch, NULL, 0);
+  DWORD Error = F == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
   free(Upper);
 
   if (F == INVALID_HANDLE_VALUE) {
+    /* Only a missing upper entry can fall through to lower. */
+    if (!MissingPath(Error)) {
+      free(ChildRel);
+      return W32Err(Error);
+    }
     BOOLEAN Hidden;
     NTSTATUS R = QueryLowerHidden(ChildRel, TRUE, &Hidden);
     if (!NT_SUCCESS(R) || Hidden) {
@@ -2389,15 +2395,13 @@ static NTSTATUS OvlGetDirInfoByName(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     }
     F = FindFirstFileExW(Lower, FindExInfoBasic, &Fd,
                          FindExSearchNameMatch, NULL, 0);
-    DWORD Error = F == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    Error = F == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
     free(Lower);
 
     if (F == INVALID_HANDLE_VALUE) {
       free(ChildRel);
       /* The merged parent exists even if this layer has no parent directory. */
-      if (Error == ERROR_PATH_NOT_FOUND || Error == ERROR_FILE_NOT_FOUND)
-        return STATUS_OBJECT_NAME_NOT_FOUND;
-      return W32Err(Error);
+      return MissingPath(Error) ? STATUS_OBJECT_NAME_NOT_FOUND : W32Err(Error);
     }
   }
   free(ChildRel);

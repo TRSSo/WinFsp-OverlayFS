@@ -150,6 +150,7 @@ try {
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'publish-src\folder'))
     [IO.File]::WriteAllText((Join-Path $seed 'publish-src\folder\child.txt'), 'lower source')
     [IO.File]::WriteAllText((Join-Path $seed 'rollback-file.txt'), 'lower rollback file')
+    $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'rename-handle-src'))
     $data = [byte[]]::new(1MB + 17)
     $data[0] = 37
     $data[$data.Length - 1] = 99

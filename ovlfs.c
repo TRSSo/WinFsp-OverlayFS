@@ -2131,7 +2131,6 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     return STATUS_NO_MEMORY;
   }
 
-  BOOLEAN HandleIsUpper = Desc->UpperExists;
   /* 先把 Lower 中混合的文件全部递归 Copy-Up 到 Upper，避免 Rename 时丢失 */
   if (Desc->LowerAttributes != INVALID_FILE_ATTRIBUTES &&
       (!Desc->UpperExists || (!CaseOnly && Desc->IsDirectory && HasLowerDirectory(Desc)))) {
@@ -2141,16 +2140,21 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
       free(RelName);
       return R;
     }
-    if (CaseOnly)
-      HandleIsUpper = TRUE;
-    Desc->UpperExists = TRUE;
+  }
+
+  /* Acquire the replacement handle before the name or whiteout is published. */
+  HANDLE UpperHandle = INVALID_HANDLE_VALUE;
+  if (!Desc->UpperExists) {
+    UpperHandle = OpenUnderlying(Desc->UpperPath, Desc->IsDirectory, Desc->GrantedAccess, 0);
+    if (UpperHandle == INVALID_HANDLE_VALUE)
+      R = W32Err(GetLastError());
   }
 
   /* The fully prepared upper source still wins while its marker is created.
      A failed native move must discard only the marker created by this move. */
   HANDLE SourceMarker = NULL;
   BOOLEAN HideSource = Desc->LowerAttributes != INVALID_FILE_ATTRIBUTES && !CaseOnly;
-  if (HideSource)
+  if (NT_SUCCESS(R) && HideSource)
     R = PrepareWhiteout(Desc->RelName, &SourceMarker);
   if (NT_SUCCESS(R)) {
     if (CaseOnly) {
@@ -2170,9 +2174,17 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     CloseHandle(SourceMarker);
   }
   if (!NT_SUCCESS(R)) {
+    if (UpperHandle != INVALID_HANDLE_VALUE)
+      CloseHandle(UpperHandle);
     free(NewUpper);
     free(RelName);
     return R;
+  }
+
+  if (UpperHandle != INVALID_HANDLE_VALUE) {
+    CloseHandle(Desc->Handle);
+    Desc->Handle = UpperHandle;
+    Desc->UpperExists = TRUE;
   }
 
   if (HideSource)
@@ -2193,13 +2205,6 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   if (Desc->IsDirectory && !CaseOnly && HasLowerDirectory(Desc))
     CreateWhiteoutsRecursive(Desc->RelName, Desc->UpperPath, Desc->LowerPath);
 
-  if (!HandleIsUpper) {
-    HANDLE H = OpenUnderlying(NewUpper, Desc->IsDirectory, Desc->GrantedAccess, 0);
-    if (H == INVALID_HANDLE_VALUE)
-      return W32Err(GetLastError());
-    CloseHandle(Desc->Handle);
-    Desc->Handle = H;
-  }
   return STATUS_SUCCESS;
 }
 

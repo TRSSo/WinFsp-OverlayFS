@@ -1400,11 +1400,27 @@ static NTSTATUS OvlSetVolumeLabel(FSP_FILE_SYSTEM *Fs, PWSTR VolumeLabel,
 }
 
 /* 判断文件或目录是否可以被删除（目录需检查合并视图是否为空） */
-static NTSTATUS OvlCanDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
-                             PCWSTR FileName) {
-  (void)Fs;
-  (void)FileName;
-  OVL_DESC *Desc = FileContext;
+/* A cached absence can also mean an earlier lower attribute query failed.
+   Resolve it before deleting an upper entry that may still hide lower data. */
+static NTSTATUS ResolveDeleteLower(OVL_DESC *View, PWSTR *Temporary) {
+  *Temporary = NULL;
+  if (!View->UpperExists || View->LowerAttributes != INVALID_FILE_ATTRIBUTES)
+    return STATUS_SUCCESS;
+
+  BOOLEAN Hidden;
+  NTSTATUS R = QueryLowerHidden(View->RelName, TRUE, &Hidden);
+  if (!NT_SUCCESS(R) || Hidden)
+    return R;
+  *Temporary = StrCat2(g_LowerRoot, View->RelName);
+  if (!*Temporary)
+    return STATUS_NO_MEMORY;
+  R = QueryPathAttributes(*Temporary, &View->LowerAttributes);
+  if (NT_SUCCESS(R) && View->LowerAttributes != INVALID_FILE_ATTRIBUTES)
+    View->LowerPath = *Temporary;
+  return R;
+}
+
+static NTSTATUS CheckDelete(const OVL_DESC *Desc) {
 
   if (!Desc->IsDirectory || Desc->IsLink)
     return STATUS_SUCCESS;
@@ -1484,6 +1500,18 @@ static NTSTATUS OvlCanDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   }
 
   return STATUS_SUCCESS;
+}
+
+static NTSTATUS OvlCanDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName) {
+  (void)Fs;
+  (void)FileName;
+  OVL_DESC View = *(OVL_DESC *)FileContext;
+  PWSTR Temporary;
+  NTSTATUS R = ResolveDeleteLower(&View, &Temporary);
+  if (NT_SUCCESS(R))
+    R = CheckDelete(&View);
+  free(Temporary);
+  return R;
 }
 
 /* Read attributes from the same handle; a pathname attribute lookup can
@@ -1943,18 +1971,8 @@ static VOID TrimUpperAllocation(OVL_DESC *Desc) {
     CloseHandle(H);
 }
 
-/* 清理文件上下文 (处理删除操作、whiteout 创建及底层 NTFS 维护) */
-static VOID OvlCleanup(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName,
-                       ULONG Flags) {
-  OVL_DESC *Desc = FileContext;
-  if (!(Flags & FspCleanupDelete)) {
-    if (Flags & FspCleanupSetAllocationSize)
-      TrimUpperAllocation(Desc);
-    return; /* 时间/归档位等由底层 NTFS 自行维护 */
-  }
-
-  /* DELETE_ON_CLOSE may reach Cleanup without passing through CanDelete. */
-  if (!NT_SUCCESS(OvlCanDelete(Fs, FileContext, FileName)))
+static VOID DeleteEntry(const OVL_DESC *Desc) {
+  if (!NT_SUCCESS(CheckDelete(Desc)))
     return;
   if (!Desc->UpperExists) {
     if (Desc->LowerAttributes != INVALID_FILE_ATTRIBUTES)
@@ -1977,6 +1995,26 @@ static VOID OvlCleanup(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName,
     Deleted = DeleteFileW(Desc->UpperPath);
   }
   FinishWhiteout(Marker, Deleted ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL);
+}
+
+/* 清理文件上下文 (处理删除操作、whiteout 创建及底层 NTFS 维护) */
+static VOID OvlCleanup(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName,
+                       ULONG Flags) {
+  (void)Fs;
+  (void)FileName;
+  OVL_DESC *Desc = FileContext;
+  if (!(Flags & FspCleanupDelete)) {
+    if (Flags & FspCleanupSetAllocationSize)
+      TrimUpperAllocation(Desc);
+    return;
+  }
+
+  /* DELETE_ON_CLOSE may reach Cleanup without passing through CanDelete. */
+  OVL_DESC View = *Desc;
+  PWSTR Temporary;
+  if (NT_SUCCESS(ResolveDeleteLower(&View, &Temporary)))
+    DeleteEntry(&View);
+  free(Temporary);
 }
 
 /* 关闭文件并释放描述符资源 */

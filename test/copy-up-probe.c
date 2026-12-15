@@ -575,6 +575,47 @@ static int TestStagedDirectoryDelete(void) {
   return 0;
 }
 
+static int TestDeleteUnknownLower(BOOL Directory) {
+  static WCHAR FileName[] = L"\\delete-uncertain.txt";
+  static WCHAR DirName[] = L"\\delete-uncertain-dir";
+  PWSTR Name = Directory ? DirName : FileName;
+  PWSTR Lower = StrCat2(g_LowerRoot, Name);
+  PWSTR Upper = StrCat2(g_UpperRoot, Name);
+  if (!Lower || !Upper)
+    return 51;
+  FSP_FSCTL_OPEN_FILE_INFO Info = {0};
+  PVOID Context = NULL;
+  UnreadableAttributes = Lower;
+  NTSTATUS R = OvlOpen(NULL, Name, Directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE,
+                       ProbeAccess, &Context, &Info.FileInfo);
+  if (!NT_SUCCESS(R) || !Context)
+    return 52;
+
+  NTSTATUS Check = OvlCanDelete(NULL, Context, Name);
+  OvlCleanup(NULL, Context, Name, FspCleanupDelete);
+  UnreadableAttributes = NULL;
+  if (GetFileAttributesW(Upper) == INVALID_FILE_ATTRIBUTES || Check != W32Err(ERROR_ACCESS_DENIED)) {
+    fprintf(stderr, "Delete did not preserve indeterminate lower state: directory=%d status=0x%08lX\n",
+            Directory, (ULONG)Check);
+    return 53;
+  }
+
+  Check = OvlCanDelete(NULL, Context, Name);
+  if (Check != (Directory ? STATUS_DIRECTORY_NOT_EMPTY : STATUS_SUCCESS))
+    return 54;
+  OvlCleanup(NULL, Context, Name, FspCleanupDelete);
+  OvlClose(NULL, Context);
+  BOOLEAN Hidden;
+  if ((GetFileAttributesW(Upper) != INVALID_FILE_ATTRIBUTES) != Directory ||
+      GetFileAttributesW(Lower) == INVALID_FILE_ATTRIBUTES ||
+      !NT_SUCCESS(QueryWhiteout(Name, &Hidden)) || Hidden != !Directory)
+    return 55;
+
+  free(Upper);
+  free(Lower);
+  return 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
   if (argc != 7 && argc != 5 && argc != 4 && argc != 3)
     return 2;
@@ -611,6 +652,10 @@ int wmain(int argc, wchar_t **argv) {
         Result = TestDeletePublication(TRUE, TRUE);
     } else if (!wcscmp(argv[3], L"delete-staged")) {
       Result = TestStagedDirectoryDelete();
+    } else if (!wcscmp(argv[3], L"delete-unknown")) {
+      Result = TestDeleteUnknownLower(FALSE);
+      if (!Result)
+        Result = TestDeleteUnknownLower(TRUE);
     } else {
       Result = !wcscmp(argv[3], L"delete") ? TestDeleteScan() : 2;
     }

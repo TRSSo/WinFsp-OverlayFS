@@ -596,3 +596,58 @@ function Test-MergedDirectoryMove([string] $Mount, [string] $Upper, [string] $Lo
     }
     Write-Host "PASS merged directory move / $Phase / source hidden and destination complete"
 }
+
+
+function Test-RenamePublication([string] $Mount, [string] $Upper, [string] $Lower,
+                                [string] $Probe, [string] $Phase) {
+    $source = Join-Path $Mount 'publish-src\folder'
+    $target = Join-Path $Mount 'published-folder'
+    $metadata = ([string][char]0xF03A) + 'whiteout' + [char]0xF02E
+    if ($Phase -eq 'write') {
+        $parent = Join-Path $Upper 'publish-src'
+        $null = [IO.Directory]::CreateDirectory($parent)
+        $blocker = Join-Path $parent $metadata
+        [IO.File]::WriteAllText($blocker, 'not a marker directory')
+        try {
+            $denied = $false
+            try { [IO.Directory]::Move($source, $target) }
+            catch {
+                $e = $_.Exception.GetBaseException()
+                if ($e -isnot [IO.IOException] -and $e -isnot [UnauthorizedAccessException]) { throw }
+                $denied = $true
+            }
+            if (!$denied -or [IO.Directory]::Exists($target)) {
+                throw 'The destination was published despite failure to prepare the source whiteout'
+            }
+            Assert-Content $source 'child.txt' 'lower source'
+        } finally {
+            [IO.File]::Delete($blocker)
+        }
+        [IO.Directory]::Move($source, $target)
+
+        $name = 'rollback-file.txt'
+        [IO.File]::WriteAllText((Join-Path $Upper $name), 'upper rollback file')
+        $markerDir = Join-Path $Upper $metadata
+        $null = [IO.Directory]::CreateDirectory($markerDir)
+        $marker = Join-Path $markerDir $name
+        foreach ($existing in @($false, $true)) {
+            if ($existing) { [IO.File]::WriteAllBytes($marker, [byte[]]::new(0)) }
+            & $Probe $Lower $Upper $name 'rename-must-fail.txt'
+            if ($LASTEXITCODE -ne 0) { throw "Injected native move failed its checks: $LASTEXITCODE" }
+            if ([IO.File]::Exists($marker) -ne $existing -or
+                [IO.File]::Exists((Join-Path $Mount 'rename-must-fail.txt'))) {
+                throw 'Failed native move did not roll back only its new whiteout'
+            }
+            Assert-Content $Mount $name 'upper rollback file'
+        }
+        [IO.File]::Delete($marker)
+        Write-Host 'PASS failed native moves remove only newly created markers'
+    }
+    if ([IO.Directory]::Exists($source) -or
+        ![IO.File]::Exists([IO.Path]::Combine($Upper, 'publish-src', $metadata, 'folder'))) {
+        throw 'A successful move did not keep the old lower directory hidden'
+    }
+    Assert-Content $target 'child.txt' 'lower source'
+    Assert-Content $Lower 'publish-src\folder\child.txt' 'lower source'
+    Write-Host "PASS rename publication / $Phase / source whiteout required"
+}

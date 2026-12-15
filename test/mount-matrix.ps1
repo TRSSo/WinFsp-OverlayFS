@@ -110,6 +110,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-DirectoryOverLowerFile $mount $Upper $Lower $phase
                 Test-TypeReplacement $mount $Upper $Lower $phase
                 Test-MergedDirectoryMove $mount $Upper $Lower $phase
+                Test-RenamePublication $mount $Upper $Lower $copyProbe $phase
                 $mode = if ($drive) { 'Drive' } else { 'Directory' }
                 Write-Host "=== Official WinFsp suite: $Label / $mode ==="
                 $work = Join-Path $root "$Label-$mode"
@@ -146,6 +147,9 @@ try {
     [IO.File]::WriteAllText((Join-Path $seed 'move-source\sub\hidden.txt'), 'lower hidden')
     [IO.File]::WriteAllText((Join-Path $seed 'move-source\root.txt'), 'lower carry over')
     [IO.File]::WriteAllText((Join-Path $seed 'move-dest\replaced\old.txt'), 'old destination')
+    $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'publish-src\folder'))
+    [IO.File]::WriteAllText((Join-Path $seed 'publish-src\folder\child.txt'), 'lower source')
+    [IO.File]::WriteAllText((Join-Path $seed 'rollback-file.txt'), 'lower rollback file')
     $data = [byte[]]::new(1MB + 17)
     $data[0] = 37
     $data[$data.Length - 1] = 99

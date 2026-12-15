@@ -1079,7 +1079,9 @@ static NTSTATUS EnsureUpperWritable(OVL_DESC *Desc) {
 /* ------------------------------------------------------------------ */
 
 /* 创建 whiteout 文件以在 upper 层隐藏 lower 层的同名条目 */
-static NTSTATUS MakeWhiteout(PCWSTR Rel) {
+static NTSTATUS PrepareWhiteout(PCWSTR Rel, HANDLE *Created) {
+  if (Created)
+    *Created = NULL;
   NTSTATUS R = EnsureUpperParents(Rel);
   if (!NT_SUCCESS(R))
     return R;
@@ -1100,13 +1102,29 @@ static NTSTATUS MakeWhiteout(PCWSTR Rel) {
     }
     *End = L'\\';
   }
-  HANDLE H = CreateFileW(Path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE,
-                         NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN, NULL);
+  /* CREATE_NEW distinguishes a marker we own from an existing opaque marker. */
+  HANDLE H = CreateFileW(Path, GENERIC_WRITE | (Created ? DELETE : 0),
+                         Created ? FILE_SHARE_READ : FILE_SHARE_READ | FILE_SHARE_DELETE,
+                         NULL, CREATE_NEW, FILE_ATTRIBUTE_HIDDEN, NULL);
   DWORD Error = H == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+  if (Error == ERROR_FILE_EXISTS || Error == ERROR_ALREADY_EXISTS) {
+    DWORD Attr = GetFileAttributesW(Path);
+    Error = Attr == INVALID_FILE_ATTRIBUTES ? GetLastError() :
+        (Attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ?
+            ERROR_INVALID_PARAMETER : ERROR_SUCCESS;
+  }
   free(Path);
-  if (H != INVALID_HANDLE_VALUE)
-    CloseHandle(H);
+  if (H != INVALID_HANDLE_VALUE) {
+    if (Created)
+      *Created = H;
+    else
+      CloseHandle(H);
+  }
   return W32Err(Error);
+}
+
+static NTSTATUS MakeWhiteout(PCWSTR Rel) {
+  return PrepareWhiteout(Rel, NULL);
 }
 
 typedef NTSTATUS (*MARKER_VISITOR)(PCWSTR Dir, PCWSTR Name, PVOID Context);
@@ -2128,12 +2146,28 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     Desc->UpperExists = TRUE;
   }
 
-  if (CaseOnly) {
-    R = RenameUpperHandle(Desc->Handle, NewUpper);
-  } else if (!MoveFileExW(Desc->UpperPath, NewUpper,
-                          (ReplaceIfExists ? MOVEFILE_REPLACE_EXISTING : 0) |
-                              MOVEFILE_WRITE_THROUGH)) {
-    R = W32Err(GetLastError());
+  /* The fully prepared upper source still wins while its marker is created.
+     A failed native move must discard only the marker created by this move. */
+  HANDLE SourceMarker = NULL;
+  BOOLEAN HideSource = Desc->LowerAttributes != INVALID_FILE_ATTRIBUTES && !CaseOnly;
+  if (HideSource)
+    R = PrepareWhiteout(Desc->RelName, &SourceMarker);
+  if (NT_SUCCESS(R)) {
+    if (CaseOnly) {
+      R = RenameUpperHandle(Desc->Handle, NewUpper);
+    } else if (!MoveFileExW(Desc->UpperPath, NewUpper,
+                            (ReplaceIfExists ? MOVEFILE_REPLACE_EXISTING : 0) |
+                                MOVEFILE_WRITE_THROUGH)) {
+      R = W32Err(GetLastError());
+    }
+  }
+  if (SourceMarker) {
+    if (!NT_SUCCESS(R)) {
+      FILE_DISPOSITION_INFO Disposition = {TRUE};
+      if (!SetFileInformationByHandle(SourceMarker, FileDispositionInfo, &Disposition, sizeof Disposition))
+        R = W32Err(GetLastError());
+    }
+    CloseHandle(SourceMarker);
   }
   if (!NT_SUCCESS(R)) {
     free(NewUpper);
@@ -2141,12 +2175,8 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     return R;
   }
 
-  if (Desc->LowerAttributes != INVALID_FILE_ATTRIBUTES && !CaseOnly) {
-    R = MakeWhiteout(Desc->RelName);
-    if (!NT_SUCCESS(R))
-      return R;
+  if (HideSource)
     PurgeWhiteoutsRecursive(NewUpper);
-  }
   if (!Desc->IsDirectory)
     RemoveWhiteout(NewFileName);
 

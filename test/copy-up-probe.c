@@ -15,6 +15,16 @@ static BOOL FailFindNext, ProbeDelete;
 static PCWSTR UnreadableAttributes, LookupPath;
 static DWORD LookupError;
 static HANDLE FailedAllocationHandle, FailedBasicInfoHandle;
+static PCWSTR FailedSetAttributesPath;
+
+/* Baseline used a path call and ignored its result. */
+static BOOL WINAPI TestSetFileAttributes(PCWSTR Path, DWORD Attributes) {
+  if (FailedSetAttributesPath && !wcscmp(Path, FailedSetAttributesPath)) {
+    SetLastError(ERROR_WRITE_FAULT);
+    return FALSE;
+  }
+  return SetFileAttributesW(Path, Attributes);
+}
 
 /* Cover the legacy timestamp-only call in the baseline as well. */
 static BOOL WINAPI TestSetFileTime(HANDLE File, const FILETIME *Created,
@@ -162,6 +172,7 @@ static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
 #define WriteFile TestWriteFile
 #define MoveFileExW TestMoveFileEx
 #define CreateFileW TestCreateFile
+#define SetFileAttributesW TestSetFileAttributes
 #define SetFileTime TestSetFileTime
 #define SetFileInformationByHandle TestSetFileInfo
 #define GetFileInformationByHandle TestGetFileInformation
@@ -181,6 +192,7 @@ static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
 #undef GetFileInformationByHandle
 #undef SetFileInformationByHandle
 #undef SetFileTime
+#undef SetFileAttributesW
 #undef CreateFileW
 #undef MoveFileExW
 #undef WriteFile
@@ -762,32 +774,45 @@ static int TestOverwriteAllocation(BOOL RealLimit) {
   Desc.UpperExists = TRUE;
   Desc.UpperPath = Path;
   Desc.Handle = Writer;
+  Desc.GrantedAccess = FILE_WRITE_ATTRIBUTES;
   FSP_FSCTL_FILE_INFO Info;
+  if (!SetFileAttributesW(Path, FILE_ATTRIBUTE_SYSTEM))
+    return 66;
 
-  if (!RealLimit)
-    FailedAllocationHandle = Writer;
-  NTSTATUS R = OvlOverwrite(NULL, &Desc, 0, FALSE,
-                            RealLimit ? 268435456ull + 4096 : 65536, &Info);
-  FailedAllocationHandle = NULL;
-  LARGE_INTEGER Zero = {0};
-  char Buffer[sizeof Payload];
-  FILE_STANDARD_INFO State;
-  if (R != STATUS_DISK_FULL ||
-      !GetFileInformationByHandleEx(Writer, FileStandardInfo, &State, sizeof State) ||
-      State.EndOfFile.QuadPart != sizeof Payload ||
-      !SetFilePointerEx(Writer, Zero, NULL, FILE_BEGIN) ||
-      !ReadFile(Writer, Buffer, sizeof Buffer, &Count, NULL) || Count != sizeof Buffer ||
-      memcmp(Buffer, Payload, sizeof Buffer)) {
-    fprintf(stderr, "Failed allocation did not preserve the overwritten file: status=0x%08lX\n", (ULONG)R);
-    return 67;
+  for (int Phase = RealLimit ? 1 : 0; Phase < 2; ++Phase) {
+    FailedSetAttributesPath = Phase == 0 ? Path : NULL;
+    FailedBasicInfoHandle = Phase == 0 ? Writer : NULL;
+    FailedAllocationHandle = Phase == 1 && !RealLimit ? Writer : NULL;
+    NTSTATUS R = OvlOverwrite(NULL, &Desc, FILE_ATTRIBUTE_HIDDEN, FALSE,
+                              RealLimit ? 268435456ull + 4096 : 65536, &Info);
+    FailedSetAttributesPath = NULL;
+    FailedBasicInfoHandle = FailedAllocationHandle = NULL;
+    LARGE_INTEGER Zero = {0};
+    char Buffer[sizeof Payload];
+    if (R != (Phase == 0 ? W32Err(ERROR_WRITE_FAULT) : STATUS_DISK_FULL) ||
+        !NT_SUCCESS(OvlGetFileInfo(NULL, &Desc, &Info)) ||
+        Info.FileSize != sizeof Payload ||
+        (Info.FileAttributes & (FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_HIDDEN)) != FILE_ATTRIBUTE_SYSTEM ||
+        !SetFilePointerEx(Writer, Zero, NULL, FILE_BEGIN) ||
+        !ReadFile(Writer, Buffer, sizeof Buffer, &Count, NULL) || Count != sizeof Buffer ||
+        memcmp(Buffer, Payload, sizeof Buffer)) {
+      fprintf(stderr, "Failed overwrite did not preserve data and attributes: phase=%d status=0x%08lX\n",
+              Phase, (ULONG)R);
+      return 67;
+    }
   }
 
-  R = OvlOverwrite(NULL, &Desc, 0, FALSE, 65536, &Info);
-  if (!NT_SUCCESS(R) || Info.FileSize != 0 || Info.AllocationSize < 65536) {
+  NTSTATUS R = OvlOverwrite(NULL, &Desc, FILE_ATTRIBUTE_HIDDEN, FALSE, 65536, &Info);
+  if (!NT_SUCCESS(R) || Info.FileSize != 0 || Info.AllocationSize < 65536 ||
+      (Info.FileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) !=
+          (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) {
     fprintf(stderr, "Overwrite retry lost its reservation: status=0x%08lX size=%llu allocation=%llu\n",
             (ULONG)R, Info.FileSize, Info.AllocationSize);
     return 68;
   }
+  R = OvlOverwrite(NULL, &Desc, 0, TRUE, 0, &Info);
+  if (!NT_SUCCESS(R) || (Info.FileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)))
+    return 68;
   CloseHandle(Writer);
   BOOL Removed = DeleteFileW(Path);
   free(Path);

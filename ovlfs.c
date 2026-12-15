@@ -1904,30 +1904,65 @@ static NTSTATUS OvlOverwrite(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   R = EnsureUpperWritable(Desc);
   if (!NT_SUCCESS(R))
     return R;
-  /* Ask the backing filesystem to adjust allocation before clearing EOF.
-     A failed reservation must not erase the old contents. */
+  HANDLE AttrHandle = Desc->Handle;
+  FILE_ATTRIBUTE_TAG_INFO Previous;
+  BOOLEAN ChangedAttributes = FALSE;
+  if (ReplaceFileAttributes || FileAttributes) {
+    if (!GetFileInformationByHandleEx(Desc->Handle, FileAttributeTagInfo,
+                                      &Previous, sizeof Previous))
+      return W32Err(GetLastError());
+    DWORD Attributes = ReplaceFileAttributes ? FileAttributes
+                                             : (Previous.FileAttributes | FileAttributes);
+    Attributes &= ~FILE_ATTRIBUTE_NORMAL;
+    if (!Attributes)
+      Attributes = FILE_ATTRIBUTE_NORMAL;
+    if (Attributes != Previous.FileAttributes) {
+      if (!(Desc->GrantedAccess & FILE_WRITE_ATTRIBUTES)) {
+        AttrHandle = ReOpenFile(Desc->Handle, FILE_WRITE_ATTRIBUTES, OVL_SHARE, 0);
+        if (AttrHandle == INVALID_HANDLE_VALUE)
+          return W32Err(GetLastError());
+      }
+      FILE_BASIC_INFO Basic = {0};
+      Basic.FileAttributes = Attributes;
+      if (!SetFileInformationByHandle(AttrHandle, FileBasicInfo, &Basic, sizeof Basic)) {
+        R = W32Err(GetLastError());
+        goto exit;
+      }
+      ChangedAttributes = TRUE;
+    }
+  }
+
+  /* Check requested attributes and reserve space before clearing EOF. */
   if (AllocationSize) {
     FILE_ALLOCATION_INFO AllocInfo;
     AllocInfo.AllocationSize.QuadPart = (LONGLONG)AllocationSize;
     if (!SetFileInformationByHandle(Desc->Handle, FileAllocationInfo, &AllocInfo,
-                                    sizeof AllocInfo))
-      return W32Err(GetLastError());
+                                    sizeof AllocInfo)) {
+      R = W32Err(GetLastError());
+      goto rollback;
+    }
   }
 
   FILE_END_OF_FILE_INFO EofInfo;
   EofInfo.EndOfFile.QuadPart = 0;
-  if (!SetFileInformationByHandle(Desc->Handle, FileEndOfFileInfo, &EofInfo, sizeof EofInfo))
-    return W32Err(GetLastError());
-
-  if (FileAttributes) {
-    DWORD cur = GetFileAttributesW(Desc->UpperPath);
-    if (cur != INVALID_FILE_ATTRIBUTES)
-      SetFileAttributesW(Desc->UpperPath, ReplaceFileAttributes
-                                              ? FileAttributes
-                                              : (cur | FileAttributes));
+  if (!SetFileInformationByHandle(Desc->Handle, FileEndOfFileInfo, &EofInfo, sizeof EofInfo)) {
+    R = W32Err(GetLastError());
+    goto rollback;
   }
+  R = GetFileInfoFromHandle(Desc->Handle, FileInfo);
+  goto exit;
 
-  return GetFileInfoFromHandle(Desc->Handle, FileInfo);
+rollback:
+  if (ChangedAttributes) {
+    /* Best effort: preserve the original resize failure if restoration also fails. */
+    FILE_BASIC_INFO Basic = {0};
+    Basic.FileAttributes = Previous.FileAttributes;
+    SetFileInformationByHandle(AttrHandle, FileBasicInfo, &Basic, sizeof Basic);
+  }
+exit:
+  if (AttrHandle != Desc->Handle)
+    CloseHandle(AttrHandle);
+  return R;
 }
 
 /* 删除空 upper 目录。只清理 whiteout，绝不递归删除用户文件。 */

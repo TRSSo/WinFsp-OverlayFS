@@ -15,7 +15,10 @@ if (($Mode -eq 'Drive') -ne ([IO.Path]::GetPathRoot($Mount) -eq $Mount)) {
 # test executable stops on the first failing assertion.
 $testFlags = @('--external', '--resilient', '--case-insensitive-cmp')
 $patterns = @(
-  'create*', '-create_notraverse_test', '-create_backup_test', '-create_restore_test'
+  'create*', '-create_backup_test', '-create_restore_test'
+  # delete_access_test's deny-all DACL case is not supported by OverlayFS.
+  # The stock passthrough comparison enables backup/restore privileges:
+  # https://github.com/TRSSo/WinFsp-OverlayFS/actions/runs/49440892922
   'delete*', '-delete_access_test', '-delete_ex_test'
   'rename*', '-rename_ex_test'
   'querydir*', '-querydir_expire_cache_test'
@@ -29,7 +32,7 @@ $listed = & $testExe @listArgs
 if ($LASTEXITCODE -ne 0) { throw "WinFsp --list failed: $LASTEXITCODE" }
 $cases = @($listed | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\w+_test$' })
 Write-Host "Selected WinFsp cases ($($cases.Count)): $($cases -join ', ')"
-if ($cases.Count -ne 62 -or @($cases | Sort-Object -Unique).Count -ne 62) {
+if ($cases.Count -ne 63 -or @($cases | Sort-Object -Unique).Count -ne 63) {
   throw 'Unexpected test selection for pinned WinFsp v2.2B4'
 }
 

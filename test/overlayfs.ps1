@@ -94,6 +94,37 @@ function Test-NtfsFixtures([string] $Mount, [string] $Upper, [string] $Lower) {
     # Both short and maximum-length lower names must use one physical directory.
     $leaves = @('short.txt', ('x' * 255))
     $internal = ([string][char]0xF03A) + 'whiteout' + ([string][char]0xF02E)
+    # Failed deletion must not leave a lower whiteout or change the backing file.
+    $readonlyName = 'readonly-lower.txt'
+    $readonlyLower = Join-Path $Lower $readonlyName
+    $readonlyMount = Join-Path $Mount $readonlyName
+    $readonlyMarker = Join-Path (Join-Path $Upper $internal) $readonlyName
+    [IO.File]::WriteAllText($readonlyLower, 'unchanged')
+    [IO.File]::SetAttributes($readonlyLower, [IO.FileAttributes]::ReadOnly)
+    try {
+        $denied = $false
+        try { [IO.File]::Delete($readonlyMount) }
+        catch {
+            if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw }
+            $denied = $true
+        }
+        if (!$denied -or [IO.File]::Exists($readonlyMarker) -or
+            [IO.File]::Exists((Join-Path $Upper $readonlyName)) -or
+            !([IO.File]::GetAttributes($readonlyLower) -band [IO.FileAttributes]::ReadOnly)) {
+            throw 'Deleting a read-only lower file changed the overlay'
+        }
+        Assert-Content $Mount $readonlyName 'unchanged'
+        Assert-Content $Lower $readonlyName 'unchanged'
+    } finally {
+        [IO.File]::SetAttributes($readonlyLower, [IO.FileAttributes]::Normal)
+    }
+    [IO.File]::Delete($readonlyMount)
+    if (![IO.File]::Exists($readonlyMarker) -or [IO.File]::Exists($readonlyMount)) {
+        throw 'Deleting the now-writable lower file did not create a whiteout'
+    }
+    Assert-Content $Lower $readonlyName 'unchanged'
+    Write-Host 'PASS lower read-only deletion leaves no whiteout; normal deletion does'
+
     $lowerMarker = Join-Path $lower 'marker-test'
     $mergedMarker = Join-Path $mount 'marker-test'
     $upperMarker = Join-Path $upper 'marker-test'

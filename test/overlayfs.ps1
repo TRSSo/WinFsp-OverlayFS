@@ -619,10 +619,11 @@ function Test-RenamePublication([string] $Mount, [string] $Upper, [string] $Lowe
             if (!$denied -or [IO.Directory]::Exists($target)) {
                 throw 'The destination was published despite failure to prepare the source whiteout'
             }
-            Assert-Content $source 'child.txt' 'lower source'
         } finally {
             [IO.File]::Delete($blocker)
         }
+        # Some backing filesystems reject the malformed marker path during lookup.
+        Assert-Content $source 'child.txt' 'lower source'
         [IO.Directory]::Move($source, $target)
 
         $name = 'rollback-file.txt'

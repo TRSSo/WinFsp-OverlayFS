@@ -79,8 +79,14 @@ static BOOL WINAPI TestGetFileInformation(HANDLE Handle, LPBY_HANDLE_FILE_INFORM
   return GetFileInformationByHandle(Handle, Info);
 }
 
+static BOOL FailLinkPublication;
+
 static BOOL WINAPI TestSetFileInfo(HANDLE File, FILE_INFO_BY_HANDLE_CLASS Class,
                                    LPVOID Info, DWORD Size) {
+  if (Class == FileRenameInfo && FailLinkPublication) {
+    SetLastError(ERROR_SHARING_VIOLATION);
+    return FALSE;
+  }
   if (Class == FileBasicInfo && File == FailedBasicInfoHandle) {
     SetLastError(ERROR_WRITE_FAULT);
     return FALSE;
@@ -1100,6 +1106,47 @@ static int TestCreateRollback(BOOL Directory) {
   return 0;
 }
 
+static int TestLowerLinkRollback(void) {
+  static WCHAR Old[] = L"\\lower-move-file", New[] = L"\\lower-move-file-dest";
+  PVOID Context = NULL;
+  FSP_FSCTL_OPEN_FILE_INFO Info = {0};
+  NTSTATUS R = OvlOpen(NULL, Old, FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE,
+                        DELETE | ProbeAccess, &Context, &Info.FileInfo);
+  if (!NT_SUCCESS(R)) {
+    fprintf(stderr, "Cannot open lower link for rename probe: 0x%08lX\n", (ULONG)R);
+    return 107;
+  }
+  OVL_DESC *Desc = Context;
+  PWSTR Marker = WhiteoutPathOf(Old), Destination = StrCat2(g_UpperRoot, New);
+  if (!Marker || !Destination)
+    return 108;
+
+  FailLinkPublication = TRUE;
+  R = OvlRename(NULL, Desc, Old, New, FALSE);
+  FailLinkPublication = FALSE;
+  if (R != W32Err(ERROR_SHARING_VIOLATION) || Desc->UpperExists ||
+      GetFileAttributesW(Marker) != INVALID_FILE_ATTRIBUTES ||
+      GetFileAttributesW(Destination) != INVALID_FILE_ATTRIBUTES) {
+    fprintf(stderr, "Failed lower link rename lost rollback state: 0x%08lX\n", (ULONG)R);
+    return 109;
+  }
+  PWSTR Pattern = StrCat2(g_UpperRoot, L"\\" COPY_STAGE_DIR L"\\*.lnk");
+  if (!Pattern)
+    return 110;
+  WIN32_FIND_DATAW Data;
+  HANDLE Find = Pattern ? FindFirstFileW(Pattern, &Data) : INVALID_HANDLE_VALUE;
+  free(Pattern);
+  if (Find != INVALID_HANDLE_VALUE) {
+    FindClose(Find);
+    return 110;
+  }
+
+  free(Destination);
+  free(Marker);
+  OvlClose(NULL, Context);
+  return 0;
+}
+
 static int LinkControl(int argc, wchar_t **argv) {
   HANDLE Token;
   if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &Token))
@@ -1181,6 +1228,8 @@ int wmain(int argc, wchar_t **argv) {
       Result = TestCopyDirectoryMetadata();
     } else if (!wcscmp(argv[3], L"copy-source-time")) {
       Result = TestCopySourceTimeError();
+    } else if (!wcscmp(argv[3], L"lower-link-rollback")) {
+      Result = TestLowerLinkRollback();
     } else if (!wcscmp(argv[3], L"append-interleaving")) {
       Result = TestAppendInterleaving(FALSE);
       if (!Result)

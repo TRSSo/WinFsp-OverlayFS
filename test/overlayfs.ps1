@@ -380,6 +380,8 @@ function New-RelativeLinkFixture([string] $Path) {
     $null = [IO.File]::CreateSymbolicLink((Join-Path $Path 'alias-file'), 'link-target\value.txt')
     $null = [IO.File]::CreateSymbolicLink((Join-Path $nested 'parent-file'), '..\link-target\value.txt')
     $null = [IO.Directory]::CreateSymbolicLink((Join-Path $Path 'alias-dir'), 'link-target')
+    $null = [IO.File]::CreateSymbolicLink((Join-Path $Path 'lower-move-file'), 'link-target\value.txt')
+    $null = [IO.Directory]::CreateSymbolicLink((Join-Path $Path 'lower-move-dir'), 'link-target')
     $null = [IO.File]::CreateSymbolicLink((Join-Path $Path 'alias-loop'), 'alias-loop')
     $null = [IO.File]::CreateSymbolicLink((Join-Path $Path 'alias-outside'), '..\outside-probe.txt')
     $shadow = Join-Path $Path 'shadow-dir'
@@ -443,6 +445,42 @@ function Test-RelativeLinks([string] $Mount, [string] $Upper, [string] $Lower, [
     Write-Host "PASS relative links / $Phase / merged target, copy-up, whiteout"
 }
 
+
+function Test-LowerLinkMove([string] $Mount, [string] $Lower, [string] $Upper,
+                            [string] $Probe, [string] $Phase) {
+    $file = Join-Path $Mount 'lower-move-file'
+    $dir = Join-Path $Mount 'lower-move-dir'
+    $newFile = Join-Path $Mount 'lower-move-file-dest'
+    $newDir = Join-Path $Mount 'lower-move-dir-dest'
+    if ($Phase -eq 'write') {
+        & $Probe $Lower $Upper 'lower-link-rollback'
+        if ($LASTEXITCODE -ne 0) { throw "Lower link rollback failed its checks: $LASTEXITCODE" }
+        Assert-Content $Mount 'lower-move-file' 'recreated'
+        Assert-Content $Mount 'lower-move-dir\value.txt' 'recreated'
+        [IO.File]::Move($file, $newFile)
+        [IO.Directory]::Move($dir, $newDir)
+    }
+    if ([IO.File]::Exists($file) -or [IO.Directory]::Exists($dir)) {
+        throw 'Moving the lower link left the old merged name visible'
+    }
+    if ((Get-Item -LiteralPath $newFile -Force).LinkTarget -ne 'link-target\value.txt' -or
+        (Get-Item -LiteralPath $newDir -Force).LinkTarget -ne 'link-target') {
+        throw 'Moving a lower link copied the target rather than the link'
+    }
+    Assert-Content $Mount 'lower-move-file-dest' 'recreated'
+    Assert-Content $Mount 'lower-move-dir-dest\value.txt' 'recreated'
+    Assert-Content $Lower 'lower-move-file' 'lower'
+    Assert-Content $Lower 'lower-move-dir\value.txt' 'lower'
+    if ($Phase -eq 'remount') {
+        [IO.File]::Delete($newFile)
+        [IO.Directory]::Delete($newDir)
+        Assert-Content $Mount 'link-target\value.txt' 'recreated'
+        if ([IO.File]::Exists($file) -or [IO.Directory]::Exists($dir)) {
+            throw 'Deleting the moved links exposed the old lower names'
+        }
+    }
+    Write-Host "PASS lower relative link move, source whiteout and unchanged lower / $Phase"
+}
 
 function Test-UpperLinkMutation([string] $Mount, [string] $Probe, [string] $Phase) {
     $alias = Join-Path $Mount 'alias-file'

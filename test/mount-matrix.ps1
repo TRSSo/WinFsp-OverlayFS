@@ -144,9 +144,10 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Assert-Content $Upper 'open-lookup\new.txt' 'new upper child'
                 Write-Host "PASS open and parent copy-up preserve backing errors / $Label"
                 [IO.File]::WriteAllText((Join-Path $Upper 'delete-publication.txt'), 'upper content')
+                $null = [IO.Directory]::CreateDirectory((Join-Path $Upper 'delete-publication-dir'))
                 & $copyProbe $Lower $Upper 'delete-publication'
                 if ($LASTEXITCODE -ne 0) { throw "Delete publication failed its checks: $LASTEXITCODE" }
-                Write-Host "PASS delete safeguards upper file and marker / $Label"
+                Write-Host "PASS delete safeguards upper file and directory / $Label"
             }
             if ($phase -eq 'remount') { Test-CopyStageRecovered $Upper $Label }
             if ($phase -in @('write', 'remount')) {
@@ -161,6 +162,10 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                     throw 'Deleting the upper file revealed its lower counterpart'
                 }
                 Assert-Content $Lower 'delete-publication.txt' 'lower content'
+                if ([IO.Directory]::Exists((Join-Path $mount 'delete-publication-dir')) -or
+                    ![IO.Directory]::Exists((Join-Path $Lower 'delete-publication-dir'))) {
+                    throw 'Directory delete did not keep its lower counterpart hidden'
+                }
                 $mode = if ($drive) { 'Drive' } else { 'Directory' }
                 Write-Host "=== Official WinFsp suite: $Label / $mode ==="
                 $work = Join-Path $root "$Label-$mode"
@@ -208,6 +213,7 @@ try {
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'open-lookup'))
     [IO.File]::WriteAllText((Join-Path $seed 'open-lookup\seed.txt'), 'lower parent')
     [IO.File]::WriteAllText((Join-Path $seed 'delete-publication.txt'), 'lower content')
+    $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'delete-publication-dir'))
     $data = [byte[]]::new(1MB + 17)
     $data[0] = 37
     $data[$data.Length - 1] = 99

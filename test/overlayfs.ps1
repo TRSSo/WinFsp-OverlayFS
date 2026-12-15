@@ -444,6 +444,51 @@ function Test-RelativeLinks([string] $Mount, [string] $Upper, [string] $Lower, [
 }
 
 
+function Test-UpperLinkMutation([string] $Mount, [string] $Probe, [string] $Phase) {
+    $alias = Join-Path $Mount 'alias-file'
+    $moved = Join-Path $Mount 'new-file-link'
+    $nested = Join-Path $Mount 'new-links'
+    $dir = Join-Path $nested 'directory'
+    $renamedDir = Join-Path $nested 'moved-directory'
+    if ($Phase -eq 'write') {
+        & $Probe '--link-control' 'create' $alias 'link-target\value.txt' 'file'
+        if ($LASTEXITCODE -ne 0) { throw "Could not create an upper file link: $LASTEXITCODE" }
+        Assert-Content $Mount 'alias-file' 'recreated'
+        [IO.File]::Move($alias, $moved)
+        if ([IO.File]::Exists($alias)) { throw 'Moving the upper link exposed the lower link' }
+        $null = [IO.Directory]::CreateDirectory($nested)
+        & $Probe '--link-control' 'create' $dir '..\link-target' 'dir'
+        if ($LASTEXITCODE -ne 0) { throw "Could not create an upper directory link: $LASTEXITCODE" }
+        [IO.Directory]::Move($dir, $renamedDir)
+        $escaped = Join-Path $Mount 'would-escape'
+        try {
+            [IO.Directory]::Move($renamedDir, $escaped)
+            throw 'Renaming a link to an out-of-volume destination unexpectedly succeeded'
+        } catch [System.IO.IOException] {}
+        Assert-Content $Mount 'new-links\moved-directory\value.txt' 'recreated'
+        [IO.File]::WriteAllText($moved, 'upper link write')
+    }
+    $expected = if ($Phase -eq 'write') { 'upper link write' } else { 'recreated' }
+    Assert-Content $Mount 'new-file-link' $expected
+    Assert-Content $Mount 'new-links\moved-directory\value.txt' $expected
+    if ($Phase -eq 'remount') {
+        & $Probe '--link-control' 'clear' $renamedDir
+        if ($LASTEXITCODE -ne 0) { throw "Could not clear upper directory link: $LASTEXITCODE" }
+        if ((Get-Item -LiteralPath $renamedDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Clearing the tag left a reparse point'
+        }
+        if (@([IO.Directory]::GetFileSystemEntries($renamedDir)).Count) {
+            throw 'Clearing a directory link did not leave an empty directory'
+        }
+        [IO.File]::Delete($moved)
+        Assert-Content $Mount 'link-target\value.txt' 'recreated'
+    } else {
+        # Restore the fixture for earlier read-only link checks on remount.
+        [IO.File]::WriteAllText($moved, 'recreated')
+    }
+    Write-Host "PASS upper relative link mutation / $Phase"
+}
+
 function Test-ShadowedDirectory([string] $Mount, [string] $Upper, [string] $Lower, [string] $Phase) {
     $lowerChild = 'shadow-dir\old.txt'
     if ($Phase -eq 'write') {

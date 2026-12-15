@@ -2678,7 +2678,79 @@ End:
 }
 
 
+
+static int TestWhiteoutPreflight(PCWSTR Path, PCWSTR Storage, BOOL LowerOnly, BOOL DeniedAcl) {
+  PWSTR Marker = StrCat2(Storage, L"\\source");
+  HANDLE Old = INVALID_HANDLE_VALUE, Del = INVALID_HANDLE_VALUE, Block = INVALID_HANDLE_VALUE;
+  CHAR Expected = LowerOnly ? 'l' : 'u';
+  ULONG Request = 3, Cancel = 0;
+  DWORD Error = 0;
+  int Step = 1;
+  if (!Marker)
+    goto End;
+  Old = OpenPosixProbeFile(Path, GENERIC_READ, OPEN_EXISTING);
+  Del = OpenPosixProbeFile(Path, GENERIC_READ | DELETE, OPEN_EXISTING);
+  if (Del == INVALID_HANDLE_VALUE || !ReadPosixProbeByte(Old, Expected))
+    goto End;
+
+  if (!DeniedAcl) {
+    Block = OpenPosixProbeFile(Storage, GENERIC_WRITE, CREATE_NEW);
+    if (!WritePosixProbeByte(Block, 'b'))
+      goto End;
+    CloseHandle(Block);
+    Block = INVALID_HANDLE_VALUE;
+  }
+  Step = 2;
+  if (SetFileInformationByHandle(Del, FileDispositionInfoEx, &Request, sizeof Request)) {
+    /* Do not commit the bad disposition even when running against the old code. */
+    SetFileInformationByHandle(Del, FileDispositionInfoEx, &Cancel, sizeof Cancel);
+    goto End;
+  }
+  Error = GetLastError();
+  if ((DeniedAcl ? Error != ERROR_ACCESS_DENIED :
+         Error != ERROR_ALREADY_EXISTS && Error != ERROR_FILE_EXISTS && Error != ERROR_DIRECTORY) ||
+      !ReadPosixProbeByte(Old, Expected) || !PosixPathIs(Path, Expected))
+    goto End;
+  if (DeniedAcl) {
+    Step = 0;
+    goto End;
+  }
+
+  Step = 3;
+  if (!PosixPathIs(Storage, 'b') || !DeleteFileW(Storage) ||
+      !SetFileInformationByHandle(Del, FileDispositionInfoEx, &Request, sizeof Request) ||
+      !SetFileInformationByHandle(Del, FileDispositionInfoEx, &Cancel, sizeof Cancel))
+    goto End;
+  CloseHandle(Del);
+  Del = INVALID_HANDLE_VALUE;
+  if (!PosixPathIs(Marker, 0) || !PosixPathIs(Path, Expected))
+    goto End;
+  Step = 4;
+  Del = OpenPosixProbeFile(Path, DELETE, OPEN_EXISTING);
+  if (Del == INVALID_HANDLE_VALUE ||
+      !SetFileInformationByHandle(Del, FileDispositionInfoEx, &Request, sizeof Request))
+    goto End;
+  CloseHandle(Del);
+  Del = INVALID_HANDLE_VALUE;
+  if (PosixPathIs(Path, 0) && ReadPosixProbeByte(Old, Expected) &&
+      GetFileAttributesW(Marker) != INVALID_FILE_ATTRIBUTES)
+    Step = 0;
+
+End:
+  if (Step) fprintf(stderr, "POSIX whiteout preflight %ls: step=%d rejection=%lu last=%lu\n",
+                    Path, Step, Error, GetLastError());
+  if (Block != INVALID_HANDLE_VALUE) CloseHandle(Block);
+  if (Del != INVALID_HANDLE_VALUE) CloseHandle(Del);
+  if (Old != INVALID_HANDLE_VALUE) CloseHandle(Old);
+  free(Marker);
+  return Step ? 190 : 0;
+}
+
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 6 && !wcscmp(argv[1], L"--whiteout-preflight"))
+    return TestWhiteoutPreflight(argv[4], argv[5], !wcscmp(argv[2], L"lower"),
+                                  !wcscmp(argv[3], L"acl"));
   if (argc == 7 && !wcscmp(argv[1], L"--posix-rename-rollback"))
     return TestPosixRenameRollback(argv[3], argv[4], argv[5], argv[6],
                                    !wcscmp(argv[2], L"lower"));

@@ -1838,9 +1838,8 @@ static NTSTATUS EnsureUpperWritable(OVL_DESC *Desc) {
 /* ------------------------------------------------------------------ */
 
 /* 创建 whiteout 文件以在 upper 层隐藏 lower 层的同名条目 */
-static NTSTATUS PrepareWhiteout(PCWSTR Rel, HANDLE *Created) {
-  if (Created)
-    *Created = NULL;
+static NTSTATUS EnsureWhiteoutStorage(PCWSTR Rel, PWSTR *MarkerPath) {
+  *MarkerPath = NULL;
   NTSTATUS R = EnsureUpperParents(Rel);
   if (!NT_SUCCESS(R))
     return R;
@@ -1861,6 +1860,52 @@ static NTSTATUS PrepareWhiteout(PCWSTR Rel, HANDLE *Created) {
     }
     *End = L'\\';
   }
+  *MarkerPath = Path;
+  return STATUS_SUCCESS;
+}
+
+/* POSIX Cleanup cannot report a failure. Detect broken marker storage and
+   an absent add-file right while SetDelete can still refuse the request.
+   Do not publish the entry itself: the disposition may be cancelled. */
+static NTSTATUS CheckWhiteoutWritable(PCWSTR Rel) {
+  PWSTR Path;
+  NTSTATUS R = EnsureWhiteoutStorage(Rel, &Path);
+  if (!NT_SUCCESS(R))
+    return R;
+  DWORD Attr;
+  R = QueryPathAttributes(Path, &Attr);
+  if (NT_SUCCESS(R)) {
+    if (Attr != INVALID_FILE_ATTRIBUTES) {
+      if (Attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
+        R = STATUS_INVALID_PARAMETER;
+    } else {
+      *wcsrchr(Path, L'\\') = 0;
+      HANDLE H = OpenUnderlying(Path, TRUE, FILE_ADD_FILE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                 FILE_OPEN_REPARSE_POINT);
+      if (H == INVALID_HANDLE_VALUE)
+        R = W32Err(GetLastError());
+      else {
+        FILE_ATTRIBUTE_TAG_INFO Info;
+        if (!GetFileInformationByHandleEx(H, FileAttributeTagInfo, &Info, sizeof Info))
+          R = W32Err(GetLastError());
+        else if ((Info.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) !=
+                 FILE_ATTRIBUTE_DIRECTORY)
+          R = STATUS_NOT_A_DIRECTORY;
+        CloseHandle(H);
+      }
+    }
+  }
+  free(Path);
+  return R;
+}
+
+static NTSTATUS PrepareWhiteout(PCWSTR Rel, HANDLE *Created) {
+  if (Created)
+    *Created = NULL;
+  PWSTR Path;
+  NTSTATUS R = EnsureWhiteoutStorage(Rel, &Path);
+  if (!NT_SUCCESS(R))
+    return R;
   /* CREATE_NEW distinguishes a marker we own from an existing opaque marker. */
   HANDLE H = CreateFileW(Path, GENERIC_WRITE | (Created ? DELETE : 0),
                          Created ? FILE_SHARE_READ : FILE_SHARE_READ | FILE_SHARE_DELETE,
@@ -2355,33 +2400,33 @@ static NTSTATUS OvlSetDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR File
   if ((Info.FileAttributes & FILE_ATTRIBUTE_READONLY) && !(Flags & 0x10))
     return STATUS_CANNOT_DELETE;
 
-  if (Desc->IsDirectory && !Link) {
-    OVL_DESC View = *Desc;
-    PWSTR Temporary;
-    NTSTATUS R = ResolveMutationLower(&View, &Temporary);
-    if (NT_SUCCESS(R))
-      R = CheckPosixDirectoryDelete(&View, NULL);
-    free(Temporary);
-    if (!NT_SUCCESS(R))
-      return R;
-  }
-
-  if (Desc->UpperExists) {
-    /* Acquire the handle while failures can still be returned. Never close
-       the descriptor's data handle during Cleanup; paging may outlive it. */
-    if (!Desc->PosixDeleteHandle) {
-      HANDLE H = ReopenPosixDelete(Desc, Link);
-      if (H == INVALID_HANDLE_VALUE)
-        return W32Err(GetLastError());
-      Desc->PosixDeleteHandle = H;
-    }
-  } else {
+  if (!Desc->UpperExists) {
     DWORD UpperAttr;
     NTSTATUS R = QueryPathAttributes(Desc->UpperPath, &UpperAttr);
     if (!NT_SUCCESS(R))
       return R;
     if (UpperAttr != INVALID_FILE_ATTRIBUTES)
       return STATUS_CANNOT_DELETE; /* An earlier lower open is not this upper object. */
+  }
+
+  OVL_DESC View = *Desc;
+  PWSTR Temporary;
+  NTSTATUS R = ResolveMutationLower(&View, &Temporary);
+  if (NT_SUCCESS(R) && View.IsDirectory && !Link)
+    R = CheckPosixDirectoryDelete(&View, NULL);
+  if (NT_SUCCESS(R) && View.LowerAttributes != INVALID_FILE_ATTRIBUTES)
+    R = CheckWhiteoutWritable(View.RelName);
+  free(Temporary);
+  if (!NT_SUCCESS(R))
+    return R;
+
+  if (Desc->UpperExists && !Desc->PosixDeleteHandle) {
+    /* Acquire the handle while failures can still be returned. Never close
+       the descriptor's data handle during Cleanup; paging may outlive it. */
+    HANDLE H = ReopenPosixDelete(Desc, Link);
+    if (H == INVALID_HANDLE_VALUE)
+      return W32Err(GetLastError());
+    Desc->PosixDeleteHandle = H;
   }
   Desc->PosixDisposition = (UINT8)(Flags & 0x13u); /* DELETE | POSIX | optional IGNORE_READONLY */
   return STATUS_SUCCESS;

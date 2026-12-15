@@ -261,6 +261,38 @@ function Test-PosixRenameRollback($Mount, $Upper, $Lower, $Label, $Phase) {
     }
 }
 
+function Test-PosixWhiteoutPreflight($Mount, $Upper, $Lower, $Label, $Phase) {
+    $whiteout = ([string][char]0xF03A) + 'whiteout' + [char]0xF02E
+    foreach ($case in @('upper', 'lower', 'acl')) {
+        $stem = "posix-preflight-$Phase-$case"
+        $path = Join-Path $Mount "$stem\source"
+        $dir = Join-Path $Upper $stem
+        $null = [IO.Directory]::CreateDirectory($dir)
+        if ($case -ne 'lower') { [IO.File]::WriteAllText((Join-Path $dir 'source'), 'u') }
+        $storage = Join-Path $dir $whiteout
+        if ($case -eq 'acl') {
+            $null = [IO.Directory]::CreateDirectory($storage)
+            $original = Get-Acl -LiteralPath $storage
+            $denied = Get-Acl -LiteralPath $storage
+            $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+            $denied.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'CreateFiles', 'Deny'))
+            Set-Acl -LiteralPath $storage -AclObject $denied
+            try {
+                & $copyProbe '--whiteout-preflight' 'upper' 'acl' $path $storage
+                if ($LASTEXITCODE -ne 0) { throw "POSIX whiteout ACL preflight failed: $Label / $Phase" }
+            } finally {
+                Set-Acl -LiteralPath $storage -AclObject $original
+            }
+            if ([IO.File]::Exists((Join-Path $storage 'source'))) { throw 'Denied marker creation left a marker' }
+        } else {
+            & $copyProbe '--whiteout-preflight' $case 'blocked' $path $storage
+            if ($LASTEXITCODE -ne 0) { throw "POSIX whiteout preflight failed: $Label / $Phase / $case" }
+        }
+        Assert-Content (Join-Path $Lower $stem) 'source' 'l'
+        Write-Host "PASS POSIX whiteout preflight / $Label / $Phase / $case"
+    }
+}
+
 function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase) {
     $cases = @('upper', 'shadow', 'lower')
     foreach ($kind in $cases) {
@@ -304,6 +336,7 @@ function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase
                 Write-Host "PASS cross-directory POSIX replace / $Label / $Phase / $sourceLayer / $kind"
             }
         }
+        Test-PosixWhiteoutPreflight $Mount $Upper $Lower $Label $Phase
         Test-PosixRenameRollback $Mount $Upper $Lower $Label $Phase
         Test-ReadonlyRenameCases $Mount $Upper $Lower $Label $Phase
         Test-PosixDirectoryCases $Mount $Upper $Lower $Label $Phase
@@ -645,6 +678,11 @@ try {
     [IO.File]::WriteAllText((Join-Path $seed 'ordinary-cross-left\move.txt'), 'moved')
     [IO.File]::WriteAllText((Join-Path $seed 'ordinary-cross-right\anchor.txt'), 'anchor')
     foreach ($phase in @('write', 'remount')) {
+        foreach ($case in @('upper', 'lower', 'acl')) {
+            $dir = Join-Path $seed "posix-preflight-$Phase-$case"
+            $null = [IO.Directory]::CreateDirectory($dir)
+            [IO.File]::WriteAllText((Join-Path $dir 'source'), 'l')
+        }
         foreach ($sourceLayer in @('upper', 'lower')) {
             $dir = Join-Path $seed "posix-rollback-$Phase-$sourceLayer-left"
             $null = [IO.Directory]::CreateDirectory($dir)

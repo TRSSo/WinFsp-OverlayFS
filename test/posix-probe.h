@@ -1213,7 +1213,44 @@ End:
   return Step ? 196 : 0;
 }
 
+static int TestPosixLowerDirectoryRetry(PCWSTR Src, PCWSTR Dst, PCWSTR Storage,
+                                        PCWSTR CopiedChild, PCWSTR BackingDst) {
+  HANDLE Source = OpenUnderlying(Src, TRUE, DELETE | SYNCHRONIZE, 0);
+  NTSTATUS R = STATUS_UNSUCCESSFUL;
+  int Step = 1;
+  if (Source == INVALID_HANDLE_VALUE || GetFileAttributesW(CopiedChild) != INVALID_FILE_ATTRIBUTES)
+    goto End;
+
+  HANDLE Blocker = OpenPosixProbeFile(Storage, GENERIC_WRITE, CREATE_NEW);
+  BOOL Wrote = WritePosixProbeByte(Blocker, 'b');
+  if (Blocker != INVALID_HANDLE_VALUE) CloseHandle(Blocker);
+  if (!Wrote)
+    goto End;
+
+  Step = 2;
+  R = ProbeRenamePathEx(Source, Src, Dst, 2);
+  /* The child existing in upper proves this failed after copy-up. */
+  if (NT_SUCCESS(R) || !PosixPathIs(CopiedChild, 'l') || !PosixPathIs(Storage, 'b') ||
+      GetFileAttributesW(BackingDst) != INVALID_FILE_ATTRIBUTES)
+    goto End;
+
+  Step = 3;
+  if (!DeleteFileW(Storage))
+    goto End;
+  R = ProbeRenamePathEx(Source, Src, Dst, 2);
+  if (NT_SUCCESS(R))
+    Step = 0;
+
+End:
+  if (Step) fprintf(stderr, "POSIX lower directory retry: %ls step=%d status=0x%08lX last=%lu\n",
+                    Src, Step, (ULONG)R, GetLastError());
+  if (Source != INVALID_HANDLE_VALUE) CloseHandle(Source);
+  return Step ? 197 : 0;
+}
+
 static int RunPosixProbe(int argc, wchar_t **argv) {
+  if (argc == 7 && !wcscmp(argv[1], L"--posix-lower-dir-retry"))
+    return TestPosixLowerDirectoryRetry(argv[2], argv[3], argv[4], argv[5], argv[6]);
   if (argc == 9 && !wcscmp(argv[1], L"--posix-lower-shadow"))
     return TestPosixLowerShadow(argv[2], argv[3], argv[4], argv[5],
                                 !wcscmp(argv[6], L"directory"), !wcscmp(argv[7], L"directory"),

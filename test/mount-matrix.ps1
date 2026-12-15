@@ -157,6 +157,11 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 }
                 Assert-Content $mount 'delete-uncertain-dir\child.txt' 'lower child'
                 Write-Host "PASS deletion resolves an unknown lower entry / $Label"
+                [IO.File]::WriteAllText((Join-Path $Upper 'rename-uncertain.txt'), 'upper content')
+                $null = [IO.Directory]::CreateDirectory((Join-Path $Upper 'rename-uncertain-dir'))
+                [IO.File]::WriteAllText((Join-Path $Upper 'rename-uncertain-dir\upper.txt'), 'upper child')
+                & $copyProbe $Lower $Upper 'rename-unknown'
+                if ($LASTEXITCODE -ne 0) { throw "Indeterminate lower rename failed its checks: $LASTEXITCODE" }
                 if ($Label -in @('ntfs-ntfs', 'dwarfs-ntfs')) {
                     $linkTarget = Join-Path $Upper 'link-delete-target'
                     $null = [IO.Directory]::CreateDirectory($linkTarget)
@@ -201,6 +206,15 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-TypeReplacement $mount $Upper $Lower $phase
                 Test-MergedDirectoryMove $mount $Upper $Lower $phase
                 Test-RenamePublication $mount $Upper $Lower $copyProbe $phase
+                if ([IO.File]::Exists((Join-Path $mount 'rename-uncertain.txt')) -or
+                    [IO.Directory]::Exists((Join-Path $mount 'rename-uncertain-dir'))) {
+                    throw 'Renaming the upper entry revealed the lower source'
+                }
+                Assert-Content $mount 'rename-checked.txt' 'upper content'
+                Assert-Content $mount 'rename-checked-dir\upper.txt' 'upper child'
+                Assert-Content $mount 'rename-checked-dir\child.txt' 'lower child'
+                Assert-Content $Lower 'rename-uncertain-dir\child.txt' 'lower child'
+                Write-Host "PASS rename resolves an unknown lower source / $Label / $phase"
                 if ([IO.File]::Exists((Join-Path $mount 'delete-publication.txt'))) {
                     throw 'Deleting the upper file revealed its lower counterpart'
                 }
@@ -259,6 +273,9 @@ try {
     [IO.File]::WriteAllText((Join-Path $seed 'delete-uncertain.txt'), 'lower content')
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'delete-uncertain-dir'))
     [IO.File]::WriteAllText((Join-Path $seed 'delete-uncertain-dir\child.txt'), 'lower child')
+    [IO.File]::WriteAllText((Join-Path $seed 'rename-uncertain.txt'), 'lower content')
+    $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'rename-uncertain-dir'))
+    [IO.File]::WriteAllText((Join-Path $seed 'rename-uncertain-dir\child.txt'), 'lower child')
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'delete-publication-dir'))
     [IO.File]::WriteAllText((Join-Path $seed 'delete-upper-file-link'), 'lower file')
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'delete-upper-dir-link'))

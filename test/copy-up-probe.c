@@ -97,6 +97,8 @@ static BOOL WINAPI TestMoveFileEx(PCWSTR OldName, PCWSTR NewName, DWORD Flags) {
 
 static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
                                 LPDWORD Written, LPOVERLAPPED Overlapped) {
+  if (!Ready)
+    return WriteFile(File, Buffer, Length, Written, Overlapped);
   LONG Number = InterlockedIncrement(&Writes);
   if (FailSecondWrite && Number == 2) {
     SetLastError(ERROR_WRITE_FAULT);
@@ -616,6 +618,48 @@ static int TestDeleteUnknownLower(BOOL Directory) {
   return 0;
 }
 
+static int TestRenameUnknownLower(BOOL Directory) {
+  static WCHAR OldFile[] = L"\\rename-uncertain.txt", NewFile[] = L"\\rename-checked.txt";
+  static WCHAR OldDir[] = L"\\rename-uncertain-dir", NewDir[] = L"\\rename-checked-dir";
+  PWSTR Old = Directory ? OldDir : OldFile;
+  PWSTR New = Directory ? NewDir : NewFile;
+  PWSTR Lower = StrCat2(g_LowerRoot, Old);
+  PWSTR Upper = StrCat2(g_UpperRoot, Old);
+  PWSTR Destination = StrCat2(g_UpperRoot, New);
+  if (!Lower || !Upper || !Destination)
+    return 56;
+
+  FSP_FSCTL_OPEN_FILE_INFO Info = {0};
+  PVOID Context = NULL;
+  UnreadableAttributes = Lower;
+  NTSTATUS R = OvlOpen(NULL, Old, Directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE,
+                       ProbeAccess, &Context, &Info.FileInfo);
+  if (!NT_SUCCESS(R) || !Context)
+    return 57;
+  R = OvlRename(NULL, Context, Old, New, FALSE);
+  UnreadableAttributes = NULL;
+  BOOLEAN Hidden;
+  if (R != W32Err(ERROR_ACCESS_DENIED) || GetFileAttributesW(Upper) == INVALID_FILE_ATTRIBUTES ||
+      GetFileAttributesW(Destination) != INVALID_FILE_ATTRIBUTES ||
+      !NT_SUCCESS(QueryWhiteout(Old, &Hidden)) || Hidden) {
+    fprintf(stderr, "Rename ignored unknown lower source: directory=%d status=0x%08lX\n", Directory, (ULONG)R);
+    return 58;
+  }
+
+  R = OvlRename(NULL, Context, Old, New, FALSE);
+  OvlClose(NULL, Context);
+  if (!NT_SUCCESS(R) || !NT_SUCCESS(QueryWhiteout(Old, &Hidden)) || !Hidden ||
+      GetFileAttributesW(Upper) != INVALID_FILE_ATTRIBUTES ||
+      GetFileAttributesW(Destination) == INVALID_FILE_ATTRIBUTES) {
+    fprintf(stderr, "Rename retry failed: directory=%d status=0x%08lX\n", Directory, (ULONG)R);
+    return 59;
+  }
+  free(Lower);
+  free(Upper);
+  free(Destination);
+  return 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
   if (argc != 7 && argc != 5 && argc != 4 && argc != 3)
     return 2;
@@ -652,6 +696,12 @@ int wmain(int argc, wchar_t **argv) {
         Result = TestDeletePublication(TRUE, TRUE);
     } else if (!wcscmp(argv[3], L"delete-staged")) {
       Result = TestStagedDirectoryDelete();
+    } else if (!wcscmp(argv[3], L"rename-unknown")) {
+      InitializeCriticalSection(&g_CopyUpCs);
+      Result = TestRenameUnknownLower(FALSE);
+      if (!Result)
+        Result = TestRenameUnknownLower(TRUE);
+      DeleteCriticalSection(&g_CopyUpCs);
     } else if (!wcscmp(argv[3], L"delete-unknown")) {
       Result = TestDeleteUnknownLower(FALSE);
       if (!Result)

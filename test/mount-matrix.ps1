@@ -144,6 +144,9 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                     throw 'CreateNew did not publish an upper file after the backing error cleared'
                 }
                 Write-Host "PASS create stops on backing lookup errors and can retry / $Label"
+                & $copyProbe $Lower $Upper 'append-interleaving'
+                if ($LASTEXITCODE -ne 0) { throw "Interleaved append failed its checks: $LASTEXITCODE" }
+                Write-Host "PASS interleaved appends preserve both writes / $Label"
                 & $copyProbe $Lower $Upper 'constrained-write'
                 if ($LASTEXITCODE -ne 0) { throw "Constrained write failed its checks: $LASTEXITCODE" }
                 Write-Host "PASS constrained writes stop at EOF / $Label"

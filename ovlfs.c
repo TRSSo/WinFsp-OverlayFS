@@ -1444,7 +1444,7 @@ static NTSTATUS QueryBackingStreams(HANDLE Handle, PVOID *PList, PDWORD PCapacit
 }
 
 static NTSTATUS CopyStreamList(HANDLE SourceHandle, PCWSTR Src, PCWSTR Stage,
-                              PVOID Buffer, PCVOID List, DWORD Capacity) {
+                              PVOID Buffer, const void *List, DWORD Capacity) {
   NTSTATUS R = STATUS_SUCCESS;
   BY_HANDLE_FILE_INFORMATION Source;
   BOOLEAN HaveIdentity = FALSE;

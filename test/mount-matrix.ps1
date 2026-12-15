@@ -247,6 +247,23 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 [IO.File]::WriteAllText((Join-Path $mount 'open-lookup\new.txt'), 'new upper child')
                 Assert-Content $Upper 'open-lookup\new.txt' 'new upper child'
                 Write-Host "PASS open and parent copy-up preserve backing errors / $Label"
+                $readOnlyDelete = Join-Path $mount 'legacy-readonly-delete.txt'
+                [IO.File]::WriteAllText($readOnlyDelete, 'read-only')
+                [IO.File]::SetAttributes($readOnlyDelete, [IO.FileAttributes]'ReadOnly, Hidden, System')
+                $attrs = [IO.File]::GetAttributes($readOnlyDelete)
+                $denied = $false
+                try { [IO.File]::Delete($readOnlyDelete) }
+                catch {
+                    if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw }
+                    $denied = $true
+                }
+                if (!$denied -or [IO.File]::GetAttributes($readOnlyDelete) -ne $attrs) {
+                    throw 'Ordinary delete did not reject a read-only file without changing attributes'
+                }
+                [IO.File]::SetAttributes($readOnlyDelete, [IO.FileAttributes]::Normal)
+                [IO.File]::Delete($readOnlyDelete)
+                Write-Host "PASS legacy delete leaves attributes unchanged on denial / $Label"
+
                 [IO.File]::WriteAllText((Join-Path $Upper 'delete-publication.txt'), 'upper content')
                 $null = [IO.Directory]::CreateDirectory((Join-Path $Upper 'delete-publication-dir'))
                 & $copyProbe $Lower $Upper 'delete-publication'

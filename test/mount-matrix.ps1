@@ -137,6 +137,12 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                     throw 'CreateNew did not publish an upper file after the backing error cleared'
                 }
                 Write-Host "PASS create stops on backing lookup errors and can retry / $Label"
+                & $copyProbe $Lower $Upper 'open-lookup'
+                if ($LASTEXITCODE -ne 0) { throw "Open and parent lookup failed their checks: $LASTEXITCODE" }
+                Assert-Content $mount 'open-lookup\seed.txt' 'lower parent'
+                [IO.File]::WriteAllText((Join-Path $mount 'open-lookup\new.txt'), 'new upper child')
+                Assert-Content $Upper 'open-lookup\new.txt' 'new upper child'
+                Write-Host "PASS open and parent copy-up preserve backing errors / $Label"
             }
             if ($phase -eq 'remount') { Test-CopyStageRecovered $Upper $Label }
             if ($phase -in @('write', 'remount')) {
@@ -191,6 +197,8 @@ try {
     [IO.File]::WriteAllText((Join-Path $seed 'delete-check\child.txt'), 'lower child')
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'lookup-check'))
     [IO.File]::WriteAllText((Join-Path $seed 'lookup-check\shared.txt'), 'lower')
+    $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'open-lookup'))
+    [IO.File]::WriteAllText((Join-Path $seed 'open-lookup\seed.txt'), 'lower parent')
     $data = [byte[]]::new(1MB + 17)
     $data[0] = 37
     $data[$data.Length - 1] = 99

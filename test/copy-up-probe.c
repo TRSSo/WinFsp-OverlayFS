@@ -407,6 +407,44 @@ static int TestCreateLookupError(void) {
   return 0;
 }
 
+static int TestOpenLookupError(void) {
+  static const WCHAR Dir[] = L"\\open-lookup";
+  static const WCHAR Child[] = L"\\open-lookup\\new.txt";
+  PWSTR Upper = StrCat2(g_UpperRoot, Dir);
+  PWSTR Lower = StrCat2(g_LowerRoot, Dir);
+  if (!Upper || !Lower)
+    return 39;
+
+  PVOID Context = NULL;
+  FSP_FSCTL_OPEN_FILE_INFO Info = {0};
+  UnreadableAttributes = Lower;
+  NTSTATUS R = OvlOpen(NULL, Dir, FILE_DIRECTORY_FILE, ProbeAccess, &Context, &Info.FileInfo);
+  UnreadableAttributes = NULL;
+  if (Context)
+    OvlClose(NULL, Context);
+  if (R != W32Err(ERROR_ACCESS_DENIED) || Context) {
+    fprintf(stderr, "Open lost the lower attribute error: status=0x%08lX\n", (ULONG)R);
+    return 40;
+  }
+
+  PCWSTR Paths[] = {Upper, Lower};
+  for (SIZE_T I = 0; I < ARRAYSIZE(Paths); ++I) {
+    UnreadableAttributes = Paths[I];
+    R = EnsureUpperParents(Child);
+    UnreadableAttributes = NULL;
+    if (R != W32Err(ERROR_ACCESS_DENIED) ||
+        GetFileAttributesW(Upper) != INVALID_FILE_ATTRIBUTES) {
+      fprintf(stderr, "Parent copy-up ignored a lookup error: layer=%zu status=0x%08lX\n",
+              I, (ULONG)R);
+      return 41;
+    }
+  }
+
+  free(Upper);
+  free(Lower);
+  return 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
   if (argc != 7 && argc != 5 && argc != 4 && argc != 3)
     return 2;
@@ -431,6 +469,8 @@ int wmain(int argc, wchar_t **argv) {
       Result = TestRenameLookupError();
     } else if (!wcscmp(argv[3], L"create-lookup")) {
       Result = TestCreateLookupError();
+    } else if (!wcscmp(argv[3], L"open-lookup")) {
+      Result = TestOpenLookupError();
     } else {
       Result = !wcscmp(argv[3], L"delete") ? TestDeleteScan() : 2;
     }

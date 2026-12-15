@@ -716,24 +716,29 @@ static NTSTATUS EnsureUpperDir(PCWSTR Rel) {
   PWSTR Upper = StrCat2(g_UpperRoot, Rel);
   if (!Upper)
     return STATUS_NO_MEMORY;
-  DWORD Attr = GetFileAttributesW(Upper);
-  if (Attr != INVALID_FILE_ATTRIBUTES) {
+  DWORD Attr;
+  NTSTATUS R = QueryPathAttributes(Upper, &Attr);
+  if (!NT_SUCCESS(R) || Attr != INVALID_FILE_ATTRIBUTES) {
     free(Upper);
+    if (!NT_SUCCESS(R))
+      return R;
     if (Attr & FILE_ATTRIBUTE_REPARSE_POINT)
       return STATUS_NOT_SUPPORTED;
     return (Attr & FILE_ATTRIBUTE_DIRECTORY) ? STATUS_SUCCESS : STATUS_OBJECT_PATH_NOT_FOUND;
   }
   BOOLEAN Hidden;
-  NTSTATUS R = QueryLowerHidden(Rel, TRUE, &Hidden);
+  R = QueryLowerHidden(Rel, TRUE, &Hidden);
   if (!NT_SUCCESS(R) || Hidden) {
     free(Upper);
     return NT_SUCCESS(R) ? STATUS_OBJECT_PATH_NOT_FOUND : R;
   }
-  PWSTR Lower;
-  DWORD LowerAttr = GetLowerAttributes(Rel, &Lower);
-  if (LowerAttr == INVALID_FILE_ATTRIBUTES) {
+  PWSTR Lower = StrCat2(g_LowerRoot, Rel);
+  DWORD LowerAttr;
+  R = Lower ? QueryPathAttributes(Lower, &LowerAttr) : STATUS_NO_MEMORY;
+  if (!NT_SUCCESS(R) || LowerAttr == INVALID_FILE_ATTRIBUTES) {
     free(Upper);
-    return STATUS_OBJECT_PATH_NOT_FOUND;
+    free(Lower);
+    return NT_SUCCESS(R) ? STATUS_OBJECT_PATH_NOT_FOUND : R;
   }
   R = (LowerAttr & FILE_ATTRIBUTE_REPARSE_POINT) ? STATUS_NOT_SUPPORTED :
       !(LowerAttr & FILE_ATTRIBUTE_DIRECTORY) ? STATUS_OBJECT_PATH_NOT_FOUND :
@@ -1707,11 +1712,11 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
         goto Opened;
     }
 
-    LowerAttr = GetFileAttributesW(Lower);
-    if (LowerAttr == INVALID_FILE_ATTRIBUTES) {
+    R = QueryPathAttributes(Lower, &LowerAttr);
+    if (!NT_SUCCESS(R) || LowerAttr == INVALID_FILE_ATTRIBUTES) {
       free(Upper);
       free(Lower);
-      return STATUS_OBJECT_NAME_NOT_FOUND;
+      return NT_SUCCESS(R) ? STATUS_OBJECT_NAME_NOT_FOUND : R;
     }
     BOOLEAN IsDir = (LowerAttr & FILE_ATTRIBUTE_DIRECTORY) != 0;
     if ((LowerAttr & FILE_ATTRIBUTE_REPARSE_POINT) &&

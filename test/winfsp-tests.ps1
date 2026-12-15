@@ -24,15 +24,17 @@ $patterns = @(
   'getsecurity_test', 'setsecurity_test', 'dirnotify_test', '+oplock*'
   '+security_stress_meta_test', '+querydir_nodup_test', '+querydir_single_test'
   'reparse*'
-  'stream_getfileinfo_test', 'stream_create_related_test'
-  'stream_create_test', 'stream_delete_test', 'stream_getstreaminfo_test'
+  # Overwriting the base currently preserves streams; mapped-stream rename
+  # fails on the backing target. The expire-cache case does not run here.
+  'stream*', '-stream_create_overwrite_test', '-stream_rename_flipflop_test'
+  '-stream_getstreaminfo_expire_cache_test'
 )
 $listArgs = $testFlags + '--list' + $patterns
 $listed = & $testExe @listArgs
 if ($LASTEXITCODE -ne 0) { throw "WinFsp --list failed: $LASTEXITCODE" }
 $cases = @($listed | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\w+_test$' })
 Write-Host "Selected WinFsp cases ($($cases.Count)): $($cases -join ', ')"
-if ($cases.Count -ne 73 -or @($cases | Sort-Object -Unique).Count -ne 73) {
+if ($cases.Count -ne 80 -or @($cases | Sort-Object -Unique).Count -ne 80) {
   throw 'Unexpected test selection for pinned WinFsp v2.2'
 }
 

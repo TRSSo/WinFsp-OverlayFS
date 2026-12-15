@@ -18,6 +18,8 @@ $patterns = @(
   'create*', '-create_backup_test', '-create_restore_test'
   'delete*', '-delete_ex_test'
   'rename*', '-rename_ex_test'
+  # The upstream expiry case has no external-mount body. The mount matrix
+  # verifies expiry with a live cursor and entries on both backing layers.
   'querydir*', '-querydir_expire_cache_test'
   'rdwr*', 'lock*', 'exec*', 'getfile*'
   'getvolinfo_test', 'setfileinfo_test', 'flush_test'

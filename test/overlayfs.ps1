@@ -449,6 +449,13 @@ function Test-MountedStreams([string] $Mount, [string] $Lower, [string] $Upper,
     Write-Host "PASS mounted file ADS / $Label / $Phase"
 }
 
+function Test-MountedDirectoryCache($Mount, $Upper, $Probe, $Label, $Phase, $TimeoutMs) {
+    $leaf = "dir-cache-$Phase"
+    & $Probe '--directory-cache' (Join-Path $Mount $leaf) (Join-Path $Upper $leaf) $TimeoutMs
+    if ($LASTEXITCODE -ne 0) { throw "Mounted directory cache regression: $LASTEXITCODE" }
+    Write-Host "PASS mounted directory cache / $Label / $Phase"
+}
+
 function Test-MountedStreamCache([string] $Mount, [string] $Upper, [string] $Probe,
                                  [string] $Label, [string] $Phase, [int] $TimeoutMs) {
     foreach ($kind in @('file', 'directory')) {

@@ -1075,3 +1075,57 @@ function Test-LegacyLowerDirectoryRename($Mount, $Upper, $Lower, $Probe, $Label,
     }
     if ($failed.Count) { throw "Legacy lower directory rename and retry failed: $Label / $Phase / $failed" }
 }
+
+function Assert-ExactName($Root, $Parent, $Name) {
+    $entries = [IO.Directory]::GetFileSystemEntries((Join-Path $Root $Parent)) |
+        ForEach-Object { [IO.Path]::GetFileName($_) } |
+        Where-Object { $_ -eq $Name }
+    if (@($entries).Count -ne 1 -or $entries -cne $Name) {
+        throw "Expected exactly '$Name' under '$Root\$Parent', got '$entries'"
+    }
+}
+
+function Test-LegacyCaseRename($Mount, $Upper, $Lower, $Probe, $Label, $Phase) {
+    $parent = "legacy-case-$Phase"
+    $null = [IO.Directory]::CreateDirectory((Join-Path $Upper $parent))
+    $src = "$parent\report.txt"
+    $dst = "$parent\REPORT.txt"
+    $upperSrc = Join-Path $Upper $src
+    [IO.File]::WriteAllText($upperSrc, 'a')
+    & $Probe '--legacy-case-rename' ([IO.Path]::Combine($Mount, $src)) ([IO.Path]::Combine($Mount, $dst)) $upperSrc (Join-Path $Upper "$parent\displaced.txt")
+    if ($LASTEXITCODE -ne 0) { throw "Legacy upper-file case rename failed: $Label / $Phase" }
+    Assert-Content $Mount $dst 'a'
+    Assert-ExactName $Upper $parent 'REPORT.txt'
+    Assert-ExactName $Mount $parent 'REPORT.txt'
+    Write-Host "PASS legacy case rename protects replacement / $Label / $Phase"
+
+    $src = "$parent\source"
+    $dst = "$parent\SOURCE"
+    & $Probe '--legacy-case-rename' ([IO.Path]::Combine($Mount, $src)) ([IO.Path]::Combine($Mount, $dst))
+    if ($LASTEXITCODE -ne 0) { throw "Legacy lower-directory case rename failed: $Label / $Phase" }
+    Assert-ExactName $Upper $parent 'SOURCE'
+    Assert-ExactName $Mount $parent 'SOURCE'
+    Assert-ExactName $Lower $parent 'source'
+    Assert-Content $Mount "$dst\child.txt" 'lower case child'
+    Assert-Content $Lower "$src\child.txt" 'lower case child'
+    if (![IO.File]::Exists((Join-Path $Lower "$dst\child.txt"))) { throw 'The lower mount must resolve both directory spellings' }
+    if ([IO.File]::Exists((Join-Path $Upper "$dst\child.txt"))) { throw 'Case-only rename should not copy lower descendants' }
+    if ($Phase -eq 'remount') {
+        [IO.File]::Delete((Join-Path $Mount "$dst\child.txt"))
+        foreach ($alias in @($src, $dst)) {
+            if ([IO.File]::Exists((Join-Path $Mount "$alias\child.txt"))) {
+                throw "Deleted lower child reappeared through casing alias: $alias"
+            }
+        }
+        Assert-Content $Lower "$src\child.txt" 'lower case child'
+    }
+    Write-Host "PASS legacy case rename preserves merged directory / $Label / $Phase"
+}
+
+function Test-LegacyCaseRemount($Mount, $Label) {
+    Assert-ExactName $Mount 'legacy-case-write' 'REPORT.txt'
+    Assert-ExactName $Mount 'legacy-case-write' 'SOURCE'
+    Assert-Content $Mount 'legacy-case-write\REPORT.txt' 'a'
+    Assert-Content $Mount 'legacy-case-write\SOURCE\child.txt' 'lower case child'
+    Write-Host "PASS legacy case rename spelling after remount / $Label"
+}

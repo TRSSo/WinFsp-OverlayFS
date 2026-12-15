@@ -189,10 +189,8 @@ function Test-PosixLinkCases($Mount, $Upper, $Lower, $Label, $Phase) {
         $isDir = $kind -in @('dir', 'junction', 'lower-dir')
         $type = if ($isDir) { 'dir' } else { 'file' }
         if ($kind -eq 'shadow') {
-            [IO.File]::WriteAllBytes((Join-Path $Upper $name), [byte[]]::new(0))
-            & $copyProbe '--link-control' 'create' $path "$targetName\value.txt" 'file'
+            & $copyProbe '--link-control' 'create' (Join-Path $Upper $name) "$targetName\value.txt" 'file'
         } elseif ($kind -eq 'dir') {
-            $null = [IO.Directory]::CreateDirectory($path)
             & $copyProbe '--link-control' 'create' $path $targetName 'dir'
         } elseif ($kind -eq 'junction') {
             $null = [IO.Directory]::CreateDirectory($path)

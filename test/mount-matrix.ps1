@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory)] [string] $OverlayPath,
     [Parameter(Mandatory)] [string] $CopyProbePath,
+    [string] $PosixMountPath,
     [switch] $Benchmark,
     [string] $WinFspVersion = $env:WINFSP_VER,
     [string] $WinFspArchive = $env:WINFSP_TESTS_NAME,
@@ -19,6 +20,7 @@ if (!$WinFspVersion -or !$WinFspArchive -or !$WinFspSha256 -or
 }
 $overlayExe = (Resolve-Path -LiteralPath $OverlayPath).Path
 $copyProbe = (Resolve-Path -LiteralPath $CopyProbePath).Path
+$posixExe = if ($PosixMountPath) { (Resolve-Path -LiteralPath $PosixMountPath).Path }
 $root = Join-Path $env:RUNNER_TEMP ("overlay matrix " + [guid]::NewGuid())
 $sdk = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'WinFsp'
 $bin = Join-Path $sdk 'bin'
@@ -83,6 +85,32 @@ function Invoke-Memfs([string] $Name, [scriptblock] $Body) {
 function Assert-NativeEa([string] $Mode, [string] $Path) {
     & $copyProbe '--native-ea' $Mode $Path
     if ($LASTEXITCODE -ne 0) { throw "Backing EA $Mode failed: $Path ($LASTEXITCODE)" }
+}
+
+
+function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase) {
+    $cases = @('upper', 'shadow', 'lower')
+    foreach ($kind in $cases) {
+        $name = "posix-probe-$Phase-$kind"
+        if ($kind -ne 'lower') { [IO.File]::WriteAllText((Join-Path $Upper $name), 'u') }
+    }
+    # O: is not visible to the PowerShell provider until the mount is ready.
+    $ready = [IO.Path]::Combine($Mount, 'config.txt')
+    $server = Start-Filesystem $posixExe @('-l', $Lower, '-u', $Upper, '-m', $MountPoint)
+    try {
+        Wait-Path $ready $server
+        foreach ($kind in $cases) {
+            $name = "posix-probe-$Phase-$kind"
+            & $copyProbe '--posix-mounted-unlink' $kind ([IO.Path]::Combine($Mount, $name))
+            if ($LASTEXITCODE -ne 0) { throw "Mounted POSIX unlink failed: $Label / $Phase / $kind" }
+            Assert-Content $Upper $name 'n'
+            if ($kind -ne 'upper') { Assert-Content $Lower $name 'l' }
+            Write-Host "PASS live mounted POSIX unlink / $Label / $Phase / $kind"
+        }
+    } finally {
+        Stop-Filesystem $server
+        Wait-Path $ready $null -Unmounted
+    }
 }
 
 function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
@@ -366,6 +394,10 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             Stop-Filesystem $overlay
         }
         Wait-Path $visible $null -Unmounted
+        if ($posixExe -and $phase -in @('write', 'remount')) {
+            try { Test-PosixLiveMount $mount $mountPoint $Upper $Lower $Label $phase }
+            catch { $errors.Add(('POSIX {0}: {1}' -f $phase, $_.Exception.GetBaseException().Message)) }
+        }
     }
     if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
 }
@@ -375,6 +407,11 @@ try {
     if ($fs -ne 'NTFS') { throw "Expected NTFS runner backing volume, got $fs" }
     [IO.File]::WriteAllText((Join-Path $seed 'config.txt'), 'seed')
     [IO.File]::WriteAllText((Join-Path $seed 'ads-live.txt'), 'ADS host main data')
+    foreach ($phase in @('write', 'remount')) {
+        foreach ($kind in @('shadow', 'lower')) {
+            [IO.File]::WriteAllText((Join-Path $seed "posix-probe-$Phase-$kind"), 'l')
+        }
+    }
     foreach ($name in @('posix-unlink-shadow', 'posix-unlink-lower')) {
         [IO.File]::WriteAllBytes((Join-Path $seed $name), [byte[]]@(108))
     }

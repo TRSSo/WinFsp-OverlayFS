@@ -2138,7 +2138,55 @@ End:
   return Step ? 181 : 0;
 }
 
+
+static int TestPosixMountedUnlink(PCWSTR Path, BOOL LowerOnly) {
+  HANDLE Old = INVALID_HANDLE_VALUE, Del = INVALID_HANDLE_VALUE, New = INVALID_HANDLE_VALUE;
+  CHAR Original = LowerOnly ? 'l' : 'u';
+  ULONG Disposition = 3; /* DELETE | POSIX_SEMANTICS */
+  int Step = 1;
+  Old = OpenPosixProbeFile(Path, LowerOnly ? GENERIC_READ : GENERIC_READ | GENERIC_WRITE,
+                          OPEN_EXISTING);
+  if (!ReadPosixProbeByte(Old, Original))
+    goto End;
+  Step = 2;
+  Del = OpenPosixProbeFile(Path, DELETE, OPEN_EXISTING);
+  if (Del == INVALID_HANDLE_VALUE ||
+      !SetFileInformationByHandle(Del, FileDispositionInfoEx, &Disposition, sizeof Disposition))
+    goto End;
+  CloseHandle(Del);
+  Del = INVALID_HANDLE_VALUE;
+  Step = 3;
+  if (!PosixPathIs(Path, 0) || !ReadPosixProbeByte(Old, Original))
+    goto End;
+  Step = 4;
+  New = OpenPosixProbeFile(Path, GENERIC_READ | GENERIC_WRITE, CREATE_NEW);
+  if (!WritePosixProbeByte(New, 'n') || !PosixPathIs(Path, 'n') ||
+      !ReadPosixProbeByte(Old, Original))
+    goto End;
+  Step = 5;
+  if (!LowerOnly && (SetFilePointer(Old, 0, NULL, FILE_BEGIN) != 0 ||
+      !WritePosixProbeByte(Old, 'x') || !ReadPosixProbeByte(Old, 'x') ||
+      !ReadPosixProbeByte(New, 'n')))
+    goto End;
+  /* Closing the last old handle must not affect the replacement. */
+  CloseHandle(Old);
+  Old = INVALID_HANDLE_VALUE;
+  if (!ReadPosixProbeByte(New, 'n') || !PosixPathIs(Path, 'n'))
+    goto End;
+  Step = 0;
+
+End:
+  if (Step) fprintf(stderr, "Mounted POSIX unlink failed: %ls step=%d last=%lu\n",
+                    Path, Step, GetLastError());
+  if (New != INVALID_HANDLE_VALUE) CloseHandle(New);
+  if (Del != INVALID_HANDLE_VALUE) CloseHandle(Del);
+  if (Old != INVALID_HANDLE_VALUE) CloseHandle(Old);
+  return Step ? 182 : 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 4 && !wcscmp(argv[1], L"--posix-mounted-unlink"))
+    return TestPosixMountedUnlink(argv[3], !wcscmp(argv[2], L"lower"));
   if (argc == 4 && !wcscmp(argv[1], L"--posix-boundary"))
     return TestPosixBoundary(argv[3], !wcscmp(argv[2], L"native"));
   if (argc == 5 && !wcscmp(argv[1], L"--directory-cache"))

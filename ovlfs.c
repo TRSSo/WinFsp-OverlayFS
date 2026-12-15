@@ -2131,19 +2131,19 @@ static NTSTATUS OvlWrite(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PVOID Buffer,
   if (Length == 0)
     return GetFileInfoFromHandle(Desc->Handle, FileInfo);
 
-  if (WriteToEndOfFile) {
+  if (WriteToEndOfFile || ConstrainedIo) {
     LARGE_INTEGER fs;
     if (!GetFileSizeEx(Desc->Handle, &fs))
       return W32Err(GetLastError());
-    Offset = (UINT64)fs.QuadPart;
-  } else if (ConstrainedIo) {
-    LARGE_INTEGER fs;
-    if (!GetFileSizeEx(Desc->Handle, &fs))
-      return W32Err(GetLastError());
-    if (Offset >= (UINT64)fs.QuadPart)
-      return GetFileInfoFromHandle(Desc->Handle, FileInfo);
-    if (Offset > (UINT64)fs.QuadPart - Length)
-      Length = (ULONG)((UINT64)fs.QuadPart - Offset);
+    if (WriteToEndOfFile)
+      Offset = (UINT64)fs.QuadPart;
+    if (ConstrainedIo) {
+      if (Offset >= (UINT64)fs.QuadPart)
+        return GetFileInfoFromHandle(Desc->Handle, FileInfo);
+      UINT64 Remaining = (UINT64)fs.QuadPart - Offset;
+      if (Length > Remaining)
+        Length = (ULONG)Remaining;
+    }
   }
 
   NTSTATUS R = TransferData(Desc, TRUE, Buffer, Offset, Length, PBytesTransferred);

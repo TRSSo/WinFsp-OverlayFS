@@ -144,6 +144,9 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                     throw 'CreateNew did not publish an upper file after the backing error cleared'
                 }
                 Write-Host "PASS create stops on backing lookup errors and can retry / $Label"
+                & $copyProbe $Lower $Upper 'constrained-write'
+                if ($LASTEXITCODE -ne 0) { throw "Constrained write failed its checks: $LASTEXITCODE" }
+                Write-Host "PASS constrained writes stop at EOF / $Label"
                 & $copyProbe $Lower $Upper 'basic-info'
                 if ($LASTEXITCODE -ne 0) { throw "Basic information update failed its checks: $LASTEXITCODE" }
                 Write-Host "PASS basic information updates use one backing operation / $Label"

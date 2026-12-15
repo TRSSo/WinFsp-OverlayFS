@@ -30,7 +30,7 @@ $listed = & $testExe @listArgs
 if ($LASTEXITCODE -ne 0) { throw "WinFsp --list failed: $LASTEXITCODE" }
 $cases = @($listed | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\w+_test$' })
 Write-Host "Selected WinFsp cases ($($cases.Count)): $($cases -join ', ')"
-if ($cases.Count -ne 66 -or @($cases | Sort-Object -Unique).Count -ne 64) {
+if ($cases.Count -ne 66 -or @($cases | Sort-Object -Unique).Count -ne 66) {
   throw 'Unexpected test selection for pinned WinFsp v2.2B4'
 }
 

@@ -1697,6 +1697,7 @@ static BOOL ReplaceCacheTestStream(PCWSTR Host) {
 /* Keep one public enumeration open across a backing change and expiry.
    A new enumeration must then see the new complete set. */
 static BOOL ReadCacheTestListing(PCWSTR Path, PCWSTR Backing, DWORD Pause, PDWORD Mask) {
+  *Mask = 0;
   WIN32_FIND_STREAM_DATA Data;
   HANDLE Find = FindFirstStreamW(Path, FindStreamInfoStandard, &Data, 0);
   if (Find == INVALID_HANDLE_VALUE) {
@@ -1784,6 +1785,9 @@ static int TestMountedStreamCache(BOOLEAN Directory, PCWSTR Path, PCWSTR Backing
   if (!Ok)
     fprintf(stderr, "Stream cache did not produce the required snapshot: %08lX -> %08lX, got %08lX\n",
             Before, After, Seen);
+  else
+    fprintf(stdout, "ADS cache refreshed within %llu ms\n",
+            (unsigned long long)(GetTickCount64() - Start));
   CloseHandle(Keep);
   BOOL Removed = Directory ? RemoveDirectoryW(Path) : DeleteFileW(Path);
   return Ok && Removed ? 0 : 176;

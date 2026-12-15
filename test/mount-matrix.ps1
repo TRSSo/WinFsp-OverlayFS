@@ -104,6 +104,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             if ($phase -eq 'remount') { Test-CopyStageRecovered $Upper $Label }
             if ($phase -in @('write', 'remount')) {
                 Test-RecreatedDirectory $mount $Lower $phase
+                Test-RelativeLinks $mount $Upper $Lower $phase
                 $mode = if ($drive) { 'Drive' } else { 'Directory' }
                 Write-Host "=== Official WinFsp suite: $Label / $mode ==="
                 $work = Join-Path $root "$Label-$mode"
@@ -129,6 +130,7 @@ try {
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'reset-dir\child'))
     [IO.File]::WriteAllText((Join-Path $seed 'reset-dir\old.txt'), 'old root data')
     [IO.File]::WriteAllText((Join-Path $seed 'reset-dir\child\old.txt'), 'old nested data')
+    [IO.File]::WriteAllText((Join-Path $root 'outside-probe.txt'), 'outside fixture')
     $data = [byte[]]::new(1MB + 17)
     $data[0] = 37
     $data[$data.Length - 1] = 99
@@ -160,6 +162,7 @@ try {
     $null = [IO.Directory]::CreateDirectory($dwarfsUpper)
     $ntfsLower = Join-Path $root 'ntfs-lower'
     Copy-Item -LiteralPath $seed -Destination $ntfsLower -Recurse
+    New-RelativeLinkFixture $ntfsLower
     $failures = [Collections.Generic.List[string]]::new()
     try { Invoke-LayerCase $ntfsLower $ntfsUpper 'ntfs-ntfs' -NtfsFixtures }
     catch { $failures.Add("NTFS / NTFS: $($_.Exception.GetBaseException().Message)") }
@@ -222,6 +225,7 @@ public static class MatrixWinFsp {
         $identity.Dispose()
     }
 
+    New-RelativeLinkFixture $seed
     $image = Join-Path $root 'fixture.dwarfs'
     & $mkdwarfsExe[0].FullName -i $seed -o $image "--set-owner=$owner" "--set-group=$group" '--chmod=u+w'
     if ($LASTEXITCODE -ne 0) { throw 'mkdwarfs failed' }

@@ -101,7 +101,8 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             if ([IO.DriveInfo]::GetDrives().Name -contains $mount) { throw 'Test drive O: is already occupied' }
         }
         $visible = [IO.Path]::Combine($mount, 'config.txt')
-        $overlay = Start-Filesystem $overlayExe @('-l', $Lower, '-u', $Upper, '-m', $mountPoint)
+        $cacheTimeoutMs = 1000
+        $overlay = Start-Filesystem $overlayExe @('-l', $Lower, '-u', $Upper, '-m', $mountPoint, '-i', [string]$cacheTimeoutMs)
         try {
             Wait-Path $visible $overlay
             Test-OverlayState $mount $Upper $Lower $phase
@@ -302,6 +303,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-VolumeAbsoluteLinks $mount $Lower $copyProbe $phase
                 Test-OpaqueReparseData $mount (Join-Path $root "$Label-host-targets") $Upper $copyProbe $phase
                 Test-MountedStreams $mount $Lower $Upper $Label $phase
+                Test-MountedStreamCache $mount $Upper $copyProbe $Label $phase $cacheTimeoutMs
                 Test-MountedDirectoryStreams $mount $Lower $Upper $copyProbe $Label $phase
                 if ($Label -eq 'ntfs-ntfs') {
                     Assert-NativeEa 'check' (Join-Path $Lower 'directory-ads')

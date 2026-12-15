@@ -2374,7 +2374,140 @@ End:
   return Step ? 185 : 0;
 }
 
+
+static HANDLE OpenPosixAds(PCWSTR Path, DWORD Access, DWORD Disposition) {
+  return CreateFileW(Path, Access, OVL_SHARE, NULL, Disposition,
+                     FILE_FLAG_BACKUP_SEMANTICS, NULL);
+}
+
+static BOOL AdsHasByte(PCWSTR Path, CHAR Byte) {
+  HANDLE H = OpenPosixAds(Path, GENERIC_READ, OPEN_EXISTING);
+  BOOL Ok = ReadPosixProbeByte(H, Byte);
+  if (H != INVALID_HANDLE_VALUE)
+    CloseHandle(H);
+  return Ok;
+}
+
+static BOOL AdsHostIntact(PCWSTR Host, PCWSTR Sibling, BOOL Directory) {
+  DWORD Attr = GetFileAttributesW(Host);
+  return Attr != INVALID_FILE_ATTRIBUTES &&
+         (Directory ? !!(Attr & FILE_ATTRIBUTE_DIRECTORY) : PosixPathIs(Host, 'h')) &&
+         AdsHasByte(Sibling, 'k');
+}
+
+static int TestPosixAds(PCWSTR Host, BOOL Directory, BOOL Overlay) {
+  PWSTR Path = StrCat2(Host, L":DeleteMe:$DATA"), Sibling = StrCat2(Host, L":KeepMe:$DATA");
+  HANDLE Old = INVALID_HANDLE_VALUE, Del = INVALID_HANDLE_VALUE, New = INVALID_HANDLE_VALUE;
+  ULONG Flags = 3; /* DELETE | POSIX_SEMANTICS */
+  DWORD Error = 0, ReopenError = 0, Conflict = 0;
+  const char *Result = "unclassified", *Reopened = "not-tested";
+  int Step = 1;
+  if (!Path || !Sibling)
+    goto End;
+  if (Directory) {
+    if (!CreateDirectoryW(Host, NULL))
+      goto End;
+  } else {
+    HANDLE H = OpenPosixProbeFile(Host, GENERIC_WRITE, CREATE_NEW);
+    BOOL Ok = WritePosixProbeByte(H, 'h');
+    if (H != INVALID_HANDLE_VALUE) CloseHandle(H);
+    if (!Ok)
+      goto End;
+  }
+  HANDLE H = OpenPosixAds(Sibling, GENERIC_WRITE, CREATE_NEW);
+  BOOL Ok = WritePosixProbeByte(H, 'k');
+  if (H != INVALID_HANDLE_VALUE) CloseHandle(H);
+  if (!Ok)
+    goto End;
+  Old = OpenPosixAds(Path, GENERIC_READ | GENERIC_WRITE, CREATE_NEW);
+  Del = OpenPosixAds(Path, DELETE, OPEN_EXISTING);
+  if (Del == INVALID_HANDLE_VALUE || !WritePosixProbeByte(Old, 'a'))
+    goto End;
+
+  if (!Overlay) {
+    /* Observe same-stream reopen without setting any disposition on the
+       reopened handle: it may be unsupported or refer to the host instead. */
+    H = ReOpenFile(Old, GENERIC_READ, OVL_SHARE, FILE_FLAG_BACKUP_SEMANTICS);
+    if (H == INVALID_HANDLE_VALUE) {
+      ReopenError = GetLastError();
+      Reopened = "rejected";
+    } else {
+      Reopened = ReadPosixProbeByte(H, 'a') ? "same-stream" : "not-same-stream";
+      CloseHandle(H);
+    }
+  }
+
+  Step = 2;
+  if (!SetFileInformationByHandle(Del, FileDispositionInfoEx, &Flags, sizeof Flags))
+    Error = GetLastError();
+  CloseHandle(Del);
+  Del = INVALID_HANDLE_VALUE;
+  if (!AdsHostIntact(Host, Sibling, Directory) || !ReadPosixProbeByte(Old, 'a'))
+    goto End;
+  if (Overlay || Error) {
+    if (!Error || (Overlay && Error != ERROR_NOT_SUPPORTED) || !AdsHasByte(Path, 'a'))
+      goto End;
+    Result = "rejected";
+  } else {
+    Step = 3;
+    New = OpenPosixAds(Path, GENERIC_READ | GENERIC_WRITE, CREATE_NEW);
+    if (New == INVALID_HANDLE_VALUE) {
+      Conflict = GetLastError();
+      CloseHandle(Old);
+      Old = INVALID_HANDLE_VALUE;
+      New = OpenPosixAds(Path, GENERIC_READ | GENERIC_WRITE, CREATE_NEW);
+      Result = "deferred";
+    } else
+      Result = "immediate";
+    if (!WritePosixProbeByte(New, 'n') || !AdsHasByte(Path, 'n') ||
+        (Old != INVALID_HANDLE_VALUE && !ReadPosixProbeByte(Old, 'a')))
+      goto End;
+  }
+  if (Old != INVALID_HANDLE_VALUE) {
+    CloseHandle(Old);
+    Old = INVALID_HANDLE_VALUE;
+  }
+  if (New != INVALID_HANDLE_VALUE) {
+    CloseHandle(New);
+    New = INVALID_HANDLE_VALUE;
+  }
+  if (Overlay) {
+    /* Legacy stream disposition must still work, with no base-file whiteout. */
+    Step = 4;
+    Del = OpenPosixAds(Path, DELETE, OPEN_EXISTING);
+    FILE_DISPOSITION_INFO Legacy = {TRUE};
+    if (Del == INVALID_HANDLE_VALUE ||
+        !SetFileInformationByHandle(Del, FileDispositionInfo, &Legacy, sizeof Legacy))
+      goto End;
+    CloseHandle(Del);
+    Del = INVALID_HANDLE_VALUE;
+    H = OpenPosixAds(Path, GENERIC_READ, OPEN_EXISTING);
+    if (H != INVALID_HANDLE_VALUE) {
+      CloseHandle(H);
+      goto End;
+    }
+    if (GetLastError() != ERROR_FILE_NOT_FOUND)
+      goto End;
+  }
+  if (AdsHostIntact(Host, Sibling, Directory))
+    Step = 0;
+
+End:
+  fprintf(Step ? stderr : stdout,
+          "POSIX ADS %s %s: %s, disposition=%lu, create=%lu, reopen=%s:%lu, step=%d, path=%ls\n",
+          Overlay ? "overlay" : "native", Directory ? "directory" : "file", Result,
+          Error, Conflict, Reopened, ReopenError, Step, Host);
+  if (New != INVALID_HANDLE_VALUE) CloseHandle(New);
+  if (Del != INVALID_HANDLE_VALUE) CloseHandle(Del);
+  if (Old != INVALID_HANDLE_VALUE) CloseHandle(Old);
+  free(Path); free(Sibling);
+  return Step ? 186 : 0;
+}
+
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 5 && !wcscmp(argv[1], L"--posix-ads"))
+    return TestPosixAds(argv[4], !wcscmp(argv[3], L"directory"), !wcscmp(argv[2], L"overlay"));
   if ((argc == 4 || argc == 5) && !wcscmp(argv[1], L"--posix-directory"))
     return TestPosixDirectoryUnlink(argv[2], wcstoul(argv[3], NULL, 10), argc == 5);
   if (argc == 4 && !wcscmp(argv[1], L"--require-posix-volume"))

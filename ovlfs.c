@@ -404,14 +404,46 @@ static PWSTR WhiteoutPathOf(PCWSTR Rel) {
   return p;
 }
 
-/* 检查指定相对路径是否存在 whiteout 标记 */
+static NTSTATUS QueryWhiteout(PCWSTR Rel, BOOLEAN *Hidden) {
+  PWSTR Path = WhiteoutPathOf(Rel);
+  if (!Path)
+    return STATUS_NO_MEMORY;
+  DWORD Attr = GetFileAttributesW(Path);
+  DWORD Error = Attr == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+  free(Path);
+  *Hidden = Attr != INVALID_FILE_ATTRIBUTES;
+  return MissingPath(Error) ? STATUS_SUCCESS : W32Err(Error);
+}
+
 static BOOLEAN WhiteoutExistsAt(PCWSTR Rel) {
-  PWSTR wp = WhiteoutPathOf(Rel);
-  if (!wp)
-    return FALSE;
-  BOOLEAN b = GetFileAttributesW(wp) != INVALID_FILE_ATTRIBUTES;
-  free(wp);
-  return b;
+  BOOLEAN Hidden;
+  return NT_SUCCESS(QueryWhiteout(Rel, &Hidden)) && Hidden;
+}
+
+/* A directory recreated in upper keeps its entry's whiteout. Upper
+   names still win, but no backing lower entry below it is visible. */
+static NTSTATUS QueryLowerHidden(PCWSTR Rel, BOOLEAN IncludeLeaf, BOOLEAN *Hidden) {
+  *Hidden = FALSE;
+  if (!*Rel || (Rel[0] == L'\\' && !Rel[1]))
+    return STATUS_SUCCESS;
+  PCWSTR First = wcschr(Rel + 1, L'\\');
+  if (First) {
+    PWSTR Copy = StrDup(Rel);
+    if (!Copy)
+      return STATUS_NO_MEMORY;
+    NTSTATUS R = STATUS_SUCCESS;
+    for (PWSTR End = Copy + (First - Rel); End && End[1]; End = wcschr(End + 1, L'\\')) {
+      *End = 0;
+      R = QueryWhiteout(Copy, Hidden);
+      *End = L'\\';
+      if (!NT_SUCCESS(R) || *Hidden)
+        break;
+    }
+    free(Copy);
+    if (!NT_SUCCESS(R) || *Hidden)
+      return R;
+  }
+  return IncludeLeaf ? QueryWhiteout(Rel, Hidden) : STATUS_SUCCESS;
 }
 
 /* 在合并视图 (upper 优先，其次 lower) 中查找文件属性 */
@@ -425,7 +457,8 @@ static BOOLEAN MergedLookup(PCWSTR Rel, PUINT32 PAttr) {
       return TRUE;
     }
   }
-  if (WhiteoutExistsAt(Rel))
+  BOOLEAN Hidden;
+  if (!NT_SUCCESS(QueryLowerHidden(Rel, TRUE, &Hidden)) || Hidden)
     return FALSE;
   PWSTR Lower = StrCat2(g_LowerRoot, Rel);
   if (Lower) {
@@ -477,12 +510,18 @@ static NTSTATUS EnsureUpperDir(PCWSTR Rel) {
     free(Upper);
     return STATUS_SUCCESS;
   }
+  BOOLEAN Hidden;
+  NTSTATUS R = QueryLowerHidden(Rel, TRUE, &Hidden);
+  if (!NT_SUCCESS(R) || Hidden) {
+    free(Upper);
+    return NT_SUCCESS(R) ? STATUS_OBJECT_PATH_NOT_FOUND : R;
+  }
   PWSTR Lower;
   if (!IsLowerExists(Rel, &Lower)) {
     free(Upper);
     return STATUS_OBJECT_PATH_NOT_FOUND;
   }
-  NTSTATUS R = CopyUpperDirectory(Lower, Upper);
+  R = CopyUpperDirectory(Lower, Upper);
   if (NT_SUCCESS(R))
     CopyFileMeta(Lower, Upper);
   free(Upper);
@@ -1197,22 +1236,12 @@ static NTSTATUS OvlGetSecurityByName(FSP_FILE_SYSTEM *Fs, PCWSTR Name,
   if (R != STATUS_OBJECT_NAME_NOT_FOUND && R != STATUS_OBJECT_PATH_NOT_FOUND)
     goto Done;
 
-  PWSTR Marker = WhiteoutPathOf(Name);
-  if (!Marker) {
-    R = STATUS_NO_MEMORY;
+  BOOLEAN Hidden;
+  NTSTATUS Visibility = QueryLowerHidden(Name, TRUE, &Hidden);
+  if (!NT_SUCCESS(Visibility))
+    R = Visibility;
+  if (!NT_SUCCESS(Visibility) || Hidden)
     goto Done;
-  }
-  DWORD MarkerAttr = GetFileAttributesW(Marker);
-  DWORD Error = MarkerAttr == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
-  free(Marker);
-  if (Error == ERROR_SUCCESS) {
-    R = STATUS_OBJECT_NAME_NOT_FOUND;
-    goto Done;
-  }
-  if (!MissingPath(Error)) {
-    R = W32Err(Error);
-    goto Done;
-  }
   PWSTR Lower = StrCat2(g_LowerRoot, Name);
   if (!Lower) {
     R = STATUS_NO_MEMORY;
@@ -1275,24 +1304,35 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   PWSTR Upper = StrCat2(g_UpperRoot, FileName);
   if (!Upper)
     return STATUS_NO_MEMORY;
-  PWSTR Lower = 0;
-  BOOLEAN LowerExists = IsLowerExists(FileName, &Lower);
-  BOOLEAN IsDir = (CreateOptions & FILE_DIRECTORY_FILE) != 0;
-  /* A hidden lower file is not a collision, but keep tracking it so that
-     deleting its replacement creates a whiteout again. Do not resurrect
-     lower directory contents by clearing a directory whiteout here. */
-  if (GetFileAttributesW(Upper) != INVALID_FILE_ATTRIBUTES ||
-      (LowerExists && (IsDir || !WhiteoutExistsAt(FileName) ||
-                       (GetFileAttributesW(Lower) & FILE_ATTRIBUTE_DIRECTORY)))) {
-    free(Upper);
-    free(Lower);
-    return STATUS_OBJECT_NAME_COLLISION;
-  }
-
-  NTSTATUS R = EnsureUpperParents(FileName);
+  BOOLEAN ParentHidden;
+  NTSTATUS R = QueryLowerHidden(FileName, FALSE, &ParentHidden);
   if (!NT_SUCCESS(R)) {
     free(Upper);
     return R;
+  }
+  PWSTR Lower = NULL;
+  BOOLEAN LowerExists = !ParentHidden && IsLowerExists(FileName, &Lower);
+  BOOLEAN IsDir = (CreateOptions & FILE_DIRECTORY_FILE) != 0;
+  BOOLEAN Hidden = FALSE;
+  if (LowerExists)
+    R = QueryWhiteout(FileName, &Hidden);
+  if (NT_SUCCESS(R) && (GetFileAttributesW(Upper) != INVALID_FILE_ATTRIBUTES ||
+      (LowerExists && (!Hidden || (!IsDir &&
+                       (GetFileAttributesW(Lower) & FILE_ATTRIBUTE_DIRECTORY))))))
+    R = STATUS_OBJECT_NAME_COLLISION;
+  if (NT_SUCCESS(R))
+    R = EnsureUpperParents(FileName);
+  if (!NT_SUCCESS(R)) {
+    free(Upper);
+    free(Lower);
+    return R;
+  }
+
+  /* An exact whiteout is retained for a replacement directory. */
+  if (IsDir) {
+    free(Lower);
+    Lower = NULL;
+    LowerExists = FALSE;
   }
 
   SECURITY_ATTRIBUTES Sa = {sizeof Sa, SecurityDescriptor, FALSE};
@@ -1324,7 +1364,8 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
       return R;
     }
   }
-  RemoveWhiteout(FileName);
+  if (!IsDir)
+    RemoveWhiteout(FileName);
 
   OVL_DESC *d = AllocDesc(FileName, Upper, Lower, h, IsDir, TRUE, LowerExists);
   if (!d) {
@@ -1370,12 +1411,19 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   PWSTR Lower = 0;
   BOOLEAN LowerExists = FALSE;
   BOOLEAN Copied = FALSE;
-  NTSTATUS R;
+  BOOLEAN Hidden;
+  NTSTATUS R = QueryLowerHidden(FileName, TRUE, &Hidden);
+  if (!NT_SUCCESS(R)) {
+    if (UpperExists)
+      CloseHandle(h);
+    free(Upper);
+    return R;
+  }
 
   if (UpperExists) {
-    LowerExists = IsLowerExists(FileName, &Lower);
+    LowerExists = !Hidden && IsLowerExists(FileName, &Lower);
   } else {
-    if (WhiteoutExistsAt(FileName)) {
+    if (Hidden) {
       free(Upper);
       return STATUS_OBJECT_NAME_NOT_FOUND;
     }
@@ -1782,7 +1830,10 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
       return STATUS_ACCESS_DENIED;
   }
 
-  NTSTATUS R = EnsureUpperParents(NewFileName);
+  BOOLEAN LowerHidden;
+  NTSTATUS R = QueryLowerHidden(NewFileName, Desc->IsDirectory, &LowerHidden);
+  if (NT_SUCCESS(R))
+    R = EnsureUpperParents(NewFileName);
   if (!NT_SUCCESS(R))
     return R;
 
@@ -1827,7 +1878,8 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
       return R;
     PurgeWhiteoutsRecursive(NewUpper);
   }
-  RemoveWhiteout(NewFileName);
+  if (!Desc->IsDirectory)
+    RemoveWhiteout(NewFileName);
 
   free(Desc->UpperPath);
   Desc->UpperPath = NewUpper;
@@ -1836,7 +1888,7 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   Desc->RelName = RelName;
 
   free(Desc->LowerPath);
-  Desc->LowerExists = IsLowerExists(Desc->RelName, &Desc->LowerPath);
+  Desc->LowerExists = !LowerHidden && IsLowerExists(Desc->RelName, &Desc->LowerPath);
   if (!Desc->LowerExists)
     Desc->LowerPath = 0;
   else if (Desc->IsDirectory && !CaseOnly)
@@ -1973,9 +2025,11 @@ static NTSTATUS OvlGetDirInfoByName(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   free(Upper);
 
   if (F == INVALID_HANDLE_VALUE) {
-    if (WhiteoutExistsAt(ChildRel)) {
+    BOOLEAN Hidden;
+    NTSTATUS R = QueryLowerHidden(ChildRel, TRUE, &Hidden);
+    if (!NT_SUCCESS(R) || Hidden) {
       free(ChildRel);
-      return STATUS_OBJECT_NAME_NOT_FOUND;
+      return NT_SUCCESS(R) ? STATUS_OBJECT_NAME_NOT_FOUND : R;
     }
 
     PWSTR Lower = StrCat2(g_LowerRoot, ChildRel);

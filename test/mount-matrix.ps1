@@ -103,6 +103,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             if ($phase -eq 'write') { Test-AtomicCopyUp $mount $Upper $Lower $copyProbe $Label }
             if ($phase -eq 'remount') { Test-CopyStageRecovered $Upper $Label }
             if ($phase -in @('write', 'remount')) {
+                Test-RecreatedDirectory $mount $Lower $phase
                 $mode = if ($drive) { 'Drive' } else { 'Directory' }
                 Write-Host "=== Official WinFsp suite: $Label / $mode ==="
                 $work = Join-Path $root "$Label-$mode"
@@ -125,6 +126,9 @@ try {
     if ($fs -ne 'NTFS') { throw "Expected NTFS runner backing volume, got $fs" }
     [IO.File]::WriteAllText((Join-Path $seed 'config.txt'), 'seed')
     [IO.File]::WriteAllText((Join-Path $seed 'remove-me.txt'), 'lower')
+    $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'reset-dir\child'))
+    [IO.File]::WriteAllText((Join-Path $seed 'reset-dir\old.txt'), 'old root data')
+    [IO.File]::WriteAllText((Join-Path $seed 'reset-dir\child\old.txt'), 'old nested data')
     $data = [byte[]]::new(1MB + 17)
     $data[0] = 37
     $data[$data.Length - 1] = 99

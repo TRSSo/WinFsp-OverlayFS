@@ -2149,7 +2149,18 @@ static int TestPosixMountedUnlink(PCWSTR Path, BOOL LowerOnly) {
   if (!ReadPosixProbeByte(Old, Original))
     goto End;
   Step = 2;
-  Del = OpenPosixProbeFile(Path, DELETE, OPEN_EXISTING);
+  DWORD Access = DELETE | GENERIC_READ | (LowerOnly ? 0 : GENERIC_WRITE);
+  ULONG Keep = 0; /* DO_NOT_DELETE */
+  Del = OpenPosixProbeFile(Path, Access, OPEN_EXISTING);
+  if (Del == INVALID_HANDLE_VALUE ||
+      !SetFileInformationByHandle(Del, FileDispositionInfoEx, &Disposition, sizeof Disposition) ||
+      !SetFileInformationByHandle(Del, FileDispositionInfoEx, &Keep, sizeof Keep))
+    goto End;
+  CloseHandle(Del);
+  Del = INVALID_HANDLE_VALUE;
+  if (!PosixPathIs(Path, Original) || !ReadPosixProbeByte(Old, Original))
+    goto End;
+  Del = OpenPosixProbeFile(Path, Access, OPEN_EXISTING);
   if (Del == INVALID_HANDLE_VALUE ||
       !SetFileInformationByHandle(Del, FileDispositionInfoEx, &Disposition, sizeof Disposition))
     goto End;

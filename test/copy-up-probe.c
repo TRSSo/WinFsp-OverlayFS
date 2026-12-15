@@ -11,7 +11,7 @@ static PCWSTR SourceOpenPath, DestinationOpenPath;
 static BOOL DenySourceOpen;
 static const DWORD ProbeAccess = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 static BOOL FailFindNext, ProbeDelete;
-static PCWSTR UnreadableMarker, LookupPath;
+static PCWSTR UnreadableAttributes, LookupPath;
 static DWORD LookupError;
 
 static HANDLE WINAPI TestFindFirstFileEx(PCWSTR Path, FINDEX_INFO_LEVELS Level, LPVOID Data,
@@ -31,7 +31,7 @@ static HANDLE WINAPI TestFindFirstFileEx(PCWSTR Path, FINDEX_INFO_LEVELS Level, 
 }
 
 static DWORD WINAPI TestGetFileAttributes(PCWSTR Path) {
-  if (UnreadableMarker && !wcscmp(Path, UnreadableMarker)) {
+  if (UnreadableAttributes && !wcscmp(Path, UnreadableAttributes)) {
     SetLastError(ERROR_ACCESS_DENIED);
     return INVALID_FILE_ATTRIBUTES;
   }
@@ -240,9 +240,9 @@ static int TestDeleteScan(void) {
   if (FailFindNext || GetFileAttributesW(Marker) != INVALID_FILE_ATTRIBUTES)
     return 18;
 
-  UnreadableMarker = ChildMarker;
+  UnreadableAttributes = ChildMarker;
   NTSTATUS R = OvlCanDelete(NULL, &Desc, Desc.RelName);
-  UnreadableMarker = NULL;
+  UnreadableAttributes = NULL;
   if (R != W32Err(ERROR_ACCESS_DENIED) ||
       OvlCanDelete(NULL, &Desc, Desc.RelName) != STATUS_DIRECTORY_NOT_EMPTY)
     return 19;
@@ -341,6 +341,43 @@ static int TestNamedLookup(void) {
   return R == STATUS_OBJECT_NAME_NOT_FOUND ? 0 : 23;
 }
 
+static int TestRenameLookupError(void) {
+  static const WCHAR OldName[] = L"\\rename-lookup-src.txt";
+  static const WCHAR NewName[] = L"\\rename-lookup-dst.txt";
+  OVL_DESC Desc = {0};
+  Desc.RelName = StrDup(OldName);
+  Desc.UpperPath = StrCat2(g_UpperRoot, OldName);
+  Desc.UpperExists = TRUE;
+  Desc.LowerAttributes = INVALID_FILE_ATTRIBUTES;
+  PWSTR UpperDestination = StrCat2(g_UpperRoot, NewName);
+  PWSTR LowerDestination = StrCat2(g_LowerRoot, NewName);
+  if (!Desc.RelName || !Desc.UpperPath || !UpperDestination || !LowerDestination)
+    return 34;
+  PCWSTR Paths[] = {UpperDestination, LowerDestination};
+  for (SIZE_T I = 0; I < ARRAYSIZE(Paths); ++I) {
+    UnreadableAttributes = Paths[I];
+    NTSTATUS R = OvlRename(NULL, &Desc, OldName, NewName, TRUE);
+    UnreadableAttributes = NULL;
+    if (R != W32Err(ERROR_ACCESS_DENIED) || wcscmp(Desc.RelName, OldName) ||
+        GetFileAttributesW(Desc.UpperPath) == INVALID_FILE_ATTRIBUTES ||
+        GetFileAttributesW(UpperDestination) != INVALID_FILE_ATTRIBUTES) {
+      fprintf(stderr, "Rename ignored destination lookup error: layer=%zu status=0x%08lX\n",
+              I, (ULONG)R);
+      return 35;
+    }
+  }
+
+  NTSTATUS R = OvlRename(NULL, &Desc, OldName, NewName, TRUE);
+  if (!NT_SUCCESS(R) || wcscmp(Desc.RelName, NewName))
+    return 36;
+  free(Desc.RelName);
+  free(Desc.UpperPath);
+  free(Desc.LowerPath);
+  free(UpperDestination);
+  free(LowerDestination);
+  return 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
   if (argc != 7 && argc != 5 && argc != 4 && argc != 3)
     return 2;
@@ -361,6 +398,8 @@ int wmain(int argc, wchar_t **argv) {
         Result = TestAllocationCleanup(TRUE, TRUE);
     } else if (!wcscmp(argv[3], L"lookup")) {
       Result = TestNamedLookup();
+    } else if (!wcscmp(argv[3], L"rename-lookup")) {
+      Result = TestRenameLookupError();
     } else {
       Result = !wcscmp(argv[3], L"delete") ? TestDeleteScan() : 2;
     }

@@ -656,29 +656,25 @@ static NTSTATUS OvlGetReparsePoint(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
 }
 
 /* 在合并视图 (upper 优先，其次 lower) 中查找文件属性 */
-static BOOLEAN MergedLookup(PCWSTR Rel, PUINT32 PAttr) {
-  PWSTR Upper = StrCat2(g_UpperRoot, Rel);
-  if (Upper) {
-    DWORD a = GetFileAttributesW(Upper);
-    free(Upper);
-    if (a != INVALID_FILE_ATTRIBUTES) {
-      *PAttr = a & ~FILE_ATTRIBUTE_REPARSE_POINT;
-      return TRUE;
-    }
-  }
+static NTSTATUS GetBackingAttributes(PCWSTR Root, PCWSTR Rel, PUINT32 Attr) {
+  PWSTR Path = StrCat2(Root, Rel);
+  if (!Path)
+    return STATUS_NO_MEMORY;
+  *Attr = GetFileAttributesW(Path);
+  DWORD Error = *Attr == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+  free(Path);
+  return MissingPath(Error) ? STATUS_SUCCESS : W32Err(Error);
+}
+
+/* An absent or hidden name has INVALID_FILE_ATTRIBUTES, not an error. */
+static NTSTATUS MergedLookup(PCWSTR Rel, PUINT32 Attr) {
+  NTSTATUS R = GetBackingAttributes(g_UpperRoot, Rel, Attr);
+  if (!NT_SUCCESS(R) || *Attr != INVALID_FILE_ATTRIBUTES)
+    return R;
+
   BOOLEAN Hidden;
-  if (!NT_SUCCESS(QueryLowerHidden(Rel, TRUE, &Hidden)) || Hidden)
-    return FALSE;
-  PWSTR Lower = StrCat2(g_LowerRoot, Rel);
-  if (Lower) {
-    DWORD a = GetFileAttributesW(Lower);
-    free(Lower);
-    if (a != INVALID_FILE_ATTRIBUTES) {
-      *PAttr = a & ~FILE_ATTRIBUTE_REPARSE_POINT;
-      return TRUE;
-    }
-  }
-  return FALSE;
+  R = QueryLowerHidden(Rel, TRUE, &Hidden);
+  return !NT_SUCCESS(R) || Hidden ? R : GetBackingAttributes(g_LowerRoot, Rel, Attr);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2146,12 +2142,17 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     return STATUS_NOT_SUPPORTED;
   BOOLEAN CaseOnly = CompareStringOrdinal(FileName, -1, NewFileName, -1,
                                            TRUE) == CSTR_EQUAL;
-  UINT32 TAttr;
-  if (!CaseOnly && MergedLookup(NewFileName, &TAttr)) {
-    if (!ReplaceIfExists)
-      return STATUS_OBJECT_NAME_COLLISION;
-    if (Desc->IsDirectory || (TAttr & FILE_ATTRIBUTE_DIRECTORY))
-      return STATUS_ACCESS_DENIED;
+  if (!CaseOnly) {
+    UINT32 TAttr;
+    NTSTATUS R = MergedLookup(NewFileName, &TAttr);
+    if (!NT_SUCCESS(R))
+      return R;
+    if (TAttr != INVALID_FILE_ATTRIBUTES) {
+      if (!ReplaceIfExists)
+        return STATUS_OBJECT_NAME_COLLISION;
+      if (Desc->IsDirectory || (TAttr & FILE_ATTRIBUTE_DIRECTORY))
+        return STATUS_ACCESS_DENIED;
+    }
   }
 
   BOOLEAN LowerHidden;

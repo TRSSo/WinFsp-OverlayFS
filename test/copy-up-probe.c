@@ -2618,7 +2618,70 @@ End:
 }
 
 
+
+static int TestPosixRenameRollback(PCWSTR Src, PCWSTR Dst, PCWSTR BackingDst, PCWSTR Marker,
+                                  BOOL LowerSource) {
+  HANDLE Source = INVALID_HANDLE_VALUE, OldTarget = INVALID_HANDLE_VALUE;
+  HANDLE Blocker = INVALID_HANDLE_VALUE;
+  PWSTR MarkerDir = StrDup(Marker);
+  NTSTATUS R = STATUS_UNSUCCESSFUL;
+  CHAR Original = LowerSource ? 's' : 'u';
+  int Step = 1;
+  if (!MarkerDir || !wcsrchr(MarkerDir, L'\\'))
+    goto End;
+  *wcsrchr(MarkerDir, L'\\') = 0;
+  if (GetFileAttributesW(MarkerDir) != INVALID_FILE_ATTRIBUTES)
+    goto End;
+
+  OldTarget = OpenPosixProbeFile(Dst, GENERIC_READ, OPEN_EXISTING);
+  Source = OpenPosixProbeFile(Src, GENERIC_READ | DELETE, OPEN_EXISTING);
+  /* WinFsp sees the mounted reader sharing delete. Only the backing
+     volume sees this extra handle, which does not share delete. */
+  Blocker = CreateFileW(BackingDst, GENERIC_READ | GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+  if (Blocker == INVALID_HANDLE_VALUE || !ReadPosixProbeByte(Source, Original) ||
+      !ReadPosixProbeByte(OldTarget, 't'))
+    goto End;
+
+  Step = 2;
+  R = ProbePosixReplacePath(Source, Src, Dst);
+  if ((R != STATUS_SHARING_VIOLATION && R != STATUS_ACCESS_DENIED && R != STATUS_CANNOT_DELETE) ||
+      !PosixPathIs(Src, Original) || !PosixPathIs(Dst, 't') ||
+      !ReadPosixProbeByte(Source, Original) || !ReadPosixProbeByte(OldTarget, 't'))
+    goto End;
+  Step = 3;
+  /* The marker parent starts absent. Its creation proves that the request
+     reached the overlay publication path, not just WinFsp's share checks. */
+  DWORD Attr = GetFileAttributesW(MarkerDir);
+  if (Attr == INVALID_FILE_ATTRIBUTES || !(Attr & FILE_ATTRIBUTE_DIRECTORY) ||
+      GetFileAttributesW(Marker) != INVALID_FILE_ATTRIBUTES ||
+      GetLastError() != ERROR_FILE_NOT_FOUND)
+    goto End;
+
+  Step = 4;
+  CloseHandle(Blocker);
+  Blocker = INVALID_HANDLE_VALUE;
+  R = ProbePosixReplacePath(Source, Src, Dst);
+  if (NT_SUCCESS(R) && PosixPathIs(Src, 0) && PosixPathIs(Dst, Original) &&
+      ReadPosixProbeByte(Source, Original) && ReadPosixProbeByte(OldTarget, 't') &&
+      GetFileAttributesW(Marker) != INVALID_FILE_ATTRIBUTES)
+    Step = 0;
+
+End:
+  if (Step) fprintf(stderr, "POSIX rename rollback: %ls step=%d status=0x%08lX last=%lu\n",
+                    Src, Step, (ULONG)R, GetLastError());
+  if (Blocker != INVALID_HANDLE_VALUE) CloseHandle(Blocker);
+  if (OldTarget != INVALID_HANDLE_VALUE) CloseHandle(OldTarget);
+  if (Source != INVALID_HANDLE_VALUE) CloseHandle(Source);
+  free(MarkerDir);
+  return Step ? 189 : 0;
+}
+
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 7 && !wcscmp(argv[1], L"--posix-rename-rollback"))
+    return TestPosixRenameRollback(argv[3], argv[4], argv[5], argv[6],
+                                   !wcscmp(argv[2], L"lower"));
   if (argc == 5 && !wcscmp(argv[1], L"--readonly-rename"))
     return TestReadonlyRename(argv[4], !wcscmp(argv[2], L"live"), !wcscmp(argv[3], L"lower"));
   if (argc == 4 && !wcscmp(argv[1], L"--posix-link"))

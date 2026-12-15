@@ -240,6 +240,27 @@ function Test-ReadonlyRenameCases($Mount, $Upper, $Lower, $Label, $Phase) {
     }
 }
 
+function Test-PosixRenameRollback($Mount, $Upper, $Lower, $Label, $Phase) {
+    $whiteout = ([string][char]0xF03A) + 'whiteout' + [char]0xF02E
+    foreach ($sourceLayer in @('upper', 'lower')) {
+        $stem = "posix-rollback-$Phase-$sourceLayer"
+        $src = "$stem-left\source"
+        $dst = "$stem-right\target"
+        if ($sourceLayer -eq 'upper') {
+            $null = [IO.Directory]::CreateDirectory((Join-Path $Upper "$stem-left"))
+            [IO.File]::WriteAllText((Join-Path $Upper $src), 'u')
+        }
+        $null = [IO.Directory]::CreateDirectory((Join-Path $Upper "$stem-right"))
+        $backing = Join-Path $Upper $dst
+        [IO.File]::WriteAllText($backing, 't')
+        $marker = Join-Path $Upper "$stem-left\$whiteout\source"
+        & $copyProbe '--posix-rename-rollback' $sourceLayer (Join-Path $Mount $src) (Join-Path $Mount $dst) $backing $marker
+        if ($LASTEXITCODE -ne 0) { throw "POSIX backing rename rollback failed: $Label / $Phase / $sourceLayer" }
+        Assert-Content $Lower $src 's'
+        Write-Host "PASS POSIX backing rename rollback / $Label / $Phase / $sourceLayer"
+    }
+}
+
 function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase) {
     $cases = @('upper', 'shadow', 'lower')
     foreach ($kind in $cases) {
@@ -283,6 +304,7 @@ function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase
                 Write-Host "PASS cross-directory POSIX replace / $Label / $Phase / $sourceLayer / $kind"
             }
         }
+        Test-PosixRenameRollback $Mount $Upper $Lower $Label $Phase
         Test-ReadonlyRenameCases $Mount $Upper $Lower $Label $Phase
         Test-PosixDirectoryCases $Mount $Upper $Lower $Label $Phase
         Test-PosixLinkCases $Mount $Upper $Lower $Label $Phase
@@ -332,6 +354,16 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                     throw 'Remount lost the recreated marked directory or exposed its hidden child'
                 }
                 Write-Host "PASS recreated POSIX marked directory after remount / $Label"
+                foreach ($sourceLayer in @('upper', 'lower')) {
+                    $stem = "posix-rollback-write-$sourceLayer"
+                    if ([IO.File]::Exists((Join-Path $mount "$stem-left\source"))) {
+                        throw "POSIX retry remount exposed the old source: $stem"
+                    }
+                    $expected = if ($sourceLayer -eq 'upper') { 'u' } else { 's' }
+                    Assert-Content $mount "$stem-right\target" $expected
+                    Assert-Content $Lower "$stem-left\source" 's'
+                }
+                Write-Host "PASS POSIX backing rename retry after remount / $Label"
             }
             Test-OverlayState $mount $Upper $Lower $phase
             if ($Label -eq 'ntfs-ntfs') {
@@ -613,6 +645,11 @@ try {
     [IO.File]::WriteAllText((Join-Path $seed 'ordinary-cross-left\move.txt'), 'moved')
     [IO.File]::WriteAllText((Join-Path $seed 'ordinary-cross-right\anchor.txt'), 'anchor')
     foreach ($phase in @('write', 'remount')) {
+        foreach ($sourceLayer in @('upper', 'lower')) {
+            $dir = Join-Path $seed "posix-rollback-$Phase-$sourceLayer-left"
+            $null = [IO.Directory]::CreateDirectory($dir)
+            [IO.File]::WriteAllText((Join-Path $dir 'source'), 's')
+        }
         [IO.File]::WriteAllText((Join-Path $seed "posix-link-$Phase-shadow"), 'covered')
         foreach ($kind in @('shadow', 'lower', 'lower-child', 'markers')) {
             $dir = Join-Path $seed "posix-directory-$Phase-$kind"

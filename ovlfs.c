@@ -1954,7 +1954,9 @@ static NTSTATUS OvlGetDirInfoByName(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     free(ChildRel);
     return STATUS_NO_MEMORY;
   }
-  HANDLE F = FindFirstFileW(Upper, &Fd);
+  /* The fast path uses the long name and attributes, not the DOS alias. */
+  HANDLE F = FindFirstFileExW(Upper, FindExInfoBasic, &Fd,
+                             FindExSearchNameMatch, NULL, 0);
   free(Upper);
 
   if (F == INVALID_HANDLE_VALUE) {
@@ -1968,7 +1970,8 @@ static NTSTATUS OvlGetDirInfoByName(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
       free(ChildRel);
       return STATUS_NO_MEMORY;
     }
-    F = FindFirstFileW(Lower, &Fd);
+    F = FindFirstFileExW(Lower, FindExInfoBasic, &Fd,
+                         FindExSearchNameMatch, NULL, 0);
     DWORD Error = F == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
     free(Lower);
 

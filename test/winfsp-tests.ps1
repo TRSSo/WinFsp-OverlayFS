@@ -17,7 +17,7 @@ $excludedByReason = [ordered]@{
   'separate POSIX suite' = @('delete_ex_test', 'rename_ex_test')
   'no external assertions in WinFsp v2.2' = @(
     'flush_volume_test', 'setvolinfo_test' # Real O: cases run in volume-probe.h.
-    'querydir_expire_cache_test', 'stream_getstreaminfo_expire_cache_test'
+    'querydir_expire_cache_test', 'stream_getstreaminfo_expire_cache_test' # Real mounts use the cache probes.
   )
   'backup/restore privileges are outside the unprivileged mount contract' = @(
     'create_backup_test', 'create_restore_test'
@@ -46,6 +46,7 @@ if ($Inventory) {
 # - reparse_symlink* also assert drive-relative names without a directory mount prefix.
 # - create_namelen/getvolinfo obtain the root volume from the drive letter.
 #   On a directory mount these would query the host NTFS volume instead.
+#   External getvolinfo checks API success; volume-probe.h also checks the actual values.
 $driveOnly = @('create_test', 'getfileinfo_test', 'getfileinfo_name_test',
                'create_namelen_test', 'getvolinfo_test',
                'reparse_symlink_test', 'reparse_symlink_relative_test',

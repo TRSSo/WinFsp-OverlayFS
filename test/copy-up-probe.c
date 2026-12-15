@@ -94,6 +94,11 @@ static BOOL WINAPI TestSetFileInfo(HANDLE File, FILE_INFO_BY_HANDLE_CLASS Class,
         !memcmp(Rename->FileName, DirectoryCollisionPath, Bytes))
       TestCreateDirectory(DirectoryCollisionPath, NULL);
   }
+  if (Class == FileRenameInfo && ExpectedMoveMarker) {
+    SawMoveMarker = GetFileAttributesW(ExpectedMoveMarker) != INVALID_FILE_ATTRIBUTES;
+    SetLastError(ERROR_SHARING_VIOLATION);
+    return FALSE;
+  }
   if (Class == FileRenameInfo && FailLinkPublication) {
     SetLastError(ERROR_SHARING_VIOLATION);
     return FALSE;
@@ -193,11 +198,7 @@ static HANDLE WINAPI TestCreateFile(PCWSTR Path, DWORD Access, DWORD Share,
 static BOOL WINAPI TestMoveFileEx(PCWSTR OldName, PCWSTR NewName, DWORD Flags) {
   if (ShouldFailDelete(OldName))
     return FALSE;
-  if (!ExpectedMoveMarker)
-    return MoveFileExW(OldName, NewName, Flags);
-  SawMoveMarker = GetFileAttributesW(ExpectedMoveMarker) != INVALID_FILE_ATTRIBUTES;
-  SetLastError(ERROR_SHARING_VIOLATION);
-  return FALSE;
+  return MoveFileExW(OldName, NewName, Flags);
 }
 
 static HANDLE AppendProbeFile, InterleavedWriter;
@@ -282,12 +283,16 @@ static int TestRenameRollback(PCWSTR OldLeaf, PCWSTR NewLeaf) {
   Desc.RelName = OldName;
   Desc.UpperPath = StrCat2(g_UpperRoot, OldName);
   Desc.UpperExists = TRUE;
+  Desc.Handle = Desc.UpperPath ? OpenUnderlying(Desc.UpperPath, FALSE, DELETE | SYNCHRONIZE, 0) :
+                               INVALID_HANDLE_VALUE;
   Desc.LowerAttributes = GetLowerAttributes(OldName, &Desc.LowerPath);
   ExpectedMoveMarker = WhiteoutPathOf(OldName);
   NTSTATUS R = STATUS_NO_MEMORY;
-  if (Desc.UpperPath && Desc.LowerPath && ExpectedMoveMarker)
+  if (Desc.Handle != INVALID_HANDLE_VALUE && Desc.LowerPath && ExpectedMoveMarker)
     R = OvlRename(NULL, &Desc, OldName, NewName, FALSE);
+  if (Desc.Handle != INVALID_HANDLE_VALUE) CloseHandle(Desc.Handle);
   free((PVOID)ExpectedMoveMarker);
+  ExpectedMoveMarker = NULL;
   free(Desc.UpperPath);
   free(Desc.LowerPath);
   free(Desc.RelName);
@@ -535,7 +540,11 @@ static int TestRenameLookupError(void) {
     }
   }
 
+  Desc.Handle = OpenUnderlying(Desc.UpperPath, FALSE, DELETE | SYNCHRONIZE, 0);
+  if (Desc.Handle == INVALID_HANDLE_VALUE)
+    return 36;
   NTSTATUS R = OvlRename(NULL, &Desc, OldName, NewName, TRUE);
+  CloseHandle(Desc.Handle);
   if (!NT_SUCCESS(R) || wcscmp(Desc.RelName, NewName))
     return 36;
   free(Desc.RelName);
@@ -767,7 +776,7 @@ static int TestRenameUnknownLower(BOOL Directory) {
   PVOID Context = NULL;
   UnreadableAttributes = Lower;
   NTSTATUS R = OvlOpen(NULL, Old, Directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE,
-                       ProbeAccess, &Context, &Info.FileInfo);
+                       ProbeAccess | (Directory ? 0 : DELETE), &Context, &Info.FileInfo);
   if (!NT_SUCCESS(R) || !Context)
     return 57;
   R = OvlRename(NULL, Context, Old, New, FALSE);
@@ -803,7 +812,7 @@ static int TestReplacementLowerLookup(void) {
     return 60;
   FSP_FSCTL_OPEN_FILE_INFO Info = {0};
   PVOID Context = NULL;
-  NTSTATUS R = OvlOpen(NULL, Old, FILE_NON_DIRECTORY_FILE, ProbeAccess, &Context, &Info.FileInfo);
+  NTSTATUS R = OvlOpen(NULL, Old, FILE_NON_DIRECTORY_FILE, ProbeAccess | DELETE, &Context, &Info.FileInfo);
   if (!NT_SUCCESS(R) || !Context)
     return 61;
 
@@ -1941,7 +1950,38 @@ static int TestMountedDirectoryCache(PCWSTR Path, PCWSTR Backing, DWORD Timeout)
 
 #include "posix-probe.h"
 
+static int TestLegacyFileRename(PCWSTR Src, PCWSTR Dst, PCWSTR UpperSrc, PCWSTR Moved, BOOL Replace) {
+  HANDLE Source = CreateFileW(Src, DELETE, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  if (Source == INVALID_HANDLE_VALUE)
+    return 199;
+
+  int Result = 200;
+  if (MoveFileExW(UpperSrc, Moved, 0)) {
+    HANDLE New = CreateFileW(UpperSrc, GENERIC_WRITE, OVL_SHARE, NULL, CREATE_NEW, 0, NULL);
+    DWORD Bytes;
+    BOOL Wrote = New != INVALID_HANDLE_VALUE && WriteFile(New, "p", 1, &Bytes, NULL) && Bytes == 1;
+    if (New != INVALID_HANDLE_VALUE) CloseHandle(New);
+    if (Wrote) {
+      DWORD NameBytes = (DWORD)(wcslen(Dst) * sizeof(WCHAR));
+      DWORD Size = FIELD_OFFSET(FILE_RENAME_INFO, FileName) + NameBytes + sizeof(WCHAR);
+      FILE_RENAME_INFO *Info = calloc(1, Size);
+      if (Info) {
+        Info->ReplaceIfExists = Replace;
+        Info->FileNameLength = NameBytes;
+        memcpy(Info->FileName, Dst, NameBytes);
+        Result = SetFileInformationByHandle(Source, FileRenameInfo, Info, Size) ? 0 : 201;
+        free(Info);
+      }
+    }
+  }
+  if (Result) fprintf(stderr, "Legacy file rename: step=%d last=%lu\n", Result, GetLastError());
+  CloseHandle(Source);
+  return Result;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 7 && !wcscmp(argv[1], L"--legacy-file-rename"))
+    return TestLegacyFileRename(argv[2], argv[3], argv[4], argv[5], !wcscmp(argv[6], L"replace"));
   int PosixResult = RunPosixProbe(argc, argv);
   if (PosixResult >= 0)
     return PosixResult;

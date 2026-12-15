@@ -1171,12 +1171,13 @@ static NTSTATUS EnsureUpperParents(PCWSTR Rel) {
 /* ------------------------------------------------------------------ */
 
 /* Rename on the backing volume without replacing an existing entry. */
-static NTSTATUS RenameUpperHandle(HANDLE Handle, PCWSTR NewPath) {
+static NTSTATUS RenameUpperHandle(HANDLE Handle, PCWSTR NewPath, BOOL ReplaceIfExists) {
   DWORD NameBytes = (DWORD)(wcslen(NewPath) * sizeof(WCHAR));
   DWORD Size = FIELD_OFFSET(FILE_RENAME_INFO, FileName) + NameBytes + sizeof(WCHAR);
   FILE_RENAME_INFO *Info = calloc(1, Size);
   if (!Info)
     return STATUS_NO_MEMORY;
+  Info->ReplaceIfExists = ReplaceIfExists;
   Info->FileNameLength = NameBytes;
   memcpy(Info->FileName, NewPath, NameBytes);
   BOOL Ok = SetFileInformationByHandle(Handle, FileRenameInfo, Info, Size);
@@ -1645,7 +1646,7 @@ static NTSTATUS StageDirectoryMetadata(HANDLE Source, PCWSTR Lower, PCWSTR Upper
           R = W32Err(GetLastError());
         BOOLEAN Publishing = NT_SUCCESS(R);
         if (Publishing)
-          R = RenameUpperHandle(H, Upper);
+          R = RenameUpperHandle(H, Upper, FALSE);
         if (!NT_SUCCESS(R)) {
           DiscardLinkStage(H); /* Disposition targets the staged directory handle. */
           if (Publishing && R == STATUS_OBJECT_NAME_COLLISION)
@@ -1716,7 +1717,7 @@ static NTSTATUS CopyFileRaw(PCWSTR Src, DWORD SrcAttr, PCWSTR Dst) {
   }
   BOOLEAN Publishing = NT_SUCCESS(R);
   if (Publishing)
-    R = RenameUpperHandle(Dh, Dst);
+    R = RenameUpperHandle(Dh, Dst, FALSE);
   if (!NT_SUCCESS(R)) {
     /* Delete only our temporary file, never an entry at the final name. */
     FILE_DISPOSITION_INFO Disposition = {TRUE};
@@ -4313,10 +4314,13 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
         (!ReplaceIfExists && Desc->UpperExists && Source.LowerAttributes == INVALID_FILE_ATTRIBUTES);
     ULONG NativeFlags = NativeSource ? ExtendedFlags : 0;
     if (CaseOnly || Link) {
-      R = RenameUpperHandle(StagedLink ? UpperHandle : Desc->Handle, NewUpper);
+      R = RenameUpperHandle(StagedLink ? UpperHandle : Desc->Handle, NewUpper, FALSE);
     } else if (NativeFlags) {
       R = RenameUpperPosix(UpperHandle != INVALID_HANDLE_VALUE ? UpperHandle : Desc->Handle,
                             NewUpper, NativeFlags);
+    } else if (Desc->UpperExists && !Desc->IsDirectory) {
+      /* A legacy rename must move the opened file, not a new occupant of its path. */
+      R = RenameUpperHandle(Desc->Handle, NewUpper, ReplaceIfExists);
     } else if (!MoveFileExW(Desc->UpperPath, NewUpper,
                             (ReplaceIfExists ? MOVEFILE_REPLACE_EXISTING : 0) |
                                 MOVEFILE_WRITE_THROUGH)) {

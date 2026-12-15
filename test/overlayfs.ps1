@@ -967,3 +967,22 @@ function Test-RenamePublication([string] $Mount, [string] $Upper, [string] $Lowe
     Assert-Content $Lower 'publish-src\folder\child.txt' 'lower source'
     Write-Host "PASS rename publication / $Phase / source whiteout required"
 }
+
+function Test-LegacyFileRenameIdentity($Mount, $Upper, $Probe, $Label, $Phase) {
+    foreach ($mode in @('no-replace', 'replace')) {
+        $stem = "legacy-file-rename-$Phase-$mode"
+        $src = "$stem\source"
+        $dst = "$stem\dest"
+        $moved = Join-Path $Upper "$stem\moved"
+        $null = [IO.Directory]::CreateDirectory((Join-Path $Upper $stem))
+        [IO.File]::WriteAllText((Join-Path $Upper $src), 'a')
+        if ($mode -eq 'replace') { [IO.File]::WriteAllText((Join-Path $Upper $dst), 't') }
+        & $Probe '--legacy-file-rename' ([IO.Path]::Combine($Mount, $src)) ([IO.Path]::Combine($Mount, $dst)) (Join-Path $Upper $src) $moved $mode
+        if ($LASTEXITCODE -ne 0) { throw "Legacy file rename failed: $Label / $Phase / $mode" }
+        Assert-Content $Upper $dst 'a'
+        Assert-Content $Upper $src 'p'
+        Assert-Content $Mount $dst 'a'
+        if ([IO.File]::Exists($moved)) { throw "Legacy rename left the original file at the displaced path" }
+        Write-Host "PASS legacy file rename identity / $Label / $Phase / $mode"
+    }
+}

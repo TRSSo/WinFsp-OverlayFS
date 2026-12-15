@@ -309,6 +309,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-OpaqueReparseData $mount (Join-Path $root "$Label-host-targets") $Upper $copyProbe $phase
                 Test-MountedStreams $mount $Lower $Upper $Label $phase
                 Test-LowerOnlyCrossParentRename $mount $Upper $Lower $Label $phase
+                Test-LegacyFileRenameIdentity $mount $Upper $copyProbe $Label $phase
                 Test-PosixWhiteout $mount $Upper $Lower $copyProbe $Label $phase
                 Test-PosixBoundary $mount $Upper $copyProbe $Label $phase
                 Test-MountedDirectoryCache $mount $Upper $copyProbe $Label $phase $cacheTimeoutMs

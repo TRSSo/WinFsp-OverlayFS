@@ -16,13 +16,20 @@ static DWORD LookupError;
 static PCWSTR BlockedMarker, BlockedDelete, ExpectedDeleteMarker;
 static BOOL SawDeleteMarker;
 
-static BOOL WINAPI TestDeleteFile(PCWSTR Path) {
-  if (BlockedDelete && !wcscmp(Path, BlockedDelete)) {
-    SawDeleteMarker = GetFileAttributesW(ExpectedDeleteMarker) != INVALID_FILE_ATTRIBUTES;
-    SetLastError(ERROR_SHARING_VIOLATION);
+static BOOL ShouldFailDelete(PCWSTR Path) {
+  if (!BlockedDelete || wcscmp(Path, BlockedDelete))
     return FALSE;
-  }
-  return DeleteFileW(Path);
+  SawDeleteMarker = GetFileAttributesW(ExpectedDeleteMarker) != INVALID_FILE_ATTRIBUTES;
+  SetLastError(ERROR_SHARING_VIOLATION);
+  return TRUE;
+}
+
+static BOOL WINAPI TestDeleteFile(PCWSTR Path) {
+  return !ShouldFailDelete(Path) && DeleteFileW(Path);
+}
+
+static BOOL WINAPI TestRemoveDirectory(PCWSTR Path) {
+  return !ShouldFailDelete(Path) && RemoveDirectoryW(Path);
 }
 
 static HANDLE WINAPI TestFindFirstFileEx(PCWSTR Path, FINDEX_INFO_LEVELS Level, LPVOID Data,
@@ -106,6 +113,7 @@ static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
 #define MoveFileExW TestMoveFileEx
 #define CreateFileW TestCreateFile
 #define DeleteFileW TestDeleteFile
+#define RemoveDirectoryW TestRemoveDirectory
 #define FindNextFileW TestFindNextFile
 #define FindFirstFileExW TestFindFirstFileEx
 #define GetFileAttributesW TestGetFileAttributes
@@ -113,6 +121,7 @@ static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
 #undef GetFileAttributesW
 #undef FindFirstFileExW
 #undef FindNextFileW
+#undef RemoveDirectoryW
 #undef DeleteFileW
 #undef CreateFileW
 #undef MoveFileExW
@@ -462,13 +471,16 @@ static int TestOpenLookupError(void) {
   return 0;
 }
 
-static int TestDeletePublication(void) {
-  static WCHAR Name[] = L"\\delete-publication.txt";
+static int TestDeletePublication(BOOL Directory) {
+  static WCHAR FileName[] = L"\\delete-publication.txt";
+  static WCHAR DirName[] = L"\\delete-publication-dir";
+  PWSTR Name = Directory ? DirName : FileName;
   OVL_DESC Desc = {0};
   Desc.RelName = Name;
   Desc.UpperPath = StrCat2(g_UpperRoot, Name);
   Desc.LowerAttributes = GetLowerAttributes(Name, &Desc.LowerPath);
   Desc.UpperExists = TRUE;
+  Desc.IsDirectory = Directory;
   PWSTR Marker = WhiteoutPathOf(Name);
   if (!Desc.UpperPath || !Desc.LowerPath || !Marker)
     return 42;
@@ -478,7 +490,7 @@ static int TestDeletePublication(void) {
   BlockedMarker = NULL;
   if (GetFileAttributesW(Desc.UpperPath) == INVALID_FILE_ATTRIBUTES ||
       GetFileAttributesW(Marker) != INVALID_FILE_ATTRIBUTES) {
-    fprintf(stderr, "Marker creation failure removed the upper file\n");
+    fprintf(stderr, "Marker creation failure removed the upper entry: directory=%d\n", Directory);
     return 43;
   }
 
@@ -538,7 +550,9 @@ int wmain(int argc, wchar_t **argv) {
     } else if (!wcscmp(argv[3], L"open-lookup")) {
       Result = TestOpenLookupError();
     } else if (!wcscmp(argv[3], L"delete-publication")) {
-      Result = TestDeletePublication();
+      Result = TestDeletePublication(FALSE);
+      if (!Result)
+        Result = TestDeletePublication(TRUE);
     } else {
       Result = !wcscmp(argv[3], L"delete") ? TestDeleteScan() : 2;
     }

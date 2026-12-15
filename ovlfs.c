@@ -1901,24 +1901,33 @@ static VOID OvlCleanup(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName,
     if (Desc->UpperExists &&
         !(Desc->IsDirectory ? RemoveDirectoryW(Desc->UpperPath) : DeleteFileW(Desc->UpperPath)))
       return;
-  } else if (Desc->IsDirectory) {
-    /* DELETE_ON_CLOSE may reach Cleanup without passing through CanDelete. */
-    if (!NT_SUCCESS(OvlCanDelete(Fs, FileContext, FileName)))
-      return;
-    if (Desc->UpperExists && !RemoveEmptyUpperDirectory(Desc->UpperPath))
-      return;
-  } else if (Desc->UpperExists) {
-    HANDLE Marker = NULL;
-    if (Desc->LowerAttributes != INVALID_FILE_ATTRIBUTES &&
-        !NT_SUCCESS(PrepareWhiteout(Desc->RelName, &Marker)))
-      return;
-    SetFileAttributesW(Desc->UpperPath, FILE_ATTRIBUTE_NORMAL);
-    NTSTATUS R = DeleteFileW(Desc->UpperPath) ? STATUS_SUCCESS : W32Err(GetLastError());
-    FinishWhiteout(Marker, R);
+    if (Desc->LowerAttributes != INVALID_FILE_ATTRIBUTES)
+      MakeWhiteout(Desc->RelName);
     return;
   }
-  if (Desc->LowerAttributes != INVALID_FILE_ATTRIBUTES)
-    MakeWhiteout(Desc->RelName);
+
+  /* DELETE_ON_CLOSE may reach Cleanup without passing through CanDelete. */
+  if (!NT_SUCCESS(OvlCanDelete(Fs, FileContext, FileName)))
+    return;
+  if (!Desc->UpperExists) {
+    if (Desc->LowerAttributes != INVALID_FILE_ATTRIBUTES)
+      MakeWhiteout(Desc->RelName);
+    return;
+  }
+
+  HANDLE Marker = NULL;
+  if (Desc->LowerAttributes != INVALID_FILE_ATTRIBUTES &&
+      !NT_SUCCESS(PrepareWhiteout(Desc->RelName, &Marker)))
+    return;
+
+  BOOL Deleted;
+  if (Desc->IsDirectory) {
+    Deleted = RemoveEmptyUpperDirectory(Desc->UpperPath);
+  } else {
+    SetFileAttributesW(Desc->UpperPath, FILE_ATTRIBUTE_NORMAL);
+    Deleted = DeleteFileW(Desc->UpperPath);
+  }
+  FinishWhiteout(Marker, Deleted ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL);
 }
 
 /* 关闭文件并释放描述符资源 */

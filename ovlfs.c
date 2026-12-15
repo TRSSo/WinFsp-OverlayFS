@@ -2383,10 +2383,9 @@ static NTSTATUS OvlSetDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR File
   ULONG Flags = Request && Request->Kind == FspFsctlTransactSetInformationKind &&
       Request->Req.SetInformation.FileInformationClass == 64 /* FileDispositionInformationEx */ ?
       Request->Req.SetInformation.Info.DispositionEx.Flags : 0;
-  BOOLEAN Posix = !!(Flags & 2); /* FILE_DISPOSITION_POSIX_SEMANTICS */
-  BOOLEAN IgnoreReadOnly = !!(Flags & 0x10); /* FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE */
-  if (!Posix && (Desc->IsDirectory || Desc->IsStream || IgnoreReadOnly))
+  if (!(Flags & 2)) /* FILE_DISPOSITION_POSIX_SEMANTICS */
     return OvlCanDelete(Fs, FileContext, FileName);
+
   if (Desc->IsStream)
     return STATUS_NOT_SUPPORTED;
   if (!(Desc->GrantedAccess & DELETE))
@@ -2394,18 +2393,13 @@ static NTSTATUS OvlSetDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR File
   FILE_ATTRIBUTE_TAG_INFO Info;
   if (!GetFileInformationByHandleEx(Desc->Handle, FileAttributeTagInfo, &Info, sizeof Info))
     return W32Err(GetLastError());
-  /* In --posix mode WinFsp posts even legacy requests instead of using
-     its own cached read-only check. Keep the same file attribute rule. */
-  if ((Info.FileAttributes & FILE_ATTRIBUTE_READONLY) && !IgnoreReadOnly &&
-      (Posix || !Desc->IsDirectory))
-    return STATUS_CANNOT_DELETE;
-  if (!Posix)
-    return OvlCanDelete(Fs, FileContext, FileName);
-
   BOOLEAN Link = !!(Info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
   DWORD Tag = VisibleLinkTag(Info.ReparseTag);
   if (Link && Tag != IO_REPARSE_TAG_SYMLINK && Tag != IO_REPARSE_TAG_MOUNT_POINT)
     return STATUS_NOT_SUPPORTED;
+  if ((Info.FileAttributes & FILE_ATTRIBUTE_READONLY) && !(Flags & 0x10))
+    return STATUS_CANNOT_DELETE;
+
   if (!Desc->UpperExists) {
     DWORD UpperAttr;
     NTSTATUS R = QueryPathAttributes(Desc->UpperPath, &UpperAttr);

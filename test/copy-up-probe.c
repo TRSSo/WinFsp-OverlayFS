@@ -2083,7 +2083,72 @@ End:
   return Step ? 203 : 0;
 }
 
+static int TestLegacyLowerDirectoryRename(PCWSTR Src, PCWSTR Dst, PCWSTR UpperSrc,
+                                           PCWSTR UpperDst, PCWSTR LowerChild, BOOL Directory) {
+  HANDLE Source = OpenUnderlying(Src, TRUE, DELETE | SYNCHRONIZE, 0);
+  HANDLE Blocker = INVALID_HANDLE_VALUE;
+  PWSTR Nested = StrCat2(UpperSrc, L"\\nested");
+  PWSTR Child = Nested ? StrCat2(Nested, L"\\child") : NULL;
+  NTSTATUS R = STATUS_UNSUCCESSFUL;
+  int Step = 1;
+  if (Source == INVALID_HANDLE_VALUE || !Child ||
+      GetFileAttributesW(UpperSrc) != INVALID_FILE_ATTRIBUTES)
+    goto End;
+  if (Directory) {
+    if (!CreateDirectoryW(UpperSrc, NULL))
+      goto End;
+  } else {
+    HANDLE H = CreateFileW(UpperSrc, GENERIC_WRITE, OVL_SHARE, NULL, CREATE_NEW, 0, NULL);
+    if (H == INVALID_HANDLE_VALUE)
+      goto End;
+    CloseHandle(H);
+  }
+
+  Step = 2;
+  R = RenameUpperHandle(Source, Dst, FALSE);
+  DWORD Attr = GetFileAttributesW(UpperSrc);
+  if (NT_SUCCESS(R) || Attr == INVALID_FILE_ATTRIBUTES ||
+      !!(Attr & FILE_ATTRIBUTE_DIRECTORY) != Directory ||
+      GetFileAttributesW(UpperDst) != INVALID_FILE_ATTRIBUTES ||
+      (Directory && GetFileAttributesW(Nested) != INVALID_FILE_ATTRIBUTES))
+    goto End;
+  if (!(Directory ? RemoveDirectoryW(UpperSrc) : DeleteFileW(UpperSrc)))
+    goto End;
+
+  Step = 3;
+  Blocker = CreateFileW(LowerChild, GENERIC_READ, FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        NULL, OPEN_EXISTING, 0, NULL);
+  if (Blocker == INVALID_HANDLE_VALUE)
+    goto End;
+  R = RenameUpperHandle(Source, Dst, FALSE);
+  Attr = GetFileAttributesW(Nested);
+  if (R != STATUS_SHARING_VIOLATION || Attr == INVALID_FILE_ATTRIBUTES ||
+      !(Attr & FILE_ATTRIBUTE_DIRECTORY) ||
+      GetFileAttributesW(Child) != INVALID_FILE_ATTRIBUTES ||
+      GetFileAttributesW(UpperDst) != INVALID_FILE_ATTRIBUTES)
+    goto End;
+
+  Step = 4;
+  CloseHandle(Blocker);
+  Blocker = INVALID_HANDLE_VALUE;
+  R = RenameUpperHandle(Source, Dst, FALSE);
+  if (NT_SUCCESS(R))
+    Step = 0;
+
+End:
+  if (Step) fprintf(stderr, "Legacy lower directory rename: step=%d status=0x%08lX last=%lu\n",
+                    Step, (ULONG)R, GetLastError());
+  if (Blocker != INVALID_HANDLE_VALUE) CloseHandle(Blocker);
+  if (Source != INVALID_HANDLE_VALUE) CloseHandle(Source);
+  free(Child);
+  free(Nested);
+  return Step ? 204 : 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 8 && !wcscmp(argv[1], L"--legacy-lower-dir-rename"))
+    return TestLegacyLowerDirectoryRename(argv[2], argv[3], argv[4], argv[5], argv[6],
+                                          !wcscmp(argv[7], L"directory"));
   if (argc == 7 && !wcscmp(argv[1], L"--legacy-merged-rename"))
     return TestLegacyMergedDirRename(argv[2], argv[3], argv[4], argv[5], argv[6]);
   if (argc == 7 && !wcscmp(argv[1], L"--legacy-lower-rename"))

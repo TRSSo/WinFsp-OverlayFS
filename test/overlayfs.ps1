@@ -1052,3 +1052,23 @@ function Test-LegacyMergedDirectoryRename($Mount, $Upper, $Lower, $Probe, $Label
     }
     if ($failed.Count) { throw "Legacy merged directory rename failed: $Label / $Phase / $failed" }
 }
+
+function Test-LegacyLowerDirectoryRename($Mount, $Upper, $Lower, $Probe, $Label, $Phase) {
+    $failed = @()
+    foreach ($kind in @('file', 'directory')) {
+        $left = "legacy-lower-dir-$Phase-$kind-left"
+        $right = "legacy-lower-dir-$Phase-$kind-right"
+        $src = "$left\source"
+        $dst = "$right\dest"
+        $child = "$src\nested\child"
+        $null = [IO.Directory]::CreateDirectory((Join-Path $Upper $left))
+        $null = [IO.Directory]::CreateDirectory((Join-Path $Upper $right))
+        & $Probe '--legacy-lower-dir-rename' ([IO.Path]::Combine($Mount, $src)) ([IO.Path]::Combine($Mount, $dst)) (Join-Path $Upper $src) (Join-Path $Upper $dst) (Join-Path $Lower $child) $kind
+        if ($LASTEXITCODE -ne 0) { $failed += $kind; continue }
+        Assert-Content $Mount "$dst\nested\child" 'l'
+        Assert-Content $Lower $child 'l'
+        if ([IO.Directory]::Exists((Join-Path $Mount $src))) { throw "Legacy rename exposed old lower directory: $src" }
+        Write-Host "PASS legacy lower directory rename and retry / $Label / $Phase / $kind"
+    }
+    if ($failed.Count) { throw "Legacy lower directory rename and retry failed: $Label / $Phase / $failed" }
+}

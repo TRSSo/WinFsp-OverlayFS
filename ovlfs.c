@@ -1544,9 +1544,10 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   BOOLEAN Hidden = FALSE;
   if (LowerExists)
     R = QueryWhiteout(FileName, &Hidden);
+  /* A whiteouted name may be recreated as either a file or a directory.
+     An active upper entry or any visible lower entry is still a collision. */
   if (NT_SUCCESS(R) && (GetFileAttributesW(Upper) != INVALID_FILE_ATTRIBUTES ||
-      (LowerExists && (!Hidden || (!IsDir &&
-                       (LowerAttr & FILE_ATTRIBUTE_DIRECTORY))))))
+      (LowerExists && !Hidden)))
     R = STATUS_OBJECT_NAME_COLLISION;
   if (NT_SUCCESS(R))
     R = EnsureUpperParents(FileName);

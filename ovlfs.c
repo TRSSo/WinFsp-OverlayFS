@@ -2255,9 +2255,11 @@ static NTSTATUS OvlCanDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR File
 
 
 
-/* Native directory disposition needs a physically empty upper. The legacy
-   path already handles directories that still contain internal whiteouts. */
-static NTSTATUS CheckPosixDirectoryDelete(const OVL_DESC *View) {
+/* A merged-empty directory may still contain a private whiteout directory.
+   Validate its type and report when the whole directory needs to be staged. */
+static NTSTATUS CheckPosixDirectoryDelete(const OVL_DESC *View, BOOLEAN *Staged) {
+  if (Staged)
+    *Staged = FALSE;
   NTSTATUS R = CheckDelete(View);
   if (!NT_SUCCESS(R) || !View->UpperExists)
     return R;
@@ -2267,9 +2269,14 @@ static NTSTATUS CheckPosixDirectoryDelete(const OVL_DESC *View) {
   DWORD Attr;
   R = QueryPathAttributes(Path, &Attr);
   free(Path);
-  return NT_SUCCESS(R) && Attr != INVALID_FILE_ATTRIBUTES ? STATUS_NOT_SUPPORTED : R;
+  if (!NT_SUCCESS(R) || Attr == INVALID_FILE_ATTRIBUTES)
+    return R;
+  if ((Attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != FILE_ATTRIBUTE_DIRECTORY)
+    return STATUS_NOT_SUPPORTED;
+  if (Staged)
+    *Staged = TRUE;
+  return STATUS_SUCCESS;
 }
-
 
 /* ReOpenFile can reject an open directory even when pathname open works.
    Do not use that fallback unless both handles identify the very same
@@ -2335,7 +2342,7 @@ static NTSTATUS OvlSetDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR File
     PWSTR Temporary;
     NTSTATUS R = ResolveMutationLower(&View, &Temporary);
     if (NT_SUCCESS(R))
-      R = CheckPosixDirectoryDelete(&View);
+      R = CheckPosixDirectoryDelete(&View, NULL);
     free(Temporary);
     if (!NT_SUCCESS(R))
       return R;
@@ -3144,8 +3151,35 @@ static BOOLEAN RemoveEmptyUpperDirectory(PCWSTR DirPath) {
   return Ok && RemoveDirectoryW(DirPath);
 }
 
-/* Moving the directory commits its logical removal before any child marker
-   can be cleared. If the move fails, the original directory remains intact. */
+static NTSTATUS RenameUpperPosix(HANDLE Source, PCWSTR From, PCWSTR To, ULONG Flags);
+
+/* Move the complete directory before clearing any child marker. A failed
+   move leaves the original directory and markers in place. */
+static NTSTATUS StageDirectoryRemoval(PCWSTR DirPath, HANDLE PosixHandle) {
+  PWSTR Dir;
+  NTSTATUS R = EnsureStageDirectory(&Dir);
+  if (!NT_SUCCESS(R))
+    return R;
+  for (int I = 0; I < 16; ++I) {
+    PWSTR Stage = NewStagePath(Dir, L".dir");
+    if (!Stage) {
+      R = STATUS_NO_MEMORY;
+      break;
+    }
+    if (PosixHandle)
+      R = RenameUpperPosix(PosixHandle, DirPath, Stage, 2 /* POSIX, no replace */);
+    else
+      R = MoveFileExW(DirPath, Stage, MOVEFILE_WRITE_THROUGH) ? STATUS_SUCCESS : W32Err(GetLastError());
+    if (NT_SUCCESS(R))
+      RemoveEmptyUpperDirectory(Stage); /* Retry residual cleanup on mount. */
+    free(Stage);
+    if (R != STATUS_OBJECT_NAME_COLLISION)
+      break;
+  }
+  free(Dir);
+  return R;
+}
+
 static BOOLEAN DeleteUpperDirectory(PCWSTR DirPath) {
   PWSTR Markers = StrCat3(DirPath, L"\\", WHITEOUT_DIR);
   if (!Markers)
@@ -3159,25 +3193,7 @@ static BOOLEAN DeleteUpperDirectory(PCWSTR DirPath) {
     return RemoveDirectoryW(DirPath);
   if ((Attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != FILE_ATTRIBUTE_DIRECTORY)
     return FALSE;
-
-  PWSTR Dir;
-  if (!NT_SUCCESS(EnsureStageDirectory(&Dir)))
-    return FALSE;
-  BOOLEAN Moved = FALSE;
-  for (int I = 0; I < 16; ++I) {
-    PWSTR Stage = NewStagePath(Dir, L".dir");
-    if (!Stage)
-      break;
-    Moved = MoveFileExW(DirPath, Stage, MOVEFILE_WRITE_THROUGH);
-    DWORD Error = Moved ? ERROR_SUCCESS : GetLastError();
-    if (Moved)
-      RemoveEmptyUpperDirectory(Stage); /* Retry any residual cleanup on mount. */
-    free(Stage);
-    if (Error != ERROR_FILE_EXISTS && Error != ERROR_ALREADY_EXISTS)
-      break;
-  }
-  free(Dir);
-  return Moved;
+  return NT_SUCCESS(StageDirectoryRemoval(DirPath, NULL));
 }
 
 static BOOLEAN CanChangeReparsePoint(const OVL_DESC *Desc, PCWSTR Name) {
@@ -3421,15 +3437,18 @@ static VOID DeletePosixEntry(OVL_DESC *Desc) {
   OVL_DESC View = *Desc;
   PWSTR Temporary;
   HANDLE Marker = NULL;
+  BOOLEAN Stage = FALSE;
   NTSTATUS R = ResolveMutationLower(&View, &Temporary);
   if (NT_SUCCESS(R) && View.IsDirectory)
-    R = CheckPosixDirectoryDelete(&View);
+    R = CheckPosixDirectoryDelete(&View, &Stage);
   if (NT_SUCCESS(R) && View.LowerAttributes != INVALID_FILE_ATTRIBUTES)
     R = PrepareWhiteout(View.RelName, &Marker);
   if (NT_SUCCESS(R) && View.UpperExists) {
     ULONG Disposition = Desc->PosixDisposition;
     if (!Desc->PosixDeleteHandle)
       R = STATUS_INVALID_HANDLE;
+    else if (Stage)
+      R = StageDirectoryRemoval(Desc->UpperPath, Desc->PosixDeleteHandle);
     else if (!SetFileInformationByHandle(Desc->PosixDeleteHandle, FileDispositionInfoEx,
                                          &Disposition, sizeof Disposition))
       R = W32Err(GetLastError());
@@ -4006,7 +4025,7 @@ static ULONG PosixReplacementFlags(FSP_FILE_SYSTEM *Fs) {
 }
 
 /* Rename the already-open source, not another object reopened by pathname. */
-static NTSTATUS ReplaceUpperPosix(HANDLE Source, PCWSTR From, PCWSTR To, ULONG Flags) {
+static NTSTATUS RenameUpperPosix(HANDLE Source, PCWSTR From, PCWSTR To, ULONG Flags) {
   typedef NTSTATUS (NTAPI *SET_INFO)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG,
                                      FILE_INFORMATION_CLASS);
   typedef struct {
@@ -4188,7 +4207,7 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     if (CaseOnly || Link) {
       R = RenameUpperHandle(StagedLink ? UpperHandle : Desc->Handle, NewUpper);
     } else if (PosixFlags) {
-      R = ReplaceUpperPosix(UpperHandle != INVALID_HANDLE_VALUE ? UpperHandle : Desc->Handle,
+      R = RenameUpperPosix(UpperHandle != INVALID_HANDLE_VALUE ? UpperHandle : Desc->Handle,
                             Desc->UpperPath, NewUpper, PosixFlags);
     } else if (!MoveFileExW(Desc->UpperPath, NewUpper,
                             (ReplaceIfExists ? MOVEFILE_REPLACE_EXISTING : 0) |

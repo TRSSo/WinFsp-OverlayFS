@@ -2248,7 +2248,19 @@ End:
   return Step ? 183 : 0;
 }
 
+static int RequirePosixVolume(PCWSTR Path) {
+  DWORD Flags = 0;
+  if (GetVolumeInformationW(Path, NULL, 0, NULL, NULL, &Flags, NULL, 0) &&
+      (Flags & 0x400)) /* FILE_SUPPORTS_POSIX_UNLINK_RENAME */
+    return 0;
+  fprintf(stderr, "POSIX volume probe: %ls flags=0x%08lX last=%lu\n",
+          Path, Flags, GetLastError());
+  return 184;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 4 && !wcscmp(argv[1], L"--require-posix-volume"))
+    return RequirePosixVolume(argv[2]) || RequirePosixVolume(argv[3]) ? 184 : 0;
   if (argc == 6 && !wcscmp(argv[1], L"--posix-mounted-rename"))
     return TestPosixMountedRename(argv[4], argv[5], !wcscmp(argv[2], L"lower"),
                                   !wcscmp(argv[3], L"lower"));

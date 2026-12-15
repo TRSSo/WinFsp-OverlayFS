@@ -183,6 +183,11 @@ function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase
                 Write-Host "PASS cross-directory POSIX replace / $Label / $Phase / $sourceLayer / $kind"
             }
         }
+        if ($Phase -eq 'remount') {
+            $work = Join-Path $root "$Label-official-posix"
+            $null = [IO.Directory]::CreateDirectory($work)
+            & (Join-Path $PSScriptRoot 'posix-official.ps1') -Mount $Mount -WorkDir $work -TestExe $winfspTestExe -Probe $copyProbe -Mode Overlay
+        }
     } finally {
         Stop-Filesystem $server
         Wait-Path $ready $null -Unmounted
@@ -576,6 +581,11 @@ try {
     Get-PinnedFile "https://github.com/winfsp/winfsp/releases/download/$WinFspVersion/$WinFspArchive" $winfspZip $WinFspSha256
     Expand-Archive -LiteralPath $winfspZip -DestinationPath $winfspSuite
     $winfspTestExe = Join-Path $winfspSuite 'winfsp-tests-x64.exe'
+    if ($posixExe) {
+        $control = Join-Path $root 'native-posix-control'
+        $null = [IO.Directory]::CreateDirectory($control)
+        & (Join-Path $PSScriptRoot 'posix-official.ps1') -Mount $control -WorkDir $control -TestExe $winfspTestExe -Probe $copyProbe -Mode NTFS
+    }
 
     $archive = Join-Path $root $DwarfsArchive
     Get-PinnedFile "https://github.com/mhx/dwarfs/releases/download/$DwarfsVersion/$DwarfsArchive" $archive $DwarfsSha256

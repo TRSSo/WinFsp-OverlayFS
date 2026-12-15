@@ -1384,6 +1384,18 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
       free(Upper);
       return STATUS_NO_MEMORY;
     }
+    /* A true file-only read can get metadata from the opened handle.
+       Keep the access check and avoid backup semantics for regular files.
+       On any failed open, retain the existing type check and error path. */
+    if (!Writable && (GrantedAccess & FILE_READ_ATTRIBUTES) &&
+        (CreateOptions & (FILE_DIRECTORY_FILE | FILE_NON_DIRECTORY_FILE)) == FILE_NON_DIRECTORY_FILE) {
+      h = OpenUnderlying(Lower, FALSE, GrantedAccess, CreateOptions);
+      if (h != INVALID_HANDLE_VALUE) {
+        LowerExists = TRUE;
+        goto Opened;
+      }
+    }
+
     DWORD LowerAttr = GetFileAttributesW(Lower);
     if (LowerAttr == INVALID_FILE_ATTRIBUTES) {
       free(Upper);
@@ -1424,6 +1436,7 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
     }
   }
 
+Opened:
   R = GetFileInfoFromHandle(h, FileInfo);
   if (!NT_SUCCESS(R)) {
     CloseHandle(h);

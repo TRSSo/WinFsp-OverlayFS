@@ -10,7 +10,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 # After atomic copy-up and before the three open/lookup optimizations.
-$baselineRef = '79d93e62b9f93c66f261cd48c304d425dbc63e76'
+$baselineRef = $env:BENCHMARK_BASELINE
+if (!$baselineRef) { $baselineRef = '79d93e62b9f93c66f261cd48c304d425dbc63e76' }
+if ($baselineRef -notmatch '^[0-9a-fA-F]{40}$') { throw 'Benchmark baseline must be a full commit SHA' }
 $null = [IO.Directory]::CreateDirectory($WorkDir)
 $source = Join-Path $WorkDir 'baseline.c'
 $baseline = Join-Path $WorkDir 'baseline.exe'

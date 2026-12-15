@@ -9,6 +9,10 @@ on:
         description: Run the Windows mount benchmark
         type: boolean
         default: false
+      benchmark_baseline:
+        description: Optional baseline commit SHA (PRs default to their base)
+        type: string
+        required: false
 
 env:
   WINFSP_VER: "v2.2B4"
@@ -85,6 +89,7 @@ jobs:
       timeout-minutes: 15
       env:
         RUN_MOUNT_BENCHMARK: ${{ inputs.benchmark || startsWith(github.head_ref, 'perf/windows-') }}
+        BENCHMARK_BASELINE: ${{ inputs.benchmark_baseline || github.event.pull_request.base.sha }}
       run: |
         $probe = Join-Path $env:RUNNER_TEMP 'copy-up-probe.exe'
         cl /utf-8 /O2 /W3 /I "${env:ProgramFiles(x86)}\WinFsp\inc" test/copy-up-probe.c "/Fo:$env:RUNNER_TEMP\copy-up-probe.obj" /link /LIBPATH:"${env:ProgramFiles(x86)}\WinFsp\lib" winfsp-x64.lib advapi32.lib "/OUT:$probe"

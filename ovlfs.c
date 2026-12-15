@@ -4276,7 +4276,10 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   if (NT_SUCCESS(R) && HideSource)
     R = PrepareWhiteout(Desc->RelName, &SourceMarker);
   if (NT_SUCCESS(R)) {
-    ULONG NativeFlags = !Desc->IsDirectory && !CaseOnly && !Link ?
+    /* Merged directories still require pathname-based copy-up and marker handling. */
+    BOOLEAN NativeSource = !Desc->IsDirectory ||
+        (!ReplaceIfExists && Desc->UpperExists && Source.LowerAttributes == INVALID_FILE_ATTRIBUTES);
+    ULONG NativeFlags = NativeSource && !CaseOnly && !Link ?
         NativeRenameFlags(Fs, ReplaceIfExists) : 0;
     if (CaseOnly || Link) {
       R = RenameUpperHandle(StagedLink ? UpperHandle : Desc->Handle, NewUpper);

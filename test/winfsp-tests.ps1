@@ -97,7 +97,7 @@ foreach ($name in $expectedWarnings) {
   [IO.Directory]::CreateDirectory($testDir) | Out-Null
   $stdout = Join-Path $WorkDir "$name.stdout.log"
   $stderr = Join-Path $WorkDir "$name.stderr.log"
-  $test = Start-Process -FilePath $testExe -WorkingDirectory $testDir -ArgumentList ($testFlags + $name) -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
+  $test = Start-Process -FilePath $testExe -WorkingDirectory $testDir -ArgumentList ($testFlags + "+$name") -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
   $output = (Get-Content -LiteralPath $stdout, $stderr -Raw) -join [Environment]::NewLine
   Write-Host $output
   if ($test.ExitCode -eq 0 -and $output -match "(?m)^\s*$name\.{2,}\s+OK\b") {

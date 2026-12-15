@@ -21,7 +21,7 @@ static BOOL WINAPI MovePosixProbeFile(PCWSTR From, PCWSTR To, DWORD Flags) {
   PCWSTR Src = wcsrchr(From, L'\\'), Dst = wcsrchr(To, L'\\');
   if (!(Flags & MOVEFILE_REPLACE_EXISTING) || !Src || !Dst ||
       wcsncmp(Src + 1, L"posix-rename-", 13) || wcsncmp(Dst + 1, L"posix-rename-", 13) ||
-      Src - From != Dst - To || wmemcmp(From, To, Src - From))
+      Src - From != Dst - To || wcsncmp(From, To, (SIZE_T)(Src - From)))
     return MoveFileExW(From, To, Flags);
 
   HANDLE H = CreateFileW(From, DELETE, OVL_SHARE, NULL, OPEN_EXISTING,

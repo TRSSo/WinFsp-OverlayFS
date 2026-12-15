@@ -101,7 +101,12 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             Wait-Path $visible $overlay
             Test-OverlayState $mount $Upper $Lower $phase
             Write-Host "PASS $Label / $phase (lower preserved)"
-            if ($phase -eq 'write') { Test-AtomicCopyUp $mount $Upper $Lower $copyProbe $Label }
+            if ($phase -eq 'write') {
+                Test-AtomicCopyUp $mount $Upper $Lower $copyProbe $Label
+                & $copyProbe $Lower $Upper 'enum'
+                if ($LASTEXITCODE -ne 0) { throw "Injected directory-read failure failed its checks: $LASTEXITCODE" }
+                Write-Host "PASS directory read error and continuation retry / $Label"
+            }
             if ($phase -eq 'remount') { Test-CopyStageRecovered $Upper $Label }
             if ($phase -in @('write', 'remount')) {
                 Test-RecreatedDirectory $mount $Lower $phase

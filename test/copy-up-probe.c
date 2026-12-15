@@ -10,6 +10,16 @@ static BOOL SawMoveMarker;
 static PCWSTR SourceOpenPath, DestinationOpenPath;
 static BOOL DenySourceOpen;
 static const DWORD ProbeAccess = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+static BOOL FailFindNext;
+
+static BOOL WINAPI TestFindNextFile(HANDLE Find, LPWIN32_FIND_DATAW Data) {
+  if (FailFindNext) {
+    FailFindNext = FALSE;
+    SetLastError(ERROR_READ_FAULT);
+    return FALSE;
+  }
+  return FindNextFileW(Find, Data);
+}
 
 static HANDLE WINAPI TestCreateFile(PCWSTR Path, DWORD Access, DWORD Share,
                                     LPSECURITY_ATTRIBUTES Security, DWORD Disposition,
@@ -54,7 +64,9 @@ static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
 #define WriteFile TestWriteFile
 #define MoveFileExW TestMoveFileEx
 #define CreateFileW TestCreateFile
+#define FindNextFileW TestFindNextFile
 #include "../ovlfs.c"
+#undef FindNextFileW
 #undef CreateFileW
 #undef MoveFileExW
 #undef WriteFile
@@ -140,14 +152,53 @@ static int TestRenameHandle(void) {
   return 0;
 }
 
+static int TestDirectoryReadFailure(BOOL Upper) {
+  OVL_DESC Desc = {0};
+  Desc.UpperExists = Upper;
+  Desc.UpperPath = g_UpperRoot;
+  Desc.LowerPath = g_LowerRoot;
+  Desc.LowerAttributes = Upper ? INVALID_FILE_ATTRIBUTES : FILE_ATTRIBUTE_DIRECTORY;
+  WCHAR Marker[] = L".";
+  static UINT8 Before[65536], After[65536];
+  ULONG Size = 0, Bytes = 0;
+  NTSTATUS R = OvlReadDirectory(NULL, &Desc, NULL, Marker, Before, sizeof Before, &Size);
+  if (!NT_SUCCESS(R) || Size <= sizeof(UINT16))
+    return 13;
+
+  FailFindNext = TRUE;
+  R = OvlReadDirectory(NULL, &Desc, NULL, NULL, After, sizeof After, &Bytes);
+  if (R != W32Err(ERROR_READ_FAULT) || Bytes != 0 || FailFindNext) {
+    fprintf(stderr, "Directory read lost the backing error: upper=%d status=0x%08lX bytes=%lu\n",
+            Upper, (ULONG)R, Bytes);
+    return 14;
+  }
+
+  R = OvlReadDirectory(NULL, &Desc, NULL, Marker, After, sizeof After, &Bytes);
+  FspFileSystemDeleteDirectoryBuffer(&Desc.DirBuffer);
+  if (!NT_SUCCESS(R) || Bytes != Size || memcmp(Before, After, Size)) {
+    fprintf(stderr, "Directory retry reused a partial snapshot: upper=%d status=0x%08lX bytes=%lu expected=%lu\n",
+            Upper, (ULONG)R, Bytes, Size);
+    return 15;
+  }
+  return 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
-  if (argc != 7 && argc != 5 && argc != 3)
+  if (argc != 7 && argc != 5 && argc != 4 && argc != 3)
     return 2;
   g_LowerRoot = NormalizeRootDir(argv[1]);
   g_UpperRoot = NormalizeRootDir(argv[2]);
   if (!g_LowerRoot || !g_UpperRoot ||
       !QueryPersistentAcls(g_LowerRoot, &g_LowerHasAcls))
     return 3;
+  if (argc == 4 && !wcscmp(argv[3], L"enum")) {
+    int Result = TestDirectoryReadFailure(TRUE);
+    if (!Result)
+      Result = TestDirectoryReadFailure(FALSE);
+    free(g_LowerRoot);
+    free(g_UpperRoot);
+    return Result;
+  }
   if (argc == 3 || argc == 5) {
     InitializeCriticalSection(&g_CopyUpCs);
     int Result = argc == 3 ? TestRenameHandle() : TestRenameRollback(argv[3], argv[4]);

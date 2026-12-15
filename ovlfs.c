@@ -4272,7 +4272,9 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   /* 先把 Lower 中混合的文件全部递归 Copy-Up 到 Upper，避免 Rename 时丢失 */
   if (!Link && Source.LowerAttributes != INVALID_FILE_ATTRIBUTES &&
       (!Desc->UpperExists || (!CaseOnly && Desc->IsDirectory && HasLowerDirectory(&Source)))) {
-    if (CaseOnly)
+    /* Keep the file handle on the copy we published even if the later native
+       move fails. A retry must not mistake our own copy for an unrelated entry. */
+    if (CaseOnly || ((ExtendedFlags & 2u) && !Desc->IsDirectory))
       R = EnsureUpperWritable(Desc);
     else {
       /* Copy-up publishes at the old name before moving to the new directory.

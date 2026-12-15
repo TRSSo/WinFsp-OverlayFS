@@ -2963,7 +2963,49 @@ End:
 }
 
 
+
+static int TestPosixNoReplace(PCWSTR Src, PCWSTR Existing, PCWSTR Free, PCWSTR Marker, BOOL Lower) {
+  HANDLE Source = INVALID_HANDLE_VALUE, Held = INVALID_HANDLE_VALUE, New = INVALID_HANDLE_VALUE;
+  CHAR Original = Lower ? 's' : 'u';
+  NTSTATUS R = STATUS_UNSUCCESSFUL;
+  int Step = 1;
+  Held = OpenPosixProbeFile(Src, GENERIC_READ, OPEN_EXISTING);
+  Source = OpenPosixProbeFile(Src, GENERIC_READ | DELETE, OPEN_EXISTING);
+  if (!ReadPosixProbeByte(Held, Original) || !ReadPosixProbeByte(Source, Original) ||
+      !PosixPathIs(Existing, 'b') || GetFileAttributesW(Marker) != INVALID_FILE_ATTRIBUTES)
+    goto End;
+  Step = 2;
+  R = ProbeRenamePathEx(Source, Src, Existing, 2 /* POSIX without replace */);
+  if (R != STATUS_OBJECT_NAME_COLLISION || !PosixPathIs(Src, Original) ||
+      !PosixPathIs(Existing, 'b') || !ReadPosixProbeByte(Held, Original) ||
+      GetFileAttributesW(Marker) != INVALID_FILE_ATTRIBUTES)
+    goto End;
+
+  Step = 3;
+  R = ProbeRenamePathEx(Source, Src, Free, 2);
+  if (!NT_SUCCESS(R) || !PosixPathIs(Src, 0) || !PosixPathIs(Free, Original) ||
+      !PosixPathIs(Existing, 'b') || GetFileAttributesW(Marker) == INVALID_FILE_ATTRIBUTES)
+    goto End;
+
+  Step = 4;
+  New = OpenPosixProbeFile(Free, GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING);
+  if (WritePosixProbeByte(New, 'n') && ReadPosixProbeByte(Source, 'n') &&
+      ReadPosixProbeByte(Held, Lower ? Original : 'n') && PosixPathIs(Existing, 'b'))
+    Step = 0;
+
+End:
+  if (Step) fprintf(stderr, "POSIX no-replace: %ls step=%d status=0x%08lX last=%lu\n",
+                    Src, Step, (ULONG)R, GetLastError());
+  if (New != INVALID_HANDLE_VALUE) CloseHandle(New);
+  if (Source != INVALID_HANDLE_VALUE) CloseHandle(Source);
+  if (Held != INVALID_HANDLE_VALUE) CloseHandle(Held);
+  return Step ? 193 : 0;
+}
+
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 7 && !wcscmp(argv[1], L"--posix-no-replace"))
+    return TestPosixNoReplace(argv[3], argv[4], argv[5], argv[6], !wcscmp(argv[2], L"lower"));
   if (argc == 6 && !wcscmp(argv[1], L"--late-posix-unlink"))
     return TestLatePosixUnlinkFailure(argv[3], argv[4], argv[5], !wcscmp(argv[2], L"marker"));
   if (argc == 4 && !wcscmp(argv[1], L"--legacy-readonly-delete"))

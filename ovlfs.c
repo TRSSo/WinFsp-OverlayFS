@@ -4082,7 +4082,7 @@ static NTSTATUS EnsureUpperRecursive(PCWSTR Rel) {
 
 /* The Rename callback exposes only ReplaceIfExists; the extended request
    retains POSIX and IGNORE_READONLY separately. Never add either flag. */
-static ULONG NativeReplacementFlags(FSP_FILE_SYSTEM *Fs) {
+static ULONG NativeRenameFlags(FSP_FILE_SYSTEM *Fs, BOOLEAN ReplaceIfExists) {
   if (!Fs)
     return 0;
   FSP_FILE_SYSTEM_OPERATION_CONTEXT *Context = FspFileSystemGetOperationContext();
@@ -4091,7 +4091,8 @@ static ULONG NativeReplacementFlags(FSP_FILE_SYSTEM *Fs) {
       Context->Request->Req.SetInformation.FileInformationClass != 65 /* FileRenameInformationEx */)
     return 0;
   ULONG Flags = Context->Request->Req.SetInformation.Info.RenameEx.Flags;
-  /* Use native dispatch for REPLACE with either POSIX or IGNORE_READONLY. */
+  if (!ReplaceIfExists)
+    return Flags & 2u; /* POSIX, without ever adding REPLACE to the request */
   return (Flags & 1u) && (Flags & 0x42u) ? Flags & 0x43u : 0;
 }
 
@@ -4273,8 +4274,8 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   if (NT_SUCCESS(R) && HideSource)
     R = PrepareWhiteout(Desc->RelName, &SourceMarker);
   if (NT_SUCCESS(R)) {
-    ULONG NativeFlags = ReplaceIfExists && !Desc->IsDirectory && !CaseOnly && !Link ?
-        NativeReplacementFlags(Fs) : 0;
+    ULONG NativeFlags = !Desc->IsDirectory && !CaseOnly && !Link ?
+        NativeRenameFlags(Fs, ReplaceIfExists) : 0;
     if (CaseOnly || Link) {
       R = RenameUpperHandle(StagedLink ? UpperHandle : Desc->Handle, NewUpper);
     } else if (NativeFlags) {

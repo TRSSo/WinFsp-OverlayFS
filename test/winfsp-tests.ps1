@@ -22,7 +22,6 @@ $excludedByReason = [ordered]@{
   'backup/restore privileges are outside the unprivileged mount contract' = @(
     'create_backup_test', 'create_restore_test'
   )
-  'ordinary overwrite preserves named streams in OverlayFS' = @('stream_create_overwrite_test')
 }
 $excluded = @($excludedByReason.Values | ForEach-Object { $_ })
 $listArgs = $testFlags + '--list' + '+*' # Include optional tests, too.

@@ -3127,85 +3127,47 @@ Opened:
   return STATUS_SUCCESS;
 }
 
-/* 覆盖现有文件 (截断并可选设置属性) */
-static NTSTATUS OvlOverwriteCore(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
-                                 UINT32 FileAttributes,
-                                 BOOLEAN ReplaceFileAttributes,
-                                 UINT64 AllocationSize, BOOLEAN *Truncated,
-                                 FSP_FSCTL_FILE_INFO *FileInfo) {
-  *Truncated = FALSE;
+/* Let the writable backing filesystem perform the actual overwrite.
+   The empty relative name reopens the existing object, never a replacement
+   at its former path. A failed overwrite leaves our original handle alone. */
+static NTSTATUS OvlOverwriteEx(FSP_FILE_SYSTEM *Fs, PVOID Context, UINT32 Attr,
+                               BOOLEAN Replace, UINT64 Allocation,
+                               PFILE_FULL_EA_INFORMATION Ea, ULONG Length,
+                               FSP_FSCTL_FILE_INFO *Info) {
   (void)Fs;
-  OVL_DESC *Desc = FileContext;
-  NTSTATUS R;
-
-  R = EnsureUpperWritable(Desc);
+  OVL_DESC *Desc = Context;
+  if (Length && (!g_UpperHasEas || Desc->IsStream || Desc->IsLink || Desc->IsDirectory))
+    return STATUS_EAS_NOT_SUPPORTED;
+  if (Allocation > MAXLONGLONG)
+    return STATUS_INVALID_PARAMETER;
+  NTSTATUS R = EnsureUpperWritable(Desc);
   if (!NT_SUCCESS(R))
     return R;
-  HANDLE AttrHandle = Desc->Handle;
-  FILE_ATTRIBUTE_TAG_INFO Previous;
-  BOOLEAN ChangedAttributes = FALSE;
-  if (!Desc->IsStream) {
-    if (!GetFileInformationByHandleEx(Desc->Handle, FileAttributeTagInfo,
-                                      &Previous, sizeof Previous))
-      return W32Err(GetLastError());
-    DWORD Attributes = ReplaceFileAttributes ? FileAttributes
-                                             : (Previous.FileAttributes | FileAttributes);
-    /* A backing SetEndOfFile need not add Archive for an already-empty file. */
-    Attributes = (Attributes & ~FILE_ATTRIBUTE_NORMAL) | FILE_ATTRIBUTE_ARCHIVE;
-    if (Attributes != Previous.FileAttributes) {
-      if (!(Desc->GrantedAccess & FILE_WRITE_ATTRIBUTES)) {
-        AttrHandle = ReOpenFile(Desc->Handle, FILE_WRITE_ATTRIBUTES, OVL_SHARE, 0);
-        if (AttrHandle == INVALID_HANDLE_VALUE)
-          return W32Err(GetLastError());
-      }
-      FILE_BASIC_INFO Basic = {0};
-      Basic.FileAttributes = Attributes;
-      if (!SetFileInformationByHandle(AttrHandle, FileBasicInfo, &Basic, sizeof Basic)) {
-        R = W32Err(GetLastError());
-        goto exit;
-      }
-      ChangedAttributes = TRUE;
-    }
-  }
 
-  /* Check requested attributes and reserve space before clearing EOF. */
-  if (AllocationSize) {
-    FILE_ALLOCATION_INFO AllocInfo;
-    AllocInfo.AllocationSize.QuadPart = (LONGLONG)AllocationSize;
-    if (!SetFileInformationByHandle(Desc->Handle, FileAllocationInfo, &AllocInfo,
-                                    sizeof AllocInfo)) {
-      R = W32Err(GetLastError());
-      goto rollback;
-    }
-  }
-
-  FILE_END_OF_FILE_INFO EofInfo;
-  EofInfo.EndOfFile.QuadPart = 0;
-  if (!SetFileInformationByHandle(Desc->Handle, FileEndOfFileInfo, &EofInfo, sizeof EofInfo)) {
-    R = W32Err(GetLastError());
-    goto rollback;
-  }
-  *Truncated = TRUE;
-  R = GetFileInfoFromHandle(Desc->Handle, FileInfo);
-  goto exit;
-
-rollback:
-  if (ChangedAttributes) {
-    /* Best effort: preserve the original resize failure if restoration also fails. */
-    FILE_BASIC_INFO Basic = {0};
-    Basic.FileAttributes = Previous.FileAttributes;
-    SetFileInformationByHandle(AttrHandle, FileBasicInfo, &Basic, sizeof Basic);
-  }
-exit:
-  if (AttrHandle != Desc->Handle)
-    CloseHandle(AttrHandle);
-  return R;
+  UNICODE_STRING Name = {0};
+  Name.Buffer = L"";
+  OBJECT_ATTRIBUTES Obj;
+  InitializeObjectAttributes(&Obj, &Name, OBJ_CASE_INSENSITIVE, Desc->Handle, NULL);
+  IO_STATUS_BLOCK Io = {0};
+  LARGE_INTEGER Size;
+  Size.QuadPart = (LONGLONG)Allocation;
+  ULONG Access = Desc->GrantedAccess | (Replace ? DELETE : FILE_WRITE_DATA);
+  ULONG Options = FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT;
+  if (Access & SYNCHRONIZE)
+    Options |= FILE_SYNCHRONOUS_IO_NONALERT;
+  HANDLE H;
+  R = g_NtCreate(&H, Access, &Obj, &Io, &Size, Attr, OVL_SHARE,
+                 Replace ? FILE_SUPERSEDE : FILE_OVERWRITE, Options, Ea, Length);
+  if (!NT_SUCCESS(R))
+    return R;
+  CloseHandle(Desc->Handle);
+  Desc->Handle = H;
+  return GetFileInfoFromHandle(H, Info);
 }
 
 static NTSTATUS OvlOverwrite(FSP_FILE_SYSTEM *Fs, PVOID Context, UINT32 Attr,
                              BOOLEAN Replace, UINT64 Allocation, FSP_FSCTL_FILE_INFO *Info) {
-  BOOLEAN Truncated;
-  return OvlOverwriteCore(Fs, Context, Attr, Replace, Allocation, &Truncated, Info);
+  return OvlOverwriteEx(Fs, Context, Attr, Replace, Allocation, NULL, 0, Info);
 }
 
 /* 删除空 upper 目录。只清理 whiteout，绝不递归删除用户文件。 */
@@ -3888,97 +3850,6 @@ static NTSTATUS OvlCreateEx(FSP_FILE_SYSTEM *Fs, PWSTR Name, UINT32 Options,
   if (IsReparse && Length)
     return STATUS_NOT_SUPPORTED;
   return OvlCreateCore(Fs, Name, Options, Access, Attr, Sd, Allocation, Extra, Length, Context, Info);
-}
-
-typedef struct _OVL_EA_CHANGE {
-  PFILE_FULL_EA_INFORMATION Buffer;
-  ULONG Size;
-  BOOLEAN Remove;
-} OVL_EA_CHANGE;
-
-static NTSTATUS AppendOverwriteEa(FSP_FILE_SYSTEM *Fs, PVOID Context,
-                                 PFILE_FULL_EA_INFORMATION Entry) {
-  (void)Fs;
-  OVL_EA_CHANGE *Change = Context;
-  /* One deletion record needs space only for the fixed header and name. */
-  ULONG Record[68] = {0};
-  if (Change->Remove) {
-    PFILE_FULL_EA_INFORMATION Remove = (PVOID)Record;
-    Remove->EaNameLength = Entry->EaNameLength;
-    memcpy(Remove->EaName, Entry->EaName, Entry->EaNameLength);
-    Entry = Remove;
-  }
-  return FspFileSystemAddEa(Entry, Change->Buffer, OVL_EA_CAPACITY, &Change->Size) ?
-      STATUS_SUCCESS : STATUS_EA_TOO_LARGE;
-}
-
-static NTSTATUS BuildOverwriteEas(PFILE_FULL_EA_INFORMATION Before, ULONG BeforeSize,
-                                  PFILE_FULL_EA_INFORMATION After, ULONG AfterSize,
-                                  OVL_EA_CHANGE *Change) {
-  /* NtSetEaFile merges; remove the previous set, then write the new set.
-     Use the backing implementation's own name and case comparison. */
-  Change->Remove = TRUE;
-  NTSTATUS R = FspFileSystemEnumerateEa(NULL, AppendOverwriteEa, Change, Before, BeforeSize);
-  Change->Remove = FALSE;
-  if (NT_SUCCESS(R))
-    R = FspFileSystemEnumerateEa(NULL, AppendOverwriteEa, Change, After, AfterSize);
-  if (NT_SUCCESS(R) && !FspFileSystemAddEa(NULL, Change->Buffer, OVL_EA_CAPACITY, &Change->Size))
-    R = STATUS_EA_TOO_LARGE;
-  return R;
-}
-
-static NTSTATUS OvlOverwriteEx(FSP_FILE_SYSTEM *Fs, PVOID FileContext, UINT32 Attr,
-                               BOOLEAN Replace, UINT64 Allocation,
-                               PFILE_FULL_EA_INFORMATION Ea, ULONG Length,
-                               FSP_FSCTL_FILE_INFO *Info) {
-  if (!Length)
-    return OvlOverwrite(Fs, FileContext, Attr, Replace, Allocation, Info);
-  OVL_DESC *Desc = FileContext;
-  if (!g_UpperHasEas || Desc->IsStream || Desc->IsLink || Desc->IsDirectory)
-    return STATUS_EAS_NOT_SUPPORTED;
-  NTSTATUS R = EnsureUpperWritable(Desc);
-  if (!NT_SUCCESS(R))
-    return R;
-
-  /* Reopening by pathname can hit a different file. Native FILE_OVERWRITE
-     also drops named streams on NTFS, so use the existing object instead. */
-  const DWORD Rights = FILE_READ_EA | FILE_WRITE_EA | SYNCHRONIZE;
-  HANDLE H = (Desc->GrantedAccess & Rights) == Rights ? Desc->Handle :
-      ReOpenFile(Desc->Handle, Rights, OVL_SHARE, FILE_FLAG_OPEN_REPARSE_POINT);
-  if (H == INVALID_HANDLE_VALUE)
-    return W32Err(GetLastError());
-
-  PBYTE Storage = malloc(3u * OVL_EA_CAPACITY);
-  if (!Storage) {
-    if (H != Desc->Handle)
-      CloseHandle(H);
-    return STATUS_NO_MEMORY;
-  }
-  PFILE_FULL_EA_INFORMATION Before = (PVOID)Storage;
-  OVL_EA_CHANGE Apply = {(PVOID)(Storage + OVL_EA_CAPACITY), 0, FALSE};
-  OVL_EA_CHANGE Revert = {(PVOID)(Storage + 2u * OVL_EA_CAPACITY), 0, FALSE};
-  ULONG BeforeSize;
-  R = QueryBackingEas(H, Before, OVL_EA_CAPACITY, &BeforeSize);
-  if (NT_SUCCESS(R))
-    R = BuildOverwriteEas(Before, BeforeSize, Ea, Length, &Apply);
-  if (NT_SUCCESS(R))
-    R = BuildOverwriteEas(Ea, Length, Before, BeforeSize, &Revert);
-  if (NT_SUCCESS(R)) {
-    BOOLEAN Truncated = FALSE;
-    R = SetBackingEas(H, Apply.Buffer, Apply.Size);
-    if (NT_SUCCESS(R))
-      R = OvlOverwriteCore(Fs, FileContext, Attr, Replace, Allocation, &Truncated, Info);
-    if (!NT_SUCCESS(R) && !Truncated && Revert.Size) {
-      NTSTATUS Restore = SetBackingEas(H, Revert.Buffer, Revert.Size);
-      if (!NT_SUCCESS(Restore))
-        fwprintf(stderr, L"EA overwrite rollback failed (0x%08lX) after 0x%08lX\n",
-                 (ULONG)Restore, (ULONG)R);
-    }
-  }
-  free(Storage);
-  if (H != Desc->Handle)
-    CloseHandle(H);
-  return R;
 }
 
 /* 递归将 lower 层的目录树 copy-up 到 upper 层 (用于 Rename 前的准备) */
@@ -4759,7 +4630,7 @@ int wmain(int argc, wchar_t **argv) {
     return 1;
   }
 
-  if ((g_LowerHasEas || g_UpperHasEas) && !LoadEaFunctions()) {
+  if (!LoadEaFunctions()) {
     fprintf(stderr, "Unable to load native EA operations\n");
     return 1;
   }

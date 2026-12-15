@@ -156,12 +156,9 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Write-Host "PASS atomic EA file and directory creation / $Label / $phase"
             }
             if ($phase -eq 'write') {
-                & $copyProbe '--ea-overwrite-rollback' $Upper
-                if ($LASTEXITCODE -ne 0) { throw "EA overwrite rollback regression: $LASTEXITCODE" }
-                Write-Host "PASS interrupted EA overwrite restores original EA and data / $Label"
                 & $copyProbe '--ea-mounted-overwrite' $mount
                 if ($LASTEXITCODE -ne 0) { throw "Mounted EA overwrite regression: $LASTEXITCODE" }
-                Write-Host "PASS EA overwrite replaces EA list and preserves ADS / $Label"
+                Write-Host "PASS EA overwrite delegates EA replacement and truncation to upper / $Label"
             }
             Write-Host "PASS $Label / $phase (lower preserved)"
             if ($phase -eq 'write') {
@@ -208,7 +205,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                     & $copyProbe $Lower $Upper 'overwrite-full'
                     if ($LASTEXITCODE -ne 0) { throw "Overwrite at the MemFS file limit failed its checks: $LASTEXITCODE" }
                 }
-                Write-Host "PASS overwrite preserves data on attribute or allocation failure / $Label"
+                Write-Host "PASS backing overwrite handles allocation and supersede / $Label"
                 $lookupUpper = Join-Path $Upper 'lookup-check'
                 $null = [IO.Directory]::CreateDirectory($lookupUpper)
                 [IO.File]::WriteAllText((Join-Path $lookupUpper 'shared.txt'), 'upper data')
@@ -494,6 +491,18 @@ try {
     Expand-Archive -LiteralPath $winfspZip -DestinationPath $winfspSuite
     $env:PATH = "$bin;$env:PATH"
     $winfspTestExe = Join-Path $winfspSuite 'winfsp-tests-x64.exe'
+    function Test-DirectStreamOverwrite([string] $Mount, [string] $Label) {
+        $work = Join-Path $Mount 'stream-overwrite-control'
+        [IO.Directory]::CreateDirectory($work) | Out-Null
+        Write-Host "Direct stream overwrite control: $Label"
+        Push-Location -LiteralPath $work
+        try {
+            & $winfspTestExe --external --case-insensitive-cmp '+stream_create_overwrite_test'
+            if ($LASTEXITCODE -ne 0) { throw "Direct stream overwrite failed on ${Label}: $LASTEXITCODE" }
+        } finally { Pop-Location }
+    }
+    Test-DirectStreamOverwrite $root 'NTFS'
+    Invoke-Memfs 'memfs-stream-control' -Body { param($Upper) Test-DirectStreamOverwrite $Upper 'MemFS' }
     if ($Posix) { Test-NativePosixControl $root $winfspTestExe $copyProbe }
 
     $archive = Join-Path $root $DwarfsArchive

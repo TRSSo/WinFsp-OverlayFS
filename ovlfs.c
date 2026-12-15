@@ -42,7 +42,7 @@ static PWSTR g_MountRoot;
 static WCHAR g_Label[32] = L"OverlayFS";
 static UINT64 g_AllocUnit = ALLOC_UNIT;
 static HANDLE g_StopEvent;
-static BOOLEAN g_LowerHasAcls, g_LowerHasStreams;
+static BOOLEAN g_LowerHasAcls, g_LowerHasStreams, g_UpperHasStreams;
 #define OVL_SEC (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)
 #define OVL_SHARE (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
 static CRITICAL_SECTION g_CopyUpCs;
@@ -68,6 +68,7 @@ typedef struct _OVL_DESC {
   BOOLEAN UpperExists;
   DWORD LowerAttributes;
   BOOLEAN IsLink;
+  BOOLEAN IsStream;
   UINT32 GrantedAccess;
 } OVL_DESC;
 
@@ -1389,33 +1390,38 @@ static NTSTATUS CopyNamedStream(PCWSTR Src, PCWSTR Stage, PCWSTR Stream,
   return R;
 }
 
+/* Query the stream inventory on the same opened backing object. */
+static NTSTATUS QueryBackingStreams(HANDLE Handle, PVOID *PList, PDWORD PCapacity) {
+  *PList = NULL;
+  *PCapacity = 0;
+  PVOID List = NULL;
+  for (DWORD Capacity = 4096;; Capacity *= 2) {
+    PVOID NewList = realloc(List, Capacity);
+    if (!NewList) {
+      free(List);
+      return STATUS_NO_MEMORY;
+    }
+    List = NewList;
+    if (GetFileInformationByHandleEx(Handle, FileStreamInfo, List, Capacity)) {
+      *PList = List;
+      *PCapacity = Capacity;
+      return STATUS_SUCCESS;
+    }
+    DWORD Error = GetLastError();
+    if ((Error != ERROR_MORE_DATA && Error != ERROR_INSUFFICIENT_BUFFER) || Capacity > MAXDWORD / 2) {
+      free(List);
+      return W32Err(Error);
+    }
+  }
+}
+
 static NTSTATUS CopyNamedStreams(HANDLE SourceHandle, PCWSTR Src,
                                  PCWSTR Stage, PVOID Buffer) {
   if (!g_LowerHasStreams)
     return STATUS_SUCCESS;
-
-  /* Query the same object whose default stream was copied. A pathname
-     lookup could inventory a replacement file after an out-of-band rename. */
-  PVOID List = NULL;
-  DWORD Capacity = 4096;
-  NTSTATUS R = STATUS_SUCCESS;
-  for (;;) {
-    PVOID NewList = realloc(List, Capacity);
-    if (!NewList) {
-      R = STATUS_NO_MEMORY;
-      break;
-    }
-    List = NewList;
-    if (GetFileInformationByHandleEx(SourceHandle, FileStreamInfo, List, Capacity))
-      break;
-    DWORD Error = GetLastError();
-    if ((Error != ERROR_MORE_DATA && Error != ERROR_INSUFFICIENT_BUFFER) || Capacity > MAXDWORD / 2) {
-      R = W32Err(Error);
-      break;
-    }
-    Capacity *= 2;
-  }
-
+  PVOID List;
+  DWORD Capacity;
+  NTSTATUS R = QueryBackingStreams(SourceHandle, &List, &Capacity);
   BY_HANDLE_FILE_INFORMATION Source;
   BOOLEAN HaveIdentity = FALSE;
   const DWORD Header = FIELD_OFFSET(FILE_STREAM_INFO, StreamName);
@@ -1613,6 +1619,8 @@ static NTSTATUS EnsureUpperWritable(OVL_DESC *Desc) {
     return STATUS_NOT_SUPPORTED;
   if (Desc->UpperExists)
     return STATUS_SUCCESS;
+  if (Desc->IsStream)
+    return STATUS_ACCESS_DENIED; /* Writable stream handles must already be upper-backed. */
   if (!Desc->LowerPath)
     return STATUS_OBJECT_NAME_NOT_FOUND;
   NTSTATUS R = EnsureUpperParents(Desc->RelName);
@@ -2045,6 +2053,8 @@ static NTSTATUS OvlCanDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR File
   (void)Fs;
   (void)FileName;
   OVL_DESC View = *(OVL_DESC *)FileContext;
+  if (View.IsStream)
+    return View.UpperExists ? STATUS_SUCCESS : STATUS_CANNOT_DELETE;
   PWSTR Temporary;
   NTSTATUS R = ResolveMutationLower(&View, &Temporary);
   if (NT_SUCCESS(R))
@@ -2080,9 +2090,95 @@ static NTSTATUS QueryNamedSecurity(PCWSTR Path, BOOLEAN Lower,
   return R;
 }
 
+static PCWSTR StreamSuffix(PCWSTR Name) {
+  PCWSTR Leaf = wcsrchr(Name, L'\\');
+  return wcschr(Leaf ? Leaf + 1 : Name, L':');
+}
+
+typedef struct {
+  PWSTR Rel;     /* main-file name */
+  PWSTR Upper;
+  PWSTR Lower;
+  BOOLEAN IsUpper;
+} STREAM_VIEW;
+
+static VOID FreeStreamView(STREAM_VIEW *View) {
+  free(View->Rel);
+  free(View->Upper);
+  free(View->Lower);
+}
+
+static NTSTATUS LookupStreamBase(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PCWSTR Suffix,
+                                  STREAM_VIEW *View) {
+  if (!g_UpperHasStreams)
+    return STATUS_NOT_SUPPORTED;
+  PCWSTR Type = wcschr(Suffix + 1, L':');
+  SIZE_T LeafSize = Type ? (SIZE_T)(Type - Suffix - 1) : wcslen(Suffix + 1);
+  if (!LeafSize || LeafSize > OVL_MAX_COMPONENT ||
+      (Type && _wcsicmp(Type, L":$DATA")) || wcschr(Suffix, L'/') ||
+      wcschr(Suffix, L'\\'))
+    return STATUS_OBJECT_NAME_INVALID;
+
+  SIZE_T Count = (SIZE_T)(Suffix - Name);
+  View->Rel = malloc((Count + 1) * sizeof(WCHAR));
+  if (!View->Rel)
+    return STATUS_NO_MEMORY;
+  memcpy(View->Rel, Name, Count * sizeof(WCHAR));
+  View->Rel[Count] = L'\0';
+  if (!Count || (Count == 1 && Name[0] == L'\\') || ReservedMetadataPath(View->Rel))
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+  NTSTATUS R = CheckLinkParents(Fs, View->Rel, NULL);
+  if (R != STATUS_SUCCESS)
+    return R == STATUS_REPARSE ? STATUS_OBJECT_NAME_NOT_FOUND : R;
+
+  View->Upper = StrCat2(g_UpperRoot, View->Rel);
+  if (!View->Upper)
+    return STATUS_NO_MEMORY;
+  DWORD Attr;
+  R = QueryPathAttributes(View->Upper, &Attr);
+  if (!NT_SUCCESS(R))
+    return R;
+  View->IsUpper = Attr != INVALID_FILE_ATTRIBUTES;
+  if (!View->IsUpper) {
+    BOOLEAN Hidden;
+    R = QueryLowerHidden(View->Rel, TRUE, &Hidden);
+    if (!NT_SUCCESS(R) || Hidden)
+      return Hidden ? STATUS_OBJECT_NAME_NOT_FOUND : R;
+    View->Lower = StrCat2(g_LowerRoot, View->Rel);
+    if (!View->Lower)
+      return STATUS_NO_MEMORY;
+    R = QueryPathAttributes(View->Lower, &Attr);
+    if (!NT_SUCCESS(R) || Attr == INVALID_FILE_ATTRIBUTES)
+      return NT_SUCCESS(R) ? STATUS_OBJECT_NAME_NOT_FOUND : R;
+  }
+  /* Let WinFsp reparse the main name, not a backing handle on the service token. */
+  if (Attr & FILE_ATTRIBUTE_REPARSE_POINT)
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+  if (Attr & FILE_ATTRIBUTE_DIRECTORY)
+    return STATUS_NOT_SUPPORTED; /* Directory streams need directory copy-up. */
+  return STATUS_SUCCESS;
+}
+
 static NTSTATUS OvlGetSecurityByName(FSP_FILE_SYSTEM *Fs, PCWSTR Name,
                                      PUINT32 Attributes, PSECURITY_DESCRIPTOR Sd,
                                      SIZE_T *Size) {
+  PCWSTR Stream = StreamSuffix(Name);
+  if (Stream) {
+    STREAM_VIEW View = {0};
+    NTSTATUS R = LookupStreamBase(Fs, Name, Stream, &View);
+    if (NT_SUCCESS(R)) {
+      if (!View.IsUpper && !g_LowerHasStreams)
+        R = STATUS_OBJECT_NAME_NOT_FOUND;
+      else {
+        PWSTR Path = StrCat2(View.IsUpper ? View.Upper : View.Lower, Stream);
+        R = Path ? QueryNamedSecurity(Path, !View.IsUpper, Attributes, Sd, Size)
+                 : STATUS_NO_MEMORY;
+        free(Path);
+      }
+    }
+    FreeStreamView(&View);
+    return R;
+  }
   if (ReservedMetadataPath(Name))
     return STATUS_OBJECT_NAME_NOT_FOUND;
   NTSTATUS Prefix = CheckLinkParents(Fs, Name, Attributes);
@@ -2183,6 +2279,111 @@ static VOID RollbackCreate(OVL_DESC *Desc) {
   CloseHandle(H);
 }
 
+static NTSTATUS OpenNamedStream(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PCWSTR Suffix,
+                                 UINT32 Options, UINT32 Access, BOOLEAN Create,
+                                 BOOLEAN Write, UINT64 Allocation,
+                                 PVOID *Context, FSP_FSCTL_FILE_INFO *Info) {
+  STREAM_VIEW View = {0};
+  NTSTATUS R = LookupStreamBase(Fs, Name, Suffix, &View);
+  HANDLE H = INVALID_HANDLE_VALUE;
+  PWSTR Upper = NULL, Lower = NULL;
+  if (!NT_SUCCESS(R))
+    goto done;
+  if (Options & FILE_DIRECTORY_FILE) {
+    R = STATUS_NOT_A_DIRECTORY;
+    goto done;
+  }
+
+  Upper = StrCat2(View.Upper, Suffix);
+  Lower = View.Lower && g_LowerHasStreams ? StrCat2(View.Lower, Suffix) : NULL;
+  if (!Upper || (View.Lower && g_LowerHasStreams && !Lower)) {
+    R = STATUS_NO_MEMORY;
+    goto done;
+  }
+  if (!View.IsUpper && (Create || Write)) {
+    /* Check the stream before materializing its base on an OPEN miss or a
+       CREATE collision. The upper base then owns all stream visibility. */
+    if (Lower) {
+      HANDLE Existing = OpenUnderlying(Lower, FALSE, SYNCHRONIZE, FILE_OPEN_REPARSE_POINT);
+      DWORD Error = Existing == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+      if (Existing != INVALID_HANDLE_VALUE)
+        CloseHandle(Existing);
+      if (!Create && Error != ERROR_SUCCESS) {
+        R = W32Err(Error);
+        goto done;
+      }
+      if (Create && !MissingPath(Error)) {
+        R = Error == ERROR_SUCCESS ? STATUS_OBJECT_NAME_COLLISION : W32Err(Error);
+        goto done;
+      }
+    } else if (!Create) {
+      R = STATUS_OBJECT_NAME_NOT_FOUND;
+      goto done;
+    }
+    R = EnsureUpperParents(View.Rel);
+    if (NT_SUCCESS(R))
+      R = CopyUpPath(View.Lower, View.Upper);
+    if (!NT_SUCCESS(R))
+      goto done;
+    View.IsUpper = TRUE;
+  }
+
+  if (!View.IsUpper && !Lower) {
+    R = STATUS_OBJECT_NAME_NOT_FOUND;
+    goto done;
+  }
+  OVL_DESC *Desc = AllocDesc(Name, Upper, Lower, INVALID_HANDLE_VALUE, FALSE,
+                            View.IsUpper, INVALID_FILE_ATTRIBUTES);
+  Upper = Lower = NULL; /* AllocDesc takes ownership even on failure. */
+  if (!Desc) {
+    R = STATUS_NO_MEMORY;
+    goto done;
+  }
+  Desc->IsStream = TRUE;
+  Desc->GrantedAccess = Access;
+  if (Create) {
+    DWORD Flags = FILE_FLAG_OPEN_REPARSE_POINT;
+    if (!(Access & SYNCHRONIZE))
+      Flags |= FILE_FLAG_OVERLAPPED;
+    if (Options & FILE_WRITE_THROUGH)
+      Flags |= FILE_FLAG_WRITE_THROUGH;
+    H = CreateFileW(Desc->UpperPath, Access, OVL_SHARE, NULL, CREATE_NEW, Flags, NULL);
+  } else
+    H = OpenUnderlying(View.IsUpper ? Desc->UpperPath : Desc->LowerPath, FALSE, Access,
+                       Options | FILE_OPEN_REPARSE_POINT);
+  if (H == INVALID_HANDLE_VALUE) {
+    R = W32Err(GetLastError());
+    FreeDesc(Desc);
+    goto done;
+  }
+
+  if (Create && Allocation) {
+    FILE_ALLOCATION_INFO Alloc;
+    Alloc.AllocationSize.QuadPart = (LONGLONG)Allocation;
+    if (!SetFileInformationByHandle(H, FileAllocationInfo, &Alloc, sizeof Alloc))
+      R = W32Err(GetLastError());
+  }
+  if (NT_SUCCESS(R))
+    R = GetFileInfoFromHandle(H, Info);
+  if (!NT_SUCCESS(R)) {
+    CloseHandle(H);
+    if (Create)
+      DeleteFileW(Desc->UpperPath);
+    FreeDesc(Desc);
+    goto done;
+  }
+
+  Desc->Handle = H;
+  SetOpenedName(H, Name, Info);
+  *Context = Desc;
+
+done:
+  free(Upper);
+  free(Lower);
+  FreeStreamView(&View);
+  return R;
+}
+
 /* 创建新文件或目录 */
 static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
                           UINT32 CreateOptions, UINT32 GrantedAccess,
@@ -2190,7 +2391,10 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
                           PSECURITY_DESCRIPTOR SecurityDescriptor,
                           UINT64 AllocationSize, PVOID *PFileContext,
                           FSP_FSCTL_FILE_INFO *FileInfo) {
-  (void)Fs;
+  PCWSTR Stream = StreamSuffix(FileName);
+  if (Stream)
+    return OpenNamedStream(Fs, FileName, Stream, CreateOptions, GrantedAccess,
+                           TRUE, TRUE, AllocationSize, PFileContext, FileInfo);
   if (ReservedMetadataPath(FileName))
     return STATUS_ACCESS_DENIED;
   PWSTR Upper = StrCat2(g_UpperRoot, FileName);
@@ -2288,6 +2492,11 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   BOOLEAN Writable =
       (GrantedAccess & (FILE_WRITE_DATA | FILE_APPEND_DATA |
                         FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | WRITE_DAC | WRITE_OWNER)) != 0;
+  PCWSTR Stream = StreamSuffix(FileName);
+  if (Stream)
+    return OpenNamedStream(Fs, FileName, Stream, CreateOptions, GrantedAccess,
+                           FALSE, Writable || (GrantedAccess & DELETE), 0,
+                           PFileContext, FileInfo);
   if (ReservedMetadataPath(FileName))
     return STATUS_OBJECT_NAME_NOT_FOUND;
   /* A path with an unresolved intermediate link must go back through
@@ -2444,26 +2653,28 @@ static NTSTATUS OvlOverwrite(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   HANDLE AttrHandle = Desc->Handle;
   FILE_ATTRIBUTE_TAG_INFO Previous;
   BOOLEAN ChangedAttributes = FALSE;
-  if (!GetFileInformationByHandleEx(Desc->Handle, FileAttributeTagInfo,
-                                    &Previous, sizeof Previous))
-    return W32Err(GetLastError());
-  DWORD Attributes = ReplaceFileAttributes ? FileAttributes
-                                           : (Previous.FileAttributes | FileAttributes);
-  /* A backing SetEndOfFile need not add Archive for an already-empty file. */
-  Attributes = (Attributes & ~FILE_ATTRIBUTE_NORMAL) | FILE_ATTRIBUTE_ARCHIVE;
-  if (Attributes != Previous.FileAttributes) {
-    if (!(Desc->GrantedAccess & FILE_WRITE_ATTRIBUTES)) {
-      AttrHandle = ReOpenFile(Desc->Handle, FILE_WRITE_ATTRIBUTES, OVL_SHARE, 0);
-      if (AttrHandle == INVALID_HANDLE_VALUE)
-        return W32Err(GetLastError());
+  if (!Desc->IsStream) {
+    if (!GetFileInformationByHandleEx(Desc->Handle, FileAttributeTagInfo,
+                                      &Previous, sizeof Previous))
+      return W32Err(GetLastError());
+    DWORD Attributes = ReplaceFileAttributes ? FileAttributes
+                                             : (Previous.FileAttributes | FileAttributes);
+    /* A backing SetEndOfFile need not add Archive for an already-empty file. */
+    Attributes = (Attributes & ~FILE_ATTRIBUTE_NORMAL) | FILE_ATTRIBUTE_ARCHIVE;
+    if (Attributes != Previous.FileAttributes) {
+      if (!(Desc->GrantedAccess & FILE_WRITE_ATTRIBUTES)) {
+        AttrHandle = ReOpenFile(Desc->Handle, FILE_WRITE_ATTRIBUTES, OVL_SHARE, 0);
+        if (AttrHandle == INVALID_HANDLE_VALUE)
+          return W32Err(GetLastError());
+      }
+      FILE_BASIC_INFO Basic = {0};
+      Basic.FileAttributes = Attributes;
+      if (!SetFileInformationByHandle(AttrHandle, FileBasicInfo, &Basic, sizeof Basic)) {
+        R = W32Err(GetLastError());
+        goto exit;
+      }
+      ChangedAttributes = TRUE;
     }
-    FILE_BASIC_INFO Basic = {0};
-    Basic.FileAttributes = Attributes;
-    if (!SetFileInformationByHandle(AttrHandle, FileBasicInfo, &Basic, sizeof Basic)) {
-      R = W32Err(GetLastError());
-      goto exit;
-    }
-    ChangedAttributes = TRUE;
   }
 
   /* Check requested attributes and reserve space before clearing EOF. */
@@ -2546,7 +2757,7 @@ static BOOLEAN DeleteUpperDirectory(PCWSTR DirPath) {
 }
 
 static BOOLEAN CanChangeReparsePoint(const OVL_DESC *Desc, PCWSTR Name) {
-  return Desc->UpperExists && Name[0] == L'\\' && Name[1] &&
+  return !Desc->IsStream && Desc->UpperExists && Name[0] == L'\\' && Name[1] &&
          !ReservedMetadataPath(Name);
 }
 
@@ -2729,7 +2940,7 @@ static NTSTATUS OvlDeleteReparsePoint(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
 /* WinFsp holds the file-node locks for last-handle cleanup. The backing
    handle itself can outlive this callback until Close. */
 static VOID TrimUpperAllocation(OVL_DESC *Desc) {
-  if (!Desc->UpperExists || Desc->IsDirectory || Desc->IsLink)
+  if (!Desc->UpperExists || Desc->IsDirectory || Desc->IsLink || Desc->IsStream)
     return;
   HANDLE H = Desc->Handle;
   FILE_STANDARD_INFO Info;
@@ -2791,6 +3002,15 @@ static VOID OvlCleanup(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName,
     if (Flags & FspCleanupSetAllocationSize)
       TrimUpperAllocation(Desc);
     return;
+  }
+
+  if (Desc->IsStream) {
+    if (Desc->UpperExists) {
+      FILE_DISPOSITION_INFO Disposition = {TRUE};
+      SetFileInformationByHandle(Desc->Handle, FileDispositionInfo, &Disposition,
+                                 sizeof Disposition);
+    }
+    return; /* Never write a file whiteout for a stream. */
   }
 
   /* DELETE_ON_CLOSE may reach Cleanup without passing through CanDelete. */
@@ -2878,6 +3098,103 @@ static NTSTATUS OvlFlush(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   if (!FlushFileBuffers(Desc->Handle))
     return W32Err(GetLastError());
   return GetFileInfoFromHandle(Desc->Handle, FileInfo);
+}
+
+static BOOLEAN AddStreamRecord(PVOID Buffer, ULONG Length, PULONG Transferred,
+                                PCWSTR Name, SIZE_T Characters,
+                                UINT64 Size, UINT64 Allocation) {
+  union {
+    FSP_FSCTL_STREAM_INFO Info;
+    BYTE Data[sizeof(FSP_FSCTL_STREAM_INFO) + OVL_MAX_COMPONENT * sizeof(WCHAR)];
+  } Record = {0};
+  if (Characters > OVL_MAX_COMPONENT)
+    return FALSE;
+  Record.Info.Size = (UINT16)(sizeof(FSP_FSCTL_STREAM_INFO) + Characters * sizeof(WCHAR));
+  Record.Info.StreamSize = Size;
+  Record.Info.StreamAllocationSize = Allocation;
+  if (Characters)
+    memcpy(Record.Info.StreamNameBuf, Name, Characters * sizeof(WCHAR));
+  return FspFileSystemAddStreamInfo(&Record.Info, Buffer, Length, Transferred);
+}
+
+static NTSTATUS OvlGetStreamInfo(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
+                                 PVOID Buffer, ULONG Length, PULONG Transferred) {
+  (void)Fs;
+  OVL_DESC *Desc = FileContext;
+  *Transferred = 0;
+  if (Desc->IsDirectory || Desc->IsLink) {
+    FspFileSystemAddStreamInfo(NULL, Buffer, Length, Transferred);
+    return STATUS_SUCCESS;
+  }
+  if (!Desc->UpperExists && !g_LowerHasStreams) {
+    FSP_FSCTL_FILE_INFO Info;
+    NTSTATUS R = GetFileInfoFromHandle(Desc->Handle, &Info);
+    if (!NT_SUCCESS(R))
+      return R;
+    if (AddStreamRecord(Buffer, Length, Transferred, NULL, 0,
+                        Info.FileSize, Info.AllocationSize))
+      FspFileSystemAddStreamInfo(NULL, Buffer, Length, Transferred);
+    return STATUS_SUCCESS;
+  }
+
+  HANDLE H = Desc->Handle;
+  if (Desc->IsStream) {
+    PCWSTR Path = Desc->UpperExists ? Desc->UpperPath : Desc->LowerPath;
+    PCWSTR Suffix = StreamSuffix(Path);
+    if (!Suffix)
+      return STATUS_OBJECT_NAME_INVALID;
+    SIZE_T Count = Suffix - Path;
+    PWSTR Base = malloc((Count + 1) * sizeof(WCHAR));
+    if (!Base)
+      return STATUS_NO_MEMORY;
+    memcpy(Base, Path, Count * sizeof(WCHAR));
+    Base[Count] = L'\0';
+    H = OpenUnderlying(Base, FALSE, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                        FILE_OPEN_REPARSE_POINT);
+    DWORD Error = H == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    free(Base);
+    if (Error != ERROR_SUCCESS)
+      return W32Err(Error);
+  }
+  PVOID List;
+  DWORD Capacity;
+  NTSTATUS R = QueryBackingStreams(H, &List, &Capacity);
+  if (H != Desc->Handle)
+    CloseHandle(H);
+  if (!NT_SUCCESS(R))
+    return R;
+
+  const DWORD Header = FIELD_OFFSET(FILE_STREAM_INFO, StreamName);
+  for (DWORD Offset = 0;;) {
+    if (Capacity - Offset < Header) {
+      R = STATUS_IO_DEVICE_ERROR;
+      break;
+    }
+    const FILE_STREAM_INFO *Info = (const void *)((const BYTE *)List + Offset);
+    DWORD Entry = Info->NextEntryOffset ? Info->NextEntryOffset : Capacity - Offset;
+    DWORD NameSize = Info->StreamNameLength;
+    if (Entry < Header || Entry > Capacity - Offset || NameSize > Entry - Header ||
+        NameSize % sizeof(WCHAR) || (Info->NextEntryOffset && Entry % sizeof(DWORD))) {
+      R = STATUS_IO_DEVICE_ERROR;
+      break;
+    }
+    const SIZE_T Decoration = ARRAYSIZE(L"::$DATA") - 1;
+    SIZE_T Chars = NameSize / sizeof(WCHAR);
+    if (Chars >= Decoration && Info->StreamName[0] == L':' &&
+        !_wcsnicmp(Info->StreamName + Chars - 6, L":$DATA", 6)) {
+      if (!AddStreamRecord(Buffer, Length, Transferred, Info->StreamName + 1,
+                           Chars - Decoration, Info->StreamSize.QuadPart,
+                           Info->StreamAllocationSize.QuadPart))
+        break;
+    }
+    if (!Info->NextEntryOffset) {
+      FspFileSystemAddStreamInfo(NULL, Buffer, Length, Transferred);
+      break;
+    }
+    Offset += Entry;
+  }
+  free(List);
+  return R;
 }
 
 /* 获取文件基本信息 */
@@ -3047,6 +3364,8 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   (void)Fs;
   OVL_DESC *Desc = FileContext;
 
+  if (Desc->IsStream || StreamSuffix(NewFileName))
+    return STATUS_NOT_SUPPORTED;
   if (ReservedMetadataPath(NewFileName))
     return STATUS_ACCESS_DENIED;
   if (wcscmp(FileName, NewFileName) == 0)
@@ -3500,7 +3819,7 @@ int wmain(int argc, wchar_t **argv) {
   }
 
   BOOLEAN UpperHasAcls = FALSE;
-  if (!QueryVolumeFeatures(g_UpperRoot, &UpperHasAcls, NULL) || !UpperHasAcls ||
+  if (!QueryVolumeFeatures(g_UpperRoot, &UpperHasAcls, &g_UpperHasStreams) || !UpperHasAcls ||
       !QueryVolumeFeatures(g_LowerRoot, &g_LowerHasAcls, &g_LowerHasStreams)) {
     fprintf(stderr, "Unable to determine volume ACL support, or upper lacks ACL support\n");
     return 1;
@@ -3527,7 +3846,7 @@ int wmain(int argc, wchar_t **argv) {
   Vp.PersistentAcls = 1;
   Vp.ReparsePoints = 1;
   Vp.ReparsePointsAccessCheck = 1;
-  Vp.NamedStreams = 0;
+  Vp.NamedStreams = g_UpperHasStreams;
   Vp.HardLinks = 0;
   Vp.ExtendedAttributes = 0;
   Vp.ReadOnlyVolume = 0;
@@ -3562,6 +3881,7 @@ int wmain(int argc, wchar_t **argv) {
   Iface.Write = OvlWrite;
   Iface.Flush = OvlFlush;
   Iface.GetFileInfo = OvlGetFileInfo;
+  Iface.GetStreamInfo = OvlGetStreamInfo;
   Iface.SetBasicInfo = OvlSetBasicInfo;
   Iface.SetFileSize = OvlSetFileSize;
   Iface.CanDelete = OvlCanDelete;

@@ -1022,12 +1022,14 @@ static NTSTATUS StageLowerLink(const OVL_DESC *Desc, PVOID Data, DWORD Size,
   if (!NT_SUCCESS(R))
     return R;
 
+  /* MemFS applies FileBasicInfo attributes literally. Set them before
+     installing the tag so FILE_ATTRIBUTE_REPARSE_POINT is not cleared. */
   DWORD Bytes = 0;
-  R = ReparseControl(H, !(Desc->GrantedAccess & SYNCHRONIZE), FSCTL_SET_REPARSE_POINT,
-                     Data, Size, NULL, 0, &Bytes);
-  if (NT_SUCCESS(R) &&
-      !SetFileInformationByHandle(H, FileBasicInfo, &Basic, sizeof Basic))
+  if (!SetFileInformationByHandle(H, FileBasicInfo, &Basic, sizeof Basic))
     R = W32Err(GetLastError());
+  else
+    R = ReparseControl(H, !(Desc->GrantedAccess & SYNCHRONIZE), FSCTL_SET_REPARSE_POINT,
+                       Data, Size, NULL, 0, &Bytes);
   if (NT_SUCCESS(R))
     *Stage = H;
   else

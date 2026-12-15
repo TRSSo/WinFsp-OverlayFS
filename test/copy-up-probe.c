@@ -2278,7 +2278,37 @@ static int RequirePosixVolume(PCWSTR Path) {
 }
 
 
-static int TestPosixDirectoryUnlink(PCWSTR Path, DWORD ExpectedError) {
+
+static BOOL DirectorySeesReplacementChild(HANDLE Dir, BOOL Expected) {
+  union {
+    FILE_ID_BOTH_DIR_INFO Align;
+    BYTE Bytes[1024];
+  } Buffer;
+  BOOL Seen = FALSE;
+  for (UINT Batch = 0; Batch < 8; Batch++) {
+    FILE_INFO_BY_HANDLE_CLASS Info = Batch ? FileIdBothDirectoryInfo : FileIdBothDirectoryRestartInfo;
+    if (!GetFileInformationByHandleEx(Dir, Info, Buffer.Bytes, sizeof Buffer.Bytes)) {
+      DWORD Error = GetLastError();
+      return (Error == ERROR_NO_MORE_FILES || Error == ERROR_FILE_NOT_FOUND) && Seen == Expected;
+    }
+    for (DWORD Offset = 0;;) {
+      FILE_ID_BOTH_DIR_INFO *Entry = (PVOID)(Buffer.Bytes + Offset);
+      const WCHAR Name[] = L"replacement-only";
+      if (Entry->FileNameLength == sizeof Name - sizeof(WCHAR) &&
+          !wcsncmp(Entry->FileName, Name, ARRAYSIZE(Name) - 1))
+        Seen = TRUE;
+      if (!Entry->NextEntryOffset)
+        break;
+      if (Entry->NextEntryOffset > sizeof Buffer.Bytes - Offset -
+                                 FIELD_OFFSET(FILE_ID_BOTH_DIR_INFO, FileName))
+        return FALSE;
+      Offset += Entry->NextEntryOffset;
+    }
+  }
+  return FALSE;
+}
+
+static int TestPosixDirectoryUnlink(PCWSTR Path, DWORD ExpectedError, BOOL VerifyEnumeration) {
   HANDLE Held = INVALID_HANDLE_VALUE, Delete = INVALID_HANDLE_VALUE, New = INVALID_HANDLE_VALUE;
   BY_HANDLE_FILE_INFORMATION Before, After, Replacement;
   ULONG Disposition = 3;
@@ -2310,7 +2340,7 @@ static int TestPosixDirectoryUnlink(PCWSTR Path, DWORD ExpectedError) {
       GetLastError() != ERROR_FILE_NOT_FOUND || !CreateDirectoryW(Path, NULL))
     goto End;
   Step = 4;
-  New = CreateFileW(Path, FILE_READ_ATTRIBUTES, OVL_SHARE, NULL, OPEN_EXISTING,
+  New = CreateFileW(Path, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, OVL_SHARE, NULL, OPEN_EXISTING,
                     FILE_FLAG_BACKUP_SEMANTICS, NULL);
   if (New != INVALID_HANDLE_VALUE &&
       GetFileInformationByHandle(Held, &After) &&
@@ -2320,6 +2350,20 @@ static int TestPosixDirectoryUnlink(PCWSTR Path, DWORD ExpectedError) {
       (Before.nFileIndexHigh != Replacement.nFileIndexHigh ||
        Before.nFileIndexLow != Replacement.nFileIndexLow))
     Step = 0;
+  if (!Step && VerifyEnumeration) {
+    Step = 5;
+    PWSTR Child = StrCat2(Path, L"\\replacement-only");
+    if (!Child)
+      goto End;
+    HANDLE H = OpenPosixProbeFile(Child, GENERIC_WRITE, CREATE_NEW);
+    free(Child);
+    if (H == INVALID_HANDLE_VALUE)
+      goto End;
+    CloseHandle(H);
+    if (DirectorySeesReplacementChild(New, TRUE) &&
+        DirectorySeesReplacementChild(Held, FALSE))
+      Step = 0;
+  }
 
 End:
   if (Step) fprintf(stderr, "POSIX directory unlink: %ls step=%d wanted=%lu disposition=%lu last=%lu\n",
@@ -2331,8 +2375,8 @@ End:
 }
 
 int wmain(int argc, wchar_t **argv) {
-  if (argc == 4 && !wcscmp(argv[1], L"--posix-directory"))
-    return TestPosixDirectoryUnlink(argv[2], wcstoul(argv[3], NULL, 10));
+  if ((argc == 4 || argc == 5) && !wcscmp(argv[1], L"--posix-directory"))
+    return TestPosixDirectoryUnlink(argv[2], wcstoul(argv[3], NULL, 10), argc == 5);
   if (argc == 4 && !wcscmp(argv[1], L"--require-posix-volume"))
     return RequirePosixVolume(argv[2]) || RequirePosixVolume(argv[3]) ? 184 : 0;
   if (argc == 6 && !wcscmp(argv[1], L"--posix-mounted-rename"))

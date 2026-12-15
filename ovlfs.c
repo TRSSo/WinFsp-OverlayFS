@@ -2344,8 +2344,8 @@ static NTSTATUS OvlSetDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR File
   if (!GetFileInformationByHandleEx(Desc->Handle, FileAttributeTagInfo, &Info, sizeof Info))
     return W32Err(GetLastError());
   BOOLEAN Link = !!(Info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
-  if (Link && Info.ReparseTag != IO_REPARSE_TAG_SYMLINK &&
-      Info.ReparseTag != IO_REPARSE_TAG_MOUNT_POINT && Info.ReparseTag != OPAQUE_GUID_TAG)
+  DWORD Tag = VisibleLinkTag(Info.ReparseTag);
+  if (Link && Tag != IO_REPARSE_TAG_SYMLINK && Tag != IO_REPARSE_TAG_MOUNT_POINT)
     return STATUS_NOT_SUPPORTED;
   if ((Info.FileAttributes & FILE_ATTRIBUTE_READONLY) && !(Flags & 0x10))
     return STATUS_CANNOT_DELETE;

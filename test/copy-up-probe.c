@@ -2709,15 +2709,19 @@ static int TestWhiteoutPreflight(PCWSTR Path, PCWSTR Storage, BOOL LowerOnly, BO
   Error = GetLastError();
   if ((DeniedAcl ? Error != ERROR_ACCESS_DENIED :
          Error != ERROR_ALREADY_EXISTS && Error != ERROR_FILE_EXISTS && Error != ERROR_DIRECTORY) ||
-      !ReadPosixProbeByte(Old, Expected) || !PosixPathIs(Path, Expected))
+      !ReadPosixProbeByte(Old, Expected))
     goto End;
   if (DeniedAcl) {
-    Step = 0;
+    if (PosixPathIs(Path, Expected))
+      Step = 0;
     goto End;
   }
 
   Step = 3;
+  /* Some backends reject path lookup through a corrupt marker parent.
+     Verify both the open handle above and the name once storage is repaired. */
   if (!PosixPathIs(Storage, 'b') || !DeleteFileW(Storage) ||
+      !PosixPathIs(Path, Expected) ||
       !SetFileInformationByHandle(Del, FileDispositionInfoEx, &Request, sizeof Request) ||
       !SetFileInformationByHandle(Del, FileDispositionInfoEx, &Cancel, sizeof Cancel))
     goto End;

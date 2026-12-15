@@ -118,6 +118,10 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             } elseif ($Label -in @('dwarfs-ntfs','dwarfs-memfs-live') -and $phase -in @('write','remount')) {
                 & $copyProbe '--match-eas' (Join-Path $Lower 'config.txt') (Join-Path $Upper 'config.txt')
                 if ($LASTEXITCODE -ne 0) { throw "DwarFS EA copy-up mismatch: $LASTEXITCODE" }
+                if ($phase -eq 'remount') {
+                    & $copyProbe '--match-eas' (Join-Path $Lower 'copy-directory-time') (Join-Path $Upper 'copy-directory-time')
+                    if ($LASTEXITCODE -ne 0) { throw "DwarFS directory EA remount mismatch: $LASTEXITCODE" }
+                }
                 Write-Host "PASS DwarFS EA bytes preserved / $Label / $phase"
             }
             Write-Host "PASS $Label / $phase (lower preserved)"
@@ -139,6 +143,11 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 $upperTime = [IO.Directory]::GetLastWriteTimeUtc((Join-Path $Upper 'copy-directory-time'))
                 if ($upperTime -ne $lowerTime) { throw "Directory copy-up lost LastWriteTime: $lowerTime -> $upperTime" }
                 Assert-Content $mount 'copy-directory-time\seed.txt' 'lower directory'
+                if ($Label -like 'dwarfs-*') {
+                    & $copyProbe '--match-eas' (Join-Path $Lower 'copy-directory-time') (Join-Path $Upper 'copy-directory-time')
+                    if ($LASTEXITCODE -ne 0) { throw "DwarFS directory EA copy-up mismatch: $LASTEXITCODE" }
+                    Write-Host "PASS DwarFS directory EA bytes preserved / $Label"
+                }
                 Write-Host "PASS directory copy-up handles metadata errors and collisions / $Label"
                 & $copyProbe $Lower $Upper 'enum'
                 if ($LASTEXITCODE -ne 0) { throw "Injected directory-read failure failed its checks: $LASTEXITCODE" }
@@ -262,6 +271,11 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-OpaqueReparseData $mount (Join-Path $root "$Label-host-targets") $Upper $copyProbe $phase
                 Test-MountedStreams $mount $Lower $Upper $Label $phase
                 Test-MountedDirectoryStreams $mount $Lower $Upper $copyProbe $Label $phase
+                if ($Label -eq 'ntfs-ntfs') {
+                    Assert-NativeEa 'check' (Join-Path $Lower 'directory-ads')
+                    Assert-NativeEa 'check' (Join-Path $Upper 'directory-ads-moved')
+                    Write-Host "PASS NTFS directory EA and ADS are preserved together / $phase"
+                }
                 if ($Label -eq 'ntfs-ntfs') {
                     Test-StreamCopyUp $mount $Lower $Upper $copyProbe $phase
                 }
@@ -421,9 +435,12 @@ try {
         [IO.File]::WriteAllText($file, 'lower')
         Assert-NativeEa 'set' $file
     }
+    $eaDirProbe = [IO.Directory]::CreateDirectory((Join-Path $ntfsLower 'ea-copy-dir-probe')).FullName
+    Assert-NativeEa 'set' $eaDirProbe
+    Assert-NativeEa 'set' (Join-Path $ntfsLower 'directory-ads')
     & $copyProbe $ntfsLower $ntfsUpper 'copy-ea-failure-retry'
     if ($LASTEXITCODE -ne 0) { throw "NTFS EA failure/retry check failed: $LASTEXITCODE" }
-    Write-Host 'PASS EA query/write errors leave no upper file; retry preserves EA on NTFS'
+    Write-Host 'PASS File and directory EA errors leave no upper entry; retry preserves EA on NTFS'
     $failures = [Collections.Generic.List[string]]::new()
     try { Invoke-LayerCase $ntfsLower $ntfsUpper 'ntfs-ntfs' -NtfsFixtures }
     catch { $failures.Add("NTFS / NTFS: $($_.Exception.GetBaseException().Message)") }
@@ -512,7 +529,7 @@ public static class MatrixWinFsp {
                         Write-Host 'PASS NTFS named streams copied into MemFS backing upper'
                         & $copyProbe $ntfsLower $Upper 'copy-ea-failure-retry'
                         if ($LASTEXITCODE -ne 0) { throw "MemFS EA failure/retry check failed: $LASTEXITCODE" }
-                        Write-Host 'PASS EA query/write errors leave no upper file; retry preserves EA on MemFS'
+                        Write-Host 'PASS File and directory EA errors leave no upper entry; retry preserves EA on MemFS'
                     }
                 }
             } catch {

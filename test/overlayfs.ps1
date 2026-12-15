@@ -172,3 +172,66 @@ function Test-OverlayState([string] $Mount, [string] $Upper, [string] $Lower, [s
     }
     Assert-Pristine $Lower
 }
+
+function Test-AtomicCopyUp([string] $Mount, [string] $Upper, [string] $Lower,
+                           [string] $Probe, [string] $Label) {
+    $stageName = ([string][char]0xF03A) + ([string][char]0xF02F) + 'copy-up'
+    $stage = Join-Path $Upper $stageName
+    foreach ($scenario in @('success', 'error', 'collision', 'abort')) {
+        $name = "atomic-$scenario.bin"
+        $visible = Join-Path $Mount $name
+        $destination = Join-Path $Upper $name
+        $source = Join-Path $Lower $name
+        $before = (Get-FileHash -LiteralPath $source).Hash
+        $id = [guid]::NewGuid().ToString('N')
+        $readyName = "overlay-ready-$id"
+        $resumeName = "overlay-resume-$id"
+        $ready = [Threading.EventWaitHandle]::new($false, 'ManualReset', $readyName)
+        $resume = [Threading.EventWaitHandle]::new($false, 'ManualReset', $resumeName)
+        $writer = $null
+        try {
+            $writer = Start-Filesystem $Probe @($Lower, $Upper, $name, $readyName, $resumeName, $scenario)
+            if (!$ready.WaitOne(10000)) { throw "$Label/$scenario did not reach the copy barrier" }
+
+            $staged = @([IO.Directory]::GetFiles($stage))
+            if ($staged.Count -ne 1 -or [IO.File]::Exists($destination) -or
+                [IO.Directory]::Exists((Join-Path $Mount $stageName)) -or
+                ((Get-FileHash -LiteralPath $visible).Hash -ne $before)) {
+                throw "$Label/$scenario exposed an incomplete copy or internal staging directory"
+            }
+
+            if ($scenario -eq 'collision') {
+                [IO.File]::WriteAllText($destination, 'upper winner')
+            }
+            if ($scenario -eq 'abort') {
+                $writer.Kill()
+            } else {
+                $null = $resume.Set()
+            }
+            if (!$writer.WaitForExit(10000) -or ($scenario -ne 'abort' -and $writer.ExitCode -ne 0)) {
+                throw "$Label/$scenario copy worker failed"
+            }
+            if ((Get-FileHash -LiteralPath $source).Hash -ne $before) { throw 'Lower changed' }
+            switch ($scenario) {
+                'success' {
+                    if ((Get-FileHash -LiteralPath $destination).Hash -ne $before) { throw 'Published file differs' }
+                }
+                'collision' { Assert-Content $Upper $name 'upper winner' }
+                default {
+                    if ([IO.File]::Exists($destination) -or (Get-FileHash -LiteralPath $visible).Hash -ne $before) {
+                        throw "$Label/$scenario changed the merged view"
+                    }
+                }
+            }
+            if ($scenario -ne 'abort' -and @([IO.Directory]::GetFiles($stage)).Count) {
+                throw "$Label/$scenario left a staging file behind"
+            }
+            Write-Host "PASS $Label / atomic copy-up / $scenario"
+        } finally {
+            $null = $resume.Set()
+            Stop-Filesystem $writer
+            $ready.Dispose()
+            $resume.Dispose()
+        }
+    }
+}

@@ -485,10 +485,17 @@ function Test-VolumeAbsoluteLinks([string] $Mount, [string] $Lower,
     Write-Host "PASS same-volume absolute links / $Phase"
 }
 
-function Test-OpaqueReparseData([string] $Mount, [string] $Lower, [string] $Upper,
+function Test-OpaqueReparseData([string] $Mount, [string] $Outside, [string] $Upper,
                                 [string] $Probe, [string] $Phase) {
-    $outsideFile = Join-Path $Lower 'rooted-target.txt'
-    $outsideDir = Join-Path $Lower 'link-target'
+    $outsideFile = Join-Path $Outside 'a.txt'
+    $otherFile = Join-Path $Outside 'b.txt'
+    $outsideDir = Join-Path $Outside 'directory'
+    if ($Phase -eq 'write') {
+        $null = [IO.Directory]::CreateDirectory($outsideDir)
+        [IO.File]::WriteAllText($outsideFile, 'first host target')
+        [IO.File]::WriteAllText($otherFile, 'external file')
+        [IO.File]::WriteAllText((Join-Path $outsideDir 'value.txt'), 'external directory')
+    }
     $original = Join-Path $Mount 'opaque-original'
     $alias = Join-Path $Mount 'opaque-file'
     $junction = Join-Path $Mount 'opaque-junction'
@@ -502,22 +509,28 @@ function Test-OpaqueReparseData([string] $Mount, [string] $Lower, [string] $Uppe
         if ($LASTEXITCODE -ne 0) { throw "Opaque junction write failed: $LASTEXITCODE" }
 
         # Replacing an existing opaque record of the same type must work.
-        $outsideFile = Join-Path $Lower 'config.txt'
-        & $Probe '--link-control' 'raw-set' $alias $outsideFile 'file'
+        Assert-Content $Mount 'opaque-file' 'first host target'
+        & $Probe '--link-control' 'raw-set' $alias $otherFile 'file'
         if ($LASTEXITCODE -ne 0) { throw "Opaque symlink replacement failed: $LASTEXITCODE" }
-    } else {
-        $outsideFile = Join-Path $Lower 'config.txt'
     }
+    $outsideFile = $otherFile
     & $Probe '--link-control' 'raw-check' $alias $outsideFile 'file'
     if ($LASTEXITCODE -ne 0) { throw "Opaque symlink read failed: $LASTEXITCODE" }
     & $Probe '--link-control' 'raw-check' $junction $outsideDir 'dir'
     if ($LASTEXITCODE -ne 0) { throw "Opaque junction read failed: $LASTEXITCODE" }
-    foreach ($path in @($alias, (Join-Path $junction 'value.txt'),
-                        (Join-Path $Upper 'opaque-file'),
+    Assert-Content $Mount 'opaque-file' 'external file'
+    Assert-Content $Mount 'opaque-junction\value.txt' 'external directory'
+    [IO.File]::WriteAllText($alias, 'through file alias')
+    [IO.File]::WriteAllText((Join-Path $junction 'value.txt'), 'through junction')
+    Assert-Content $Outside 'b.txt' 'through file alias'
+    Assert-Content $Outside 'directory\value.txt' 'through junction'
+    [IO.File]::WriteAllText($otherFile, 'external file')
+    [IO.File]::WriteAllText((Join-Path $outsideDir 'value.txt'), 'external directory')
+    foreach ($path in @((Join-Path $Upper 'opaque-file'),
                         (Join-Path $Upper 'opaque-junction\value.txt'))) {
         try {
             $null = [IO.File]::ReadAllText($path)
-            throw "Opaque link was followed: $path"
+            throw "Opaque backing record was followed: $path"
         } catch [IO.IOException] {} catch [UnauthorizedAccessException] {}
     }
     if ($Phase -eq 'remount') {

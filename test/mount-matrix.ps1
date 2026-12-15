@@ -236,7 +236,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-UpperLinkMutation $mount $copyProbe $phase
                 Test-LowerLinkMove $mount $Lower $Upper $copyProbe $phase
                 Test-VolumeAbsoluteLinks $mount $Lower $copyProbe $phase
-                Test-OpaqueReparseData $mount $Lower $Upper $copyProbe $phase
+                Test-OpaqueReparseData $mount (Join-Path $root "$Label-host-targets") $Upper $copyProbe $phase
                 if ($Label -in @('ntfs-ntfs', 'dwarfs-ntfs')) {
                     if ([IO.File]::Exists((Join-Path $mount 'delete-upper-file-link')) -or
                         [IO.Directory]::Exists((Join-Path $mount 'delete-upper-dir-link'))) {

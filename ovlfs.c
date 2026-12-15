@@ -708,6 +708,33 @@ static NTSTATUS ReadLinkObject(HANDLE Handle, PCWSTR Name, BOOLEAN Async,
   return STATUS_SUCCESS;
 }
 
+/* Return standard absolute links to the Windows reparse path. Never open
+   their host targets ourselves under the filesystem process's identity. */
+static BOOLEAN CanFollowHostLink(const REPARSE_DATA_BUFFER *Data, DWORD Size) {
+  PCWSTR Target;
+  SIZE_T Characters;
+  if (Data->ReparseTag == IO_REPARSE_TAG_SYMLINK) {
+    if (Data->SymbolicLinkReparseBuffer.Flags != 0 ||
+        !NT_SUCCESS(GetLinkTarget(Data, Size, &Target, &Characters)))
+      return FALSE;
+  } else if (Data->ReparseTag == IO_REPARSE_TAG_MOUNT_POINT) {
+    Target = Data->MountPointReparseBuffer.PathBuffer +
+        Data->MountPointReparseBuffer.SubstituteNameOffset / sizeof(WCHAR);
+    Characters = Data->MountPointReparseBuffer.SubstituteNameLength / sizeof(WCHAR);
+  } else
+    return FALSE;
+  if (Characters < 7 || wcsncmp(Target, L"\\??\\", 4))
+    return FALSE;
+  for (SIZE_T I = 4; I < Characters; ++I)
+    if (!Target[I])
+      return FALSE;
+  WCHAR Drive = Target[4];
+  return (((Drive >= L'A' && Drive <= L'Z') || (Drive >= L'a' && Drive <= L'z')) &&
+          Target[5] == L':' && Target[6] == L'\\') ||
+         (Characters > 8 && !_wcsnicmp(Target + 4, L"UNC\\", 4)) ||
+         (Characters > 11 && !_wcsnicmp(Target + 4, L"Volume{", 7));
+}
+
 /* Present a portable relative spelling, computed from the link's current
    location, while keeping the stored target anchored to the virtual root. */
 static NTSTATUS GetVisibleLink(HANDLE Handle, PCWSTR Name, BOOLEAN Async,
@@ -719,7 +746,7 @@ static NTSTATUS GetVisibleLink(HANDLE Handle, PCWSTR Name, BOOLEAN Async,
   if (!NT_SUCCESS(R))
     return R;
   if (Opaque) {
-    if (Follow)
+    if (Follow && !CanFollowHostLink(&Stored.Data, (DWORD)StoredSize))
       return STATUS_IO_REPARSE_TAG_NOT_HANDLED;
   } else {
     PCWSTR Target;
@@ -2067,12 +2094,16 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
 static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
                         UINT32 CreateOptions, UINT32 GrantedAccess,
                         PVOID *PFileContext, FSP_FSCTL_FILE_INFO *FileInfo) {
-  (void)Fs;
   BOOLEAN Writable =
       (GrantedAccess & (FILE_WRITE_DATA | FILE_APPEND_DATA |
                         FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | WRITE_DAC | WRITE_OWNER)) != 0;
   if (ReservedMetadataPath(FileName))
     return STATUS_OBJECT_NAME_NOT_FOUND;
+  /* A path with an unresolved intermediate link must go back through
+     WinFsp/Windows, never through a backing open on this process's token. */
+  NTSTATUS Prefix = CheckLinkParents(Fs, FileName, NULL);
+  if (Prefix != STATUS_SUCCESS)
+    return Prefix == STATUS_REPARSE ? STATUS_REPARSE_POINT_NOT_RESOLVED : Prefix;
   PWSTR Upper = StrCat2(g_UpperRoot, FileName);
   if (!Upper)
     return STATUS_NO_MEMORY;

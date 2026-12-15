@@ -1401,9 +1401,10 @@ static NTSTATUS OvlSetVolumeLabel(FSP_FILE_SYSTEM *Fs, PWSTR VolumeLabel,
 
 /* 判断文件或目录是否可以被删除（目录需检查合并视图是否为空） */
 /* A cached absence can also mean an earlier lower attribute query failed.
-   Resolve it before deleting an upper entry that may still hide lower data. */
-static NTSTATUS ResolveDeleteLower(OVL_DESC *View, PWSTR *Temporary) {
-  *Temporary = NULL;
+   Resolve it before removing an upper name that may still hide lower data. */
+static NTSTATUS ResolveMutationLower(OVL_DESC *View, PWSTR *Temporary) {
+  if (Temporary)
+    *Temporary = NULL;
   if (!View->UpperExists || View->LowerAttributes != INVALID_FILE_ATTRIBUTES)
     return STATUS_SUCCESS;
 
@@ -1411,12 +1412,14 @@ static NTSTATUS ResolveDeleteLower(OVL_DESC *View, PWSTR *Temporary) {
   NTSTATUS R = QueryLowerHidden(View->RelName, TRUE, &Hidden);
   if (!NT_SUCCESS(R) || Hidden)
     return R;
-  *Temporary = StrCat2(g_LowerRoot, View->RelName);
-  if (!*Temporary)
+  PWSTR Path = StrCat2(g_LowerRoot, View->RelName);
+  if (!Path)
     return STATUS_NO_MEMORY;
-  R = QueryPathAttributes(*Temporary, &View->LowerAttributes);
-  if (NT_SUCCESS(R) && View->LowerAttributes != INVALID_FILE_ATTRIBUTES)
-    View->LowerPath = *Temporary;
+  R = QueryPathAttributes(Path, &View->LowerAttributes);
+  if (NT_SUCCESS(R) && View->LowerAttributes != INVALID_FILE_ATTRIBUTES && Temporary)
+    View->LowerPath = *Temporary = Path;
+  else
+    free(Path);
   return R;
 }
 
@@ -1507,7 +1510,7 @@ static NTSTATUS OvlCanDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR File
   (void)FileName;
   OVL_DESC View = *(OVL_DESC *)FileContext;
   PWSTR Temporary;
-  NTSTATUS R = ResolveDeleteLower(&View, &Temporary);
+  NTSTATUS R = ResolveMutationLower(&View, &Temporary);
   if (NT_SUCCESS(R))
     R = CheckDelete(&View);
   free(Temporary);
@@ -2012,7 +2015,7 @@ static VOID OvlCleanup(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName,
   /* DELETE_ON_CLOSE may reach Cleanup without passing through CanDelete. */
   OVL_DESC View = *Desc;
   PWSTR Temporary;
-  if (NT_SUCCESS(ResolveDeleteLower(&View, &Temporary)))
+  if (NT_SUCCESS(ResolveMutationLower(&View, &Temporary)))
     DeleteEntry(&View);
   free(Temporary);
 }
@@ -2289,8 +2292,12 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     }
   }
 
+  OVL_DESC Source = *Desc;
+  NTSTATUS R = CaseOnly ? STATUS_SUCCESS : ResolveMutationLower(&Source, NULL);
+  if (!NT_SUCCESS(R))
+    return R;
   BOOLEAN LowerHidden;
-  NTSTATUS R = QueryLowerHidden(NewFileName, Desc->IsDirectory, &LowerHidden);
+  R = QueryLowerHidden(NewFileName, Desc->IsDirectory, &LowerHidden);
   if (NT_SUCCESS(R))
     R = EnsureUpperParents(NewFileName);
   if (!NT_SUCCESS(R))
@@ -2305,8 +2312,8 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   }
 
   /* 先把 Lower 中混合的文件全部递归 Copy-Up 到 Upper，避免 Rename 时丢失 */
-  if (Desc->LowerAttributes != INVALID_FILE_ATTRIBUTES &&
-      (!Desc->UpperExists || (!CaseOnly && Desc->IsDirectory && HasLowerDirectory(Desc)))) {
+  if (Source.LowerAttributes != INVALID_FILE_ATTRIBUTES &&
+      (!Desc->UpperExists || (!CaseOnly && Desc->IsDirectory && HasLowerDirectory(&Source)))) {
     R = CaseOnly ? EnsureUpperWritable(Desc) : EnsureUpperRecursive(Desc->RelName);
     if (!NT_SUCCESS(R)) {
       free(NewUpper);
@@ -2326,7 +2333,7 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   /* The fully prepared upper source still wins while its marker is created.
      A failed native move must discard only the marker created by this move. */
   HANDLE SourceMarker = NULL;
-  BOOLEAN HideSource = Desc->LowerAttributes != INVALID_FILE_ATTRIBUTES && !CaseOnly;
+  BOOLEAN HideSource = Source.LowerAttributes != INVALID_FILE_ATTRIBUTES && !CaseOnly;
   if (NT_SUCCESS(R) && HideSource)
     R = PrepareWhiteout(Desc->RelName, &SourceMarker);
   if (NT_SUCCESS(R)) {

@@ -130,6 +130,7 @@ try {
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'reset-dir\child'))
     [IO.File]::WriteAllText((Join-Path $seed 'reset-dir\old.txt'), 'old root data')
     [IO.File]::WriteAllText((Join-Path $seed 'reset-dir\child\old.txt'), 'old nested data')
+    [IO.File]::WriteAllText((Join-Path $root 'outside-probe.txt'), 'outside fixture')
     $data = [byte[]]::new(1MB + 17)
     $data[0] = 37
     $data[$data.Length - 1] = 99

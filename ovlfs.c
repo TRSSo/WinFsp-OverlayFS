@@ -269,6 +269,14 @@ static VOID GetFileInfoFromFindData(const WIN32_FIND_DATAW *Fd,
   Fi->ChangeTime = *(UINT64 *)&Fd->ftLastWriteTime;
 }
 
+static BOOLEAN IsBackingRootPath(PCWSTR Path, PCWSTR Root) {
+  if (!Root)
+    return FALSE;
+  SIZE_T Length = wcslen(Root);
+  return !_wcsnicmp(Path, Root, Length) &&
+         (!Path[Length] || (Path[Length] == L'\\' && !Path[Length + 1]));
+}
+
 /* 打开底层 NTFS 文件或目录句柄 */
 static HANDLE OpenUnderlying(PCWSTR Path, BOOLEAN IsDir, UINT32 Access,
                              UINT32 CreateOptions) {
@@ -278,7 +286,10 @@ static HANDLE OpenUnderlying(PCWSTR Path, BOOLEAN IsDir, UINT32 Access,
     Flags |= FILE_FLAG_BACKUP_SEMANTICS;
   if (CreateOptions & FILE_WRITE_THROUGH)
     Flags |= FILE_FLAG_WRITE_THROUGH;
-  if (CreateOptions & FILE_OPEN_REPARSE_POINT)
+  /* The backing root may itself be a mounted directory (e.g. MemFS).
+     Open the volume root, not the host junction used to mount it. */
+  if ((CreateOptions & FILE_OPEN_REPARSE_POINT) &&
+      !IsBackingRootPath(Path, g_UpperRoot) && !IsBackingRootPath(Path, g_LowerRoot))
     Flags |= FILE_FLAG_OPEN_REPARSE_POINT;
   return CreateFileW(Path, Access,
                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
@@ -546,6 +557,8 @@ static NTSTATUS GetRelativeLinkByName(FSP_FILE_SYSTEM *Fs, PVOID Context,
   (void)Fs;
   (void)Context;
   (void)IsDirectory;
+  if (!*Name || (Name[0] == L'\\' && !Name[1]))
+    return STATUS_NOT_A_REPARSE_POINT;
   if (ReservedMetadataPath(Name))
     return STATUS_OBJECT_NAME_NOT_FOUND;
   PWSTR Path = StrCat2(g_UpperRoot, Name);

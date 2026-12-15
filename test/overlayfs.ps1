@@ -356,6 +356,7 @@ function New-RelativeLinkFixture([string] $Path) {
     $null = [IO.File]::CreateSymbolicLink((Join-Path $nested 'parent-file'), '..\link-target\value.txt')
     $null = [IO.Directory]::CreateSymbolicLink((Join-Path $Path 'alias-dir'), 'link-target')
     $null = [IO.File]::CreateSymbolicLink((Join-Path $Path 'alias-loop'), 'alias-loop')
+    $null = [IO.File]::CreateSymbolicLink((Join-Path $Path 'alias-outside'), '..\outside-probe.txt')
 }
 
 function Test-RelativeLinks([string] $Mount, [string] $Upper, [string] $Lower, [string] $Phase) {
@@ -370,10 +371,12 @@ function Test-RelativeLinks([string] $Mount, [string] $Upper, [string] $Lower, [
         if ((Get-Item -LiteralPath (Join-Path $Mount 'alias-dir') -Force).LinkTarget -ne 'link-target') {
             throw 'Directory link metadata did not expose the relative target'
         }
-        $loopOpened = $false
-        try { $null = [IO.File]::ReadAllText((Join-Path $Mount 'alias-loop')); $loopOpened = $true }
-        catch { if ($_.Exception.GetBaseException() -isnot [IO.IOException]) { throw } }
-        if ($loopOpened) { throw 'Symlink loop unexpectedly opened' }
+        foreach ($name in @('alias-loop', 'alias-outside')) {
+            $opened = $false
+            try { $null = [IO.File]::ReadAllText((Join-Path $Mount $name)); $opened = $true }
+            catch { if ($_.Exception.GetBaseException() -isnot [IO.IOException]) { throw } }
+            if ($opened) { throw "Unsupported symlink unexpectedly opened: $name" }
+        }
 
         [IO.File]::WriteAllText($target, 'upper')
         foreach ($alias in $aliases) { Assert-Content $Mount $alias 'upper' }

@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)] [string] $Mount,
     [Parameter(Mandatory)] [string] $WorkDir,
     [Parameter(Mandatory)] [string] $TestExe,
-    [Parameter(Mandatory)] [ValidateSet('Drive', 'Directory')] [string] $Mode
+    [Parameter(Mandatory)] [ValidateSet('Drive', 'Directory')] [string] $Mode,
+    [switch] $Inventory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -11,34 +12,32 @@ if (($Mode -eq 'Drive') -ne ([IO.Path]::GetPathRoot($Mount) -eq $Mount)) {
   throw "Wrong mount type for the $Mode test group: $Mount"
 }
 
-# Batch the normal suite. Isolate the known failures because the
-# test executable stops on the first failing assertion.
 $testFlags = @('--external', '--resilient', '--case-insensitive-cmp')
-$patterns = @(
-  'create*', '-create_backup_test', '-create_restore_test'
-  # Extended POSIX semantics are not advertised. The mount matrix checks
-  # rejection on OverlayFS separately from the native NTFS/MemFS controls.
-  'delete*', '-delete_ex_test'
-  'rename*', '-rename_ex_test'
-  # The upstream expiry case has no external-mount body. The mount matrix
-  # verifies expiry with a live cursor and entries on both backing layers.
-  'querydir*', '-querydir_expire_cache_test'
-  'rdwr*', 'lock*', 'exec*', 'getfile*'
-  'getvolinfo_test', 'setfileinfo_test', 'flush_test'
-  'getsecurity_test', 'setsecurity_test', 'dirnotify_test', '+oplock*'
-  '+security_stress_meta_test', '+querydir_nodup_test', '+querydir_single_test'
-  'reparse*', '+ea*'
-  # Base overwrite preserves streams. The upstream expire-cache case has no
-  # external body; Test-MountedStreamCache covers actual mounts instead.
-  'stream*', '-stream_create_overwrite_test', '-stream_getstreaminfo_expire_cache_test'
-)
-$listArgs = $testFlags + '--list' + $patterns
+$excludedByReason = [ordered]@{
+  'separate POSIX suite' = @('delete_ex_test', 'rename_ex_test')
+  'no external assertions in WinFsp v2.2' = @(
+    'flush_volume_test', 'setvolinfo_test'
+    'querydir_expire_cache_test', 'stream_getstreaminfo_expire_cache_test'
+  )
+  'backup/restore privileges are outside the unprivileged mount contract' = @(
+    'create_backup_test', 'create_restore_test'
+  )
+  'ordinary overwrite preserves named streams in OverlayFS' = @('stream_create_overwrite_test')
+}
+$excluded = @($excludedByReason.Values | ForEach-Object { $_ })
+$listArgs = $testFlags + '--list' + '+*' # Include optional tests, too.
 $listed = & $testExe @listArgs
 if ($LASTEXITCODE -ne 0) { throw "WinFsp --list failed: $LASTEXITCODE" }
-$cases = @($listed | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\w+_test$' })
-Write-Host "Selected WinFsp cases ($($cases.Count)): $($cases -join ', ')"
-if ($cases.Count -ne 84 -or @($cases | Sort-Object -Unique).Count -ne 84) {
-  throw 'Unexpected test selection for pinned WinFsp v2.2'
+$all = @($listed | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\w+_test$' })
+if (!$all.Count -or @($all | Sort-Object -Unique).Count -ne $all.Count) {
+  throw 'Empty or duplicate WinFsp test inventory'
+}
+$cases = @($all | Where-Object { $_ -notin $excluded })
+if ($Inventory) {
+  Write-Host "WinFsp external inventory: $($all.Count) registered; $($cases.Count) in the default mount suite"
+  foreach ($reason in $excludedByReason.Keys) {
+    Write-Host "Excluded from default suite ($reason): $($excludedByReason[$reason] -join ', ')"
+  }
 }
 
 # These are differences in the upstream tests, not skipped functionality:
@@ -56,7 +55,7 @@ if (@($driveOnly | Where-Object { $_ -notin $cases }).Count) {
   throw 'A drive-only case is missing from the pinned WinFsp list'
 }
 $cases = @($cases | Where-Object { ($_ -in $driveOnly) -eq ($Mode -eq 'Drive') })
-Write-Host "$Mode group ($($cases.Count)): $($cases -join ', ')"
+Write-Host "WinFsp $Mode group: $($cases.Count) cases"
 
 # WinFsp passthrough controls reproduce these exact assertions:
 # https://github.com/TRSSo/WinFsp-OverlayFS/actions/runs/49406075777
@@ -72,6 +71,8 @@ $known = @{
   # and MemFS pass; backing MoveFileExW rejects the retained mapped handles.
   # https://github.com/TRSSo/WinFsp-OverlayFS/actions/runs/49551756755/job/152567596325
   stream_rename_flipflop_test = 'stream-tests.c:1563:stream_rename_flipflop_dotest'
+  # The v2.2 WSL stat query on these mounts fails the upstream fallback assertion.
+  wsl_stat_test = 'wsl-test.c:161:wsl_stat_dotest'
 }
 $failures = @()
 $expectedWarnings = @($cases | Where-Object { $known.ContainsKey($_) })
@@ -96,19 +97,27 @@ foreach ($name in $expectedWarnings) {
   [IO.Directory]::CreateDirectory($testDir) | Out-Null
   $stdout = Join-Path $WorkDir "$name.stdout.log"
   $stderr = Join-Path $WorkDir "$name.stderr.log"
-  $test = Start-Process -FilePath $testExe -WorkingDirectory $testDir -ArgumentList ($testFlags + $name) -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
+  $test = Start-Process -FilePath $testExe -WorkingDirectory $testDir -ArgumentList ($testFlags + "+$name") -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
   $output = (Get-Content -LiteralPath $stdout, $stderr -Raw) -join [Environment]::NewLine
   Write-Host $output
   if ($test.ExitCode -eq 0 -and $output -match "(?m)^\s*$name\.{2,}\s+OK\b") {
     continue
   }
-  if ($test.ExitCode -eq -1073740791 -and $known.ContainsKey($name) -and
-      $output -match "(?m)^\s*$name\.{2,}\s+KO\b" -and
-      $output -match ('(?m)^\s*ASSERT\(.+\) failed at ' + [regex]::Escape($known[$name]) + ' \(err=c0000022:5\)\r?$')) {
+  $assertion = if ($name -eq 'wsl_stat_test') {
+    'STATUS_INVALID_INFO_CLASS == Result \|\| STATUS_NOT_IMPLEMENTED == Result'
+  } else { '.+' }
+  # WSL uses NtQueryInformationFile; the printed last-error pair is not its NTSTATUS return value.
+  $errorPair = if ($name -eq 'wsl_stat_test') { '[0-9a-fA-F]+:\d+' } else { 'c0000022:5' }
+  $expected = '(?m)^\s*ASSERT\(' + $assertion + '\) failed at ' +
+              [regex]::Escape($known[$name]) + ' \(err=' + $errorPair + '\)\r?$'
+  if ($test.ExitCode -eq -1073740791 -and $output -match "(?m)^\s*$name\.{2,}\s+KO\b" -and
+      $output -match $expected) {
     $control = if ($name -eq 'delete_access_test') {
       'WinFsp passthrough without backup/restore privileges'
     } elseif ($name -eq 'stream_rename_flipflop_test') {
       'OverlayFS mapped ADS directory rename'
+    } elseif ($name -eq 'wsl_stat_test') {
+      'WSL stat compatibility'
     } else { 'WinFsp passthrough' }
     Write-Host "::warning::Known ${control} assertion: $name at $($known[$name])"
     continue

@@ -370,7 +370,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Write-Host "=== Official WinFsp suite: $Label / $mode ==="
                 $work = Join-Path $root "$Label-$mode"
                 $null = [IO.Directory]::CreateDirectory($work)
-                & (Join-Path $PSScriptRoot 'winfsp-tests.ps1') -Mount $mount -WorkDir $work -TestExe $winfspTestExe -Mode $mode
+                & (Join-Path $PSScriptRoot 'winfsp-tests.ps1') -Mount $mount -WorkDir $work -TestExe $winfspTestExe -Mode $mode -Inventory:($Label -eq 'ntfs-ntfs' -and !$drive)
                 if ($drive -and $NtfsFixtures) { Test-NtfsFixtures $mount $Upper $Lower }
             }
         } catch {

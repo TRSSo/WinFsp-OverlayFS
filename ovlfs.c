@@ -69,6 +69,7 @@ typedef struct _OVL_COPYUP {
   LONG Refs;
 } OVL_COPYUP;
 static OVL_COPYUP *g_CopyUps;
+static volatile LONG g_DirectoryUnlinkEpoch;
 
 /* 每次打开实例一个描述符 (UmFileContextIsUserContext2) */
 typedef struct _OVL_DESC {
@@ -86,6 +87,7 @@ typedef struct _OVL_DESC {
   UINT8 PosixDisposition;
   UINT32 GrantedAccess;
   HANDLE PosixDeleteHandle;
+  LONG DirectoryEpoch;
 } OVL_DESC;
 
 /* ------------------------------------------------------------------ */
@@ -3458,6 +3460,8 @@ static VOID DeletePosixEntry(OVL_DESC *Desc) {
   ClearPosixDisposition(Desc);
   R = FinishWhiteout(Marker, R);
   free(Temporary);
+  if (NT_SUCCESS(R) && Desc->IsDirectory)
+    InterlockedIncrement(&g_DirectoryUnlinkEpoch);
   if (!NT_SUCCESS(R))
     fprintf(stderr, "POSIX unlink cleanup failed: %ls (0x%08lX)\n", Desc->RelName, (ULONG)R);
 }
@@ -4328,6 +4332,48 @@ static NTSTATUS OvlEnumLayer(PCWSTR DirPath, BOOLEAN IsUpper, NAMESET *Set,
   return R;
 }
 
+
+/* A deleted directory was empty in the merged view. Its still-open handle
+   must not resolve entries through a replacement pathname. Recheck only
+   after a POSIX directory unlink; the ordinary mount never bumps this epoch. */
+static NTSTATUS CheckDirectoryGeneration(OVL_DESC *Desc) {
+  LONG Epoch = InterlockedCompareExchange(&g_DirectoryUnlinkEpoch, 0, 0);
+  if (Desc->DirectoryEpoch == Epoch)
+    return STATUS_SUCCESS;
+  if (!Desc->UpperExists) {
+    BOOLEAN Hidden;
+    NTSTATUS R = QueryLowerHidden(Desc->RelName, TRUE, &Hidden);
+    if (!NT_SUCCESS(R) || Hidden)
+      return Hidden && NT_SUCCESS(R) ? STATUS_FILE_DELETED : R;
+    DWORD Attr;
+    R = QueryPathAttributes(Desc->UpperPath, &Attr);
+    if (!NT_SUCCESS(R))
+      return R;
+    if (Attr != INVALID_FILE_ATTRIBUTES && !(Attr & FILE_ATTRIBUTE_DIRECTORY))
+      return STATUS_FILE_DELETED;
+  } else {
+    HANDLE Current = OpenUnderlying(Desc->UpperPath, TRUE, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                     FILE_OPEN_REPARSE_POINT);
+    if (Current == INVALID_HANDLE_VALUE) {
+      DWORD Error = GetLastError();
+      return MissingPath(Error) ? STATUS_FILE_DELETED : W32Err(Error);
+    }
+    BY_HANDLE_FILE_INFORMATION Before, Now;
+    NTSTATUS R = STATUS_SUCCESS;
+    if (!GetFileInformationByHandle(Desc->Handle, &Before) || !GetFileInformationByHandle(Current, &Now))
+      R = W32Err(GetLastError());
+    else if (!(Before.nFileIndexHigh || Before.nFileIndexLow) ||
+             Before.dwVolumeSerialNumber != Now.dwVolumeSerialNumber ||
+             Before.nFileIndexHigh != Now.nFileIndexHigh || Before.nFileIndexLow != Now.nFileIndexLow)
+      R = STATUS_FILE_DELETED;
+    CloseHandle(Current);
+    if (!NT_SUCCESS(R))
+      return R;
+  }
+  Desc->DirectoryEpoch = Epoch;
+  return STATUS_SUCCESS;
+}
+
 /* 读取目录内容 (合并 upper 和 lower 层并去重) */
 static NTSTATUS OvlReadDirectory(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
                                  PWSTR Pattern, PWSTR Marker, PVOID Buffer,
@@ -4336,7 +4382,10 @@ static NTSTATUS OvlReadDirectory(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   (void)Pattern; /* FSD 自行做通配符匹配 */
   OVL_DESC *Desc = FileContext;
   BOOLEAN Reset = (0 == Marker), Link;
-  NTSTATUS R = QueryLinkState(Desc, &Link);
+  NTSTATUS R = CheckDirectoryGeneration(Desc);
+  if (!NT_SUCCESS(R))
+    return R == STATUS_FILE_DELETED ? STATUS_NO_MORE_FILES : R;
+  R = QueryLinkState(Desc, &Link);
   if (!NT_SUCCESS(R) || Link)
     return Link ? STATUS_NOT_SUPPORTED : R;
 
@@ -4373,7 +4422,10 @@ static NTSTATUS OvlGetDirInfoByName(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   (void)Fs;
   OVL_DESC *Parent = FileContext;
   BOOLEAN Link;
-  NTSTATUS R = QueryLinkState(Parent, &Link);
+  NTSTATUS R = CheckDirectoryGeneration(Parent);
+  if (!NT_SUCCESS(R))
+    return R == STATUS_FILE_DELETED ? STATUS_OBJECT_NAME_NOT_FOUND : R;
+  R = QueryLinkState(Parent, &Link);
   if (!NT_SUCCESS(R))
     return R;
   if (Link || ReservedMetadataPath(FileName))

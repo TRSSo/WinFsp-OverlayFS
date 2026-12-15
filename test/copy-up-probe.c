@@ -1,5 +1,6 @@
 /* Test-only barriers and injected backing I/O failures. */
 #include <windows.h>
+#include <aclapi.h>
 #include <wchar.h>
 #include <stdlib.h>
 
@@ -2679,9 +2680,51 @@ End:
 
 
 
+
+static DWORD DenyMarkerCreate(HANDLE Dir, PACL *Original, PSECURITY_DESCRIPTOR *Saved) {
+  DWORD Error = GetSecurityInfo(Dir, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                NULL, NULL, Original, NULL, Saved);
+  if (Error != ERROR_SUCCESS)
+    return Error;
+  HANDLE Token;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &Token))
+    return GetLastError();
+  DWORD Size = 0;
+  GetTokenInformation(Token, TokenUser, NULL, 0, &Size);
+  PTOKEN_USER User = Size ? malloc(Size) : NULL;
+  if (!User) {
+    CloseHandle(Token);
+    return ERROR_NOT_ENOUGH_MEMORY;
+  }
+  BOOL Ok = GetTokenInformation(Token, TokenUser, User, Size, &Size);
+  Error = Ok ? ERROR_SUCCESS : GetLastError();
+  CloseHandle(Token);
+  if (Ok) {
+    EXPLICIT_ACCESSW Deny = {0};
+    Deny.grfAccessPermissions = FILE_ADD_FILE;
+    Deny.grfAccessMode = DENY_ACCESS;
+    Deny.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    Deny.Trustee.TrusteeType = TRUSTEE_IS_USER;
+    Deny.Trustee.ptstrName = User->User.Sid;
+    PACL Block = NULL;
+    Error = SetEntriesInAclW(1, &Deny, *Original, &Block);
+    if (Error == ERROR_SUCCESS)
+      Error = SetSecurityInfo(Dir, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                              NULL, NULL, Block, NULL);
+    if (Block)
+      LocalFree(Block);
+  }
+  free(User);
+  return Error;
+}
+
 static int TestWhiteoutPreflight(PCWSTR Path, PCWSTR Storage, BOOL LowerOnly, BOOL DeniedAcl) {
   PWSTR Marker = StrCat2(Storage, L"\\source");
   HANDLE Old = INVALID_HANDLE_VALUE, Del = INVALID_HANDLE_VALUE, Block = INVALID_HANDLE_VALUE;
+  HANDLE AclHandle = INVALID_HANDLE_VALUE;
+  PACL Original = NULL;
+  PSECURITY_DESCRIPTOR Saved = NULL;
+  BOOL ChangedAcl = FALSE;
   CHAR Expected = LowerOnly ? 'l' : 'u';
   ULONG Request = 3, Cancel = 0;
   DWORD Error = 0;
@@ -2693,7 +2736,16 @@ static int TestWhiteoutPreflight(PCWSTR Path, PCWSTR Storage, BOOL LowerOnly, BO
   if (Del == INVALID_HANDLE_VALUE || !ReadPosixProbeByte(Old, Expected))
     goto End;
 
-  if (!DeniedAcl) {
+  if (DeniedAcl) {
+    AclHandle = CreateFileW(Storage, READ_CONTROL | WRITE_DAC, OVL_SHARE, NULL,
+                             OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (AclHandle == INVALID_HANDLE_VALUE)
+      goto End;
+    Error = DenyMarkerCreate(AclHandle, &Original, &Saved);
+    if (Error != ERROR_SUCCESS)
+      goto End;
+    ChangedAcl = TRUE;
+  } else {
     Block = OpenPosixProbeFile(Storage, GENERIC_WRITE, CREATE_NEW);
     if (!WritePosixProbeByte(Block, 'b'))
       goto End;
@@ -2741,6 +2793,14 @@ static int TestWhiteoutPreflight(PCWSTR Path, PCWSTR Storage, BOOL LowerOnly, BO
     Step = 0;
 
 End:
+  if (ChangedAcl &&
+      SetSecurityInfo(AclHandle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                      NULL, NULL, Original, NULL) != ERROR_SUCCESS) {
+    fprintf(stderr, "Could not restore test marker directory DACL\n");
+    Step = 5;
+  }
+  if (Saved) LocalFree(Saved);
+  if (AclHandle != INVALID_HANDLE_VALUE) CloseHandle(AclHandle);
   if (Step) fprintf(stderr, "POSIX whiteout preflight %ls: step=%d rejection=%lu last=%lu\n",
                     Path, Step, Error, GetLastError());
   if (Block != INVALID_HANDLE_VALUE) CloseHandle(Block);

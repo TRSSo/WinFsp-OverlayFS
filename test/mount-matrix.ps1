@@ -272,17 +272,8 @@ function Test-PosixWhiteoutPreflight($Mount, $Upper, $Lower, $Label, $Phase) {
         $storage = Join-Path $dir $whiteout
         if ($case -eq 'acl') {
             $null = [IO.Directory]::CreateDirectory($storage)
-            $original = Get-Acl -LiteralPath $storage
-            $denied = Get-Acl -LiteralPath $storage
-            $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
-            $denied.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'CreateFiles', 'Deny'))
-            Set-Acl -LiteralPath $storage -AclObject $denied
-            try {
-                & $copyProbe '--whiteout-preflight' 'upper' 'acl' $path $storage
-                if ($LASTEXITCODE -ne 0) { throw "POSIX whiteout ACL preflight failed: $Label / $Phase" }
-            } finally {
-                Set-Acl -LiteralPath $storage -AclObject $original
-            }
+            & $copyProbe '--whiteout-preflight' 'upper' 'acl' $path $storage
+            if ($LASTEXITCODE -ne 0) { throw "POSIX whiteout ACL preflight failed: $Label / $Phase" }
             if ([IO.File]::Exists((Join-Path $storage 'source'))) { throw 'Denied marker creation left a marker' }
         } else {
             & $copyProbe '--whiteout-preflight' $case 'blocked' $path $storage

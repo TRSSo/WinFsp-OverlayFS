@@ -211,13 +211,34 @@ static OVL_DESC *AllocDesc(PCWSTR Rel, PWSTR Upper, PWSTR Lower, HANDLE Handle,
    records, but cannot follow the original junction or symlink target. */
 #define OPAQUE_SYMLINK_TAG 0x00004F01UL
 #define OPAQUE_JUNCTION_TAG 0x00004F02UL
+#define OPAQUE_NFS_TAG      0x00004F03UL
+#define OPAQUE_GUID_TAG     0x00004F04UL
+#define OPAQUE_HEADER REPARSE_GUID_DATA_BUFFER_HEADER_SIZE
 static const GUID g_OpaqueLinkGuid = {
     0x5ff086ac, 0xbf63, 0x4c08, {0xa2, 0x20, 0x03, 0x11, 0xf1, 0x68, 0x87, 0x17}};
 
 static DWORD VisibleLinkTag(DWORD Tag) {
   return Tag == OPAQUE_SYMLINK_TAG ? IO_REPARSE_TAG_SYMLINK :
-         Tag == OPAQUE_JUNCTION_TAG ? IO_REPARSE_TAG_MOUNT_POINT : Tag;
+         Tag == OPAQUE_JUNCTION_TAG ? IO_REPARSE_TAG_MOUNT_POINT :
+         Tag == OPAQUE_NFS_TAG ? IO_REPARSE_TAG_NFS : Tag;
 }
+
+static BOOLEAN IsVendorLinkTag(DWORD Tag) {
+  return Tag > 1 && !IsReparseTagMicrosoft(Tag) &&
+         Tag != OPAQUE_SYMLINK_TAG && Tag != OPAQUE_JUNCTION_TAG &&
+         Tag != OPAQUE_NFS_TAG && Tag != OPAQUE_GUID_TAG;
+}
+
+static BOOLEAN SupportedRawTag(DWORD Tag) {
+  return Tag == IO_REPARSE_TAG_SYMLINK || Tag == IO_REPARSE_TAG_MOUNT_POINT ||
+         Tag == IO_REPARSE_TAG_NFS || IsVendorLinkTag(Tag);
+}
+
+static BOOLEAN IsOpaqueTag(DWORD Tag) {
+  return Tag == OPAQUE_GUID_TAG || VisibleLinkTag(Tag) != Tag;
+}
+
+static DWORD VisibleGuidTag(HANDLE Handle, BOOLEAN Async);
 
 /* 从句柄获取文件信息并填充到 FSP_FSCTL_FILE_INFO 结构 */
 static NTSTATUS GetFileInfoFromHandle(HANDLE h, FSP_FSCTL_FILE_INFO *Fi) {
@@ -231,7 +252,8 @@ static NTSTATUS GetFileInfoFromHandle(HANDLE h, FSP_FSCTL_FILE_INFO *Fi) {
     FILE_ATTRIBUTE_TAG_INFO Tag;
     if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &Tag, sizeof Tag))
       return W32Err(GetLastError());
-    Fi->ReparseTag = VisibleLinkTag(Tag.ReparseTag);
+    Fi->ReparseTag = Tag.ReparseTag == OPAQUE_GUID_TAG
+                        ? VisibleGuidTag(h, TRUE) : VisibleLinkTag(Tag.ReparseTag);
   }
   Fi->FileSize = Size;
   Fi->AllocationSize = (Size + g_AllocUnit - 1) & ~(g_AllocUnit - 1);
@@ -581,12 +603,17 @@ typedef union {
   BYTE Bytes[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
 } LINK_BUFFER;
 
-#define OPAQUE_HEADER FIELD_OFFSET(REPARSE_GUID_DATA_BUFFER, GenericReparseBuffer.DataBuffer)
-
 static NTSTATUS ValidateRawLink(const REPARSE_DATA_BUFFER *Data, DWORD Size) {
-  if (Size < REPARSE_DATA_BUFFER_HEADER_SIZE ||
-      Data->ReparseDataLength != Size - REPARSE_DATA_BUFFER_HEADER_SIZE)
+  if (Size < REPARSE_DATA_BUFFER_HEADER_SIZE)
     return STATUS_IO_REPARSE_DATA_INVALID;
+  if (!SupportedRawTag(Data->ReparseTag))
+    return STATUS_IO_REPARSE_TAG_NOT_HANDLED;
+  DWORD Header = IsReparseTagMicrosoft(Data->ReparseTag) ?
+                 REPARSE_DATA_BUFFER_HEADER_SIZE : OPAQUE_HEADER;
+  if (Size < Header || Data->ReparseDataLength != Size - Header)
+    return STATUS_IO_REPARSE_DATA_INVALID;
+  if (IsVendorLinkTag(Data->ReparseTag) || Data->ReparseTag == IO_REPARSE_TAG_NFS)
+    return STATUS_SUCCESS;
   if (Data->ReparseTag == IO_REPARSE_TAG_SYMLINK) {
     PCWSTR Target;
     SIZE_T Characters;
@@ -613,8 +640,9 @@ static NTSTATUS WrapOpaqueLink(const REPARSE_DATA_BUFFER *Data, SIZE_T Size,
     return STATUS_IO_REPARSE_DATA_INVALID;
   REPARSE_GUID_DATA_BUFFER *Wrapped = (PVOID)Storage;
   memset(Wrapped, 0, OPAQUE_HEADER);
-  Wrapped->ReparseTag = Data->ReparseTag == IO_REPARSE_TAG_SYMLINK
-                          ? OPAQUE_SYMLINK_TAG : OPAQUE_JUNCTION_TAG;
+  Wrapped->ReparseTag = Data->ReparseTag == IO_REPARSE_TAG_SYMLINK ? OPAQUE_SYMLINK_TAG :
+      Data->ReparseTag == IO_REPARSE_TAG_MOUNT_POINT ? OPAQUE_JUNCTION_TAG :
+      Data->ReparseTag == IO_REPARSE_TAG_NFS ? OPAQUE_NFS_TAG : OPAQUE_GUID_TAG;
   Wrapped->ReparseDataLength = (USHORT)Size;
   Wrapped->ReparseGuid = g_OpaqueLinkGuid;
   memcpy(Storage->Bytes + OPAQUE_HEADER, Data, Size);
@@ -682,7 +710,7 @@ static NTSTATUS ReadLinkObject(HANDLE Handle, PCWSTR Name, BOOLEAN Async,
   if (Bytes < REPARSE_DATA_BUFFER_HEADER_SIZE)
     return STATUS_IO_REPARSE_DATA_INVALID;
   DWORD Tag = Storage->Data.ReparseTag;
-  *Opaque = VisibleLinkTag(Tag) != Tag;
+  *Opaque = IsOpaqueTag(Tag);
   if (*Opaque) {
     REPARSE_GUID_DATA_BUFFER *Wrapped = (PVOID)Storage;
     if (Bytes < OPAQUE_HEADER || Wrapped->ReparseDataLength != Bytes - OPAQUE_HEADER ||
@@ -691,7 +719,8 @@ static NTSTATUS ReadLinkObject(HANDLE Handle, PCWSTR Name, BOOLEAN Async,
     Bytes -= OPAQUE_HEADER;
     memmove(Storage, Storage->Bytes + OPAQUE_HEADER, Bytes);
     if (Bytes < REPARSE_DATA_BUFFER_HEADER_SIZE ||
-        Storage->Data.ReparseTag != VisibleLinkTag(Tag))
+        (Tag == OPAQUE_GUID_TAG ? !IsVendorLinkTag(Storage->Data.ReparseTag)
+                               : Storage->Data.ReparseTag != VisibleLinkTag(Tag)))
       return STATUS_IO_REPARSE_DATA_INVALID;
   }
   R = ValidateRawLink(&Storage->Data, Bytes);
@@ -706,6 +735,26 @@ static NTSTATUS ReadLinkObject(HANDLE Handle, PCWSTR Name, BOOLEAN Async,
   }
   *Size = Bytes;
   return STATUS_SUCCESS;
+}
+
+static DWORD VisibleGuidTag(HANDLE Handle, BOOLEAN Async) {
+  LINK_BUFFER Data;
+  SIZE_T Size;
+  BOOLEAN Opaque;
+  NTSTATUS R = ReadLinkObject(Handle, L"\\", Async, &Data, &Size, &Opaque);
+  return NT_SUCCESS(R) && IsVendorLinkTag(Data.Data.ReparseTag)
+      ? Data.Data.ReparseTag : OPAQUE_GUID_TAG;
+}
+
+static VOID ResolveDirectoryGuidTag(PCWSTR Path, FSP_FSCTL_FILE_INFO *Info) {
+  if (Info->ReparseTag != OPAQUE_GUID_TAG || !Path)
+    return;
+  HANDLE H = OpenUnderlying(Path, TRUE, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                            FILE_OPEN_REPARSE_POINT);
+  if (H != INVALID_HANDLE_VALUE) {
+    Info->ReparseTag = VisibleGuidTag(H, FALSE);
+    CloseHandle(H);
+  }
 }
 
 /* Return standard absolute links to the Windows reparse path. Never open
@@ -746,8 +795,20 @@ static NTSTATUS GetVisibleLink(HANDLE Handle, PCWSTR Name, BOOLEAN Async,
   if (!NT_SUCCESS(R))
     return R;
   if (Opaque) {
-    if (Follow && !CanFollowHostLink(&Stored.Data, (DWORD)StoredSize))
-      return STATUS_IO_REPARSE_TAG_NOT_HANDLED;
+    if (Follow && !CanFollowHostLink(&Stored.Data, (DWORD)StoredSize)) {
+      if (!IsVendorLinkTag(Stored.Data.ReparseTag) && Stored.Data.ReparseTag != IO_REPARSE_TAG_NFS)
+        return STATUS_IO_REPARSE_TAG_NOT_HANDLED;
+      /* Skip the original tag's handler. A private tag produces Windows'
+         ordinary "cannot access file" result for this data-only record. */
+      if (*Size < OPAQUE_HEADER)
+        return STATUS_BUFFER_TOO_SMALL;
+      REPARSE_GUID_DATA_BUFFER *Blocked = Buffer;
+      memset(Blocked, 0, OPAQUE_HEADER);
+      Blocked->ReparseTag = OPAQUE_GUID_TAG;
+      Blocked->ReparseGuid = g_OpaqueLinkGuid;
+      *Size = OPAQUE_HEADER;
+      return STATUS_SUCCESS;
+    }
   } else {
     PCWSTR Target;
     SIZE_T Characters;
@@ -1085,8 +1146,8 @@ static VOID CleanCopyStages(VOID) {
           BOOLEAN Directory = (Data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
           BOOLEAN LinkStage = IsStageName(Data.cFileName, L".lnk");
           if (LinkStage ? ((Data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
-                           VisibleLinkTag(Data.dwReserved0) != IO_REPARSE_TAG_SYMLINK &&
-                           VisibleLinkTag(Data.dwReserved0) != IO_REPARSE_TAG_MOUNT_POINT)
+                           !IsOpaqueTag(Data.dwReserved0) &&
+                           Data.dwReserved0 != IO_REPARSE_TAG_SYMLINK)
                         : ((Data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
                            !IsStageName(Data.cFileName, Directory ? L".dir" : L".tmp")))
             continue;
@@ -2222,8 +2283,7 @@ Opened:
 
   d->IsLink = (FileInfo->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
   if (d->IsLink && (!(CreateOptions & FILE_OPEN_REPARSE_POINT) ||
-                    (FileInfo->ReparseTag != IO_REPARSE_TAG_SYMLINK &&
-                     FileInfo->ReparseTag != IO_REPARSE_TAG_MOUNT_POINT))) {
+                    !SupportedRawTag(FileInfo->ReparseTag))) {
     FreeDesc(d);
     return STATUS_IO_REPARSE_TAG_NOT_HANDLED;
   }
@@ -2378,8 +2438,8 @@ static NTSTATUS OvlSetReparsePoint(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     return R;
 
   LINK_BUFFER Stored;
-  BOOLEAN Opaque = Original->ReparseTag == IO_REPARSE_TAG_MOUNT_POINT;
-  if (Opaque && !Desc->IsDirectory)
+  BOOLEAN Opaque = Original->ReparseTag != IO_REPARSE_TAG_SYMLINK;
+  if (Original->ReparseTag == IO_REPARSE_TAG_MOUNT_POINT && !Desc->IsDirectory)
     return STATUS_NOT_A_DIRECTORY;
   if (!Opaque) {
     PCWSTR Target;
@@ -2443,6 +2503,21 @@ static NTSTATUS OvlSetReparsePoint(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   if (Tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
     if (Tag.ReparseTag != ((REPARSE_DATA_BUFFER *)Buffer)->ReparseTag)
       return STATUS_IO_REPARSE_TAG_MISMATCH;
+    if (Tag.ReparseTag == OPAQUE_GUID_TAG) {
+      LINK_BUFFER Previous;
+      SIZE_T PreviousSize;
+      BOOLEAN WasOpaque;
+      R = ReadLinkObject(Desc->Handle, Name, !(Desc->GrantedAccess & SYNCHRONIZE),
+                         &Previous, &PreviousSize, &WasOpaque);
+      if (!NT_SUCCESS(R))
+        return R;
+      if (Previous.Data.ReparseTag != Original->ReparseTag)
+        return STATUS_IO_REPARSE_TAG_MISMATCH;
+      const REPARSE_GUID_DATA_BUFFER *Before = (const void *)&Previous;
+      const REPARSE_GUID_DATA_BUFFER *After = (const void *)Original;
+      if (memcmp(&Before->ReparseGuid, &After->ReparseGuid, sizeof(GUID)))
+        return STATUS_REPARSE_ATTRIBUTE_CONFLICT;
+    }
   } else if (Desc->IsDirectory) {
     OVL_DESC View = *Desc;
     View.IsLink = FALSE;
@@ -2477,18 +2552,35 @@ static NTSTATUS OvlDeleteReparsePoint(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   OVL_DESC *Desc = FileContext;
   if (!CanChangeReparsePoint(Desc, Name))
     return STATUS_NOT_SUPPORTED;
-  if (Size != REPARSE_DATA_BUFFER_HEADER_SIZE ||
+  if (Size < REPARSE_DATA_BUFFER_HEADER_SIZE ||
       ((REPARSE_DATA_BUFFER *)Buffer)->ReparseDataLength != 0)
     return STATUS_IO_REPARSE_DATA_INVALID;
   DWORD Requested = ((REPARSE_DATA_BUFFER *)Buffer)->ReparseTag;
-  if (Requested != IO_REPARSE_TAG_SYMLINK && Requested != IO_REPARSE_TAG_MOUNT_POINT)
+  if (!SupportedRawTag(Requested))
     return STATUS_IO_REPARSE_TAG_NOT_HANDLED;
+  BOOLEAN Vendor = IsVendorLinkTag(Requested);
+  if (Size != (Vendor ? OPAQUE_HEADER : REPARSE_DATA_BUFFER_HEADER_SIZE))
+    return STATUS_IO_REPARSE_DATA_INVALID;
   FILE_ATTRIBUTE_TAG_INFO Tag;
   if (!GetFileInformationByHandleEx(Desc->Handle, FileAttributeTagInfo, &Tag, sizeof Tag))
     return W32Err(GetLastError());
   if (!(Tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
     return STATUS_NOT_A_REPARSE_POINT;
-  if (VisibleLinkTag(Tag.ReparseTag) != Requested)
+  if (Vendor && Tag.ReparseTag == OPAQUE_GUID_TAG) {
+    LINK_BUFFER Previous;
+    SIZE_T PreviousSize;
+    BOOLEAN WasOpaque;
+    NTSTATUS R = ReadLinkObject(Desc->Handle, Name, !(Desc->GrantedAccess & SYNCHRONIZE),
+                                 &Previous, &PreviousSize, &WasOpaque);
+    if (!NT_SUCCESS(R))
+      return R;
+    if (Previous.Data.ReparseTag != Requested)
+      return STATUS_IO_REPARSE_TAG_MISMATCH;
+    const REPARSE_GUID_DATA_BUFFER *Before = (const void *)&Previous;
+    const REPARSE_GUID_DATA_BUFFER *Delete = Buffer;
+    if (memcmp(&Before->ReparseGuid, &Delete->ReparseGuid, sizeof(GUID)))
+      return STATUS_REPARSE_ATTRIBUTE_CONFLICT;
+  } else if (VisibleLinkTag(Tag.ReparseTag) != Requested)
     return STATUS_IO_REPARSE_TAG_MISMATCH;
   REPARSE_GUID_DATA_BUFFER Wrapped = {0};
   if (Tag.ReparseTag != Requested) {
@@ -3024,6 +3116,11 @@ static NTSTATUS OvlEnumLayer(PCWSTR DirPath, BOOLEAN IsUpper, NAMESET *Set,
     Di->Size = (UINT16)(FIELD_OFFSET(FSP_FSCTL_DIR_INFO, FileNameBuf) +
                         Len * sizeof(WCHAR));
     GetFileInfoFromFindData(&Fd, &Di->FileInfo);
+    if (Di->FileInfo.ReparseTag == OPAQUE_GUID_TAG) {
+      PWSTR Child = StrCat3(DirPath, L"\\", Fd.cFileName);
+      ResolveDirectoryGuidTag(Child, &Di->FileInfo);
+      free(Child);
+    }
     memcpy(Di->FileNameBuf, Fd.cFileName, Len * sizeof(WCHAR));
 
     if (!FspFileSystemFillDirectoryBuffer(PDirBuf, Di, PResult)) {
@@ -3107,7 +3204,8 @@ static NTSTATUS OvlGetDirInfoByName(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   /* The fast path uses the long name and attributes, not the DOS alias. */
   HANDLE F = FindFirstFileExW(Upper, FindExInfoBasic, &Fd,
                              FindExSearchNameMatch, NULL, 0);
-  DWORD Error = F == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+  BOOLEAN UpperHit = F != INVALID_HANDLE_VALUE;
+  DWORD Error = UpperHit ? ERROR_SUCCESS : GetLastError();
   free(Upper);
 
   if (F == INVALID_HANDLE_VALUE) {
@@ -3139,13 +3237,17 @@ static NTSTATUS OvlGetDirInfoByName(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
       return MissingPath(Error) ? STATUS_OBJECT_NAME_NOT_FOUND : W32Err(Error);
     }
   }
-  free(ChildRel);
-
   SIZE_T Len = wcslen(Fd.cFileName);
   memset(DirInfo, 0, FIELD_OFFSET(FSP_FSCTL_DIR_INFO, FileNameBuf));
   DirInfo->Size = (UINT16)(FIELD_OFFSET(FSP_FSCTL_DIR_INFO, FileNameBuf) +
                            Len * sizeof(WCHAR));
   GetFileInfoFromFindData(&Fd, &DirInfo->FileInfo);
+  if (DirInfo->FileInfo.ReparseTag == OPAQUE_GUID_TAG) {
+    PWSTR Child = StrCat2(UpperHit ? g_UpperRoot : g_LowerRoot, ChildRel);
+    ResolveDirectoryGuidTag(Child, &DirInfo->FileInfo);
+    free(Child);
+  }
+  free(ChildRel);
   memcpy(DirInfo->FileNameBuf, Fd.cFileName, Len * sizeof(WCHAR));
 
   FindClose(F);

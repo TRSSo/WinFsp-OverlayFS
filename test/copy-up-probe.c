@@ -1266,7 +1266,64 @@ static int LinkControl(int argc, wchar_t **argv) {
   return 0;
 }
 
+static int TestGuidIdentity(PCWSTR Path) {
+  HANDLE H = CreateFileW(Path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                          OVL_SHARE, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (H == INVALID_HANDLE_VALUE)
+    return 120;
+  static const GUID Id = {0x1326825f, 0x184a, 0x4b61, {0xa2, 0x4e, 0xb8, 0x91, 0xff, 0x9b, 0x42, 0xd0}};
+  LINK_BUFFER Raw = {0}, Output;
+  REPARSE_GUID_DATA_BUFFER *Data = (PVOID)&Raw;
+  Data->ReparseTag = 0x1234;
+  Data->ReparseGuid = Id;
+  Data->ReparseDataLength = 3;
+  memcpy(Raw.Bytes + OPAQUE_HEADER, "abc", 3);
+  DWORD Bytes;
+  if (!DeviceIoControl(H, FSCTL_SET_REPARSE_POINT, &Raw, OPAQUE_HEADER + 3,
+                        NULL, 0, &Bytes, NULL)) {
+    fprintf(stderr, "Could not set GUID data: %lu\n", GetLastError());
+    return 121;
+  }
+  Data->ReparseGuid.Data1 ^= 1;
+  if (DeviceIoControl(H, FSCTL_SET_REPARSE_POINT, &Raw, OPAQUE_HEADER + 3,
+                       NULL, 0, &Bytes, NULL) ||
+      GetLastError() != ERROR_REPARSE_ATTRIBUTE_CONFLICT) {
+    fprintf(stderr, "Wrong GUID replacement was not rejected: %lu\n", GetLastError());
+    return 122;
+  }
+  Data->ReparseDataLength = 0;
+  if (DeviceIoControl(H, FSCTL_DELETE_REPARSE_POINT, &Raw, OPAQUE_HEADER,
+                       NULL, 0, &Bytes, NULL) ||
+      GetLastError() != ERROR_REPARSE_ATTRIBUTE_CONFLICT) {
+    fprintf(stderr, "Wrong GUID removal was not rejected: %lu\n", GetLastError());
+    return 123;
+  }
+  Data->ReparseGuid = Id;
+  Data->ReparseDataLength = 3;
+  WIN32_FIND_DATAW Entry = {0};
+  HANDLE Find = FindFirstFileW(Path, &Entry);
+  if (Find == INVALID_HANDLE_VALUE || Entry.dwReserved0 != Data->ReparseTag) {
+    fprintf(stderr, "GUID enumeration returned tag=%08lX attrs=%08lX error=%lu\n",
+            Entry.dwReserved0, Entry.dwFileAttributes,
+            Find == INVALID_HANDLE_VALUE ? GetLastError() : 0);
+    return 124;
+  }
+  FindClose(Find);
+  if (!DeviceIoControl(H, FSCTL_GET_REPARSE_POINT, NULL, 0, &Output,
+                        sizeof Output, &Bytes, NULL) ||
+      Bytes != OPAQUE_HEADER + 3 || memcmp(&Raw, &Output, Bytes))
+    return 125;
+  Data->ReparseDataLength = 0;
+  if (!DeviceIoControl(H, FSCTL_DELETE_REPARSE_POINT, &Raw, OPAQUE_HEADER,
+                        NULL, 0, &Bytes, NULL))
+    return 126;
+  CloseHandle(H);
+  return DeleteFileW(Path) ? 0 : 127;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 3 && !wcscmp(argv[1], L"--guid-identity"))
+    return TestGuidIdentity(argv[2]);
   if (argc >= 2 && !wcscmp(argv[1], L"--link-control"))
     return LinkControl(argc, argv);
   if (argc != 7 && argc != 5 && argc != 4 && argc != 3)

@@ -71,7 +71,7 @@ function Test-NtfsFixtures([string] $Mount, [string] $Upper, [string] $Lower) {
 
     # Both short and maximum-length lower names must use one physical directory.
     $leaves = @('short.txt', ('x' * 255))
-    $internal = ([string][char]0xF03A) + ([string][char]0xF02E)
+    $internal = ([string][char]0xF03A) + 'whiteout' + ([string][char]0xF02E)
     $lowerMarker = Join-Path $lower 'marker-test'
     $mergedMarker = Join-Path $mount 'marker-test'
     $upperMarker = Join-Path $upper 'marker-test'
@@ -237,7 +237,7 @@ function Test-AtomicCopyUp([string] $Mount, [string] $Upper, [string] $Lower,
 }
 
 function Get-CopyStageName {
-    ([string][char]0xF03A) + ([string][char]0xF02F) + 'copy-up'
+    ([string][char]0xF03A) + 'copy-up' + ([string][char]0xF02E)
 }
 
 function Test-CopyStageRecovered([string] $Upper, [string] $Label) {

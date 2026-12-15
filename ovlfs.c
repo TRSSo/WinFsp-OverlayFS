@@ -24,8 +24,8 @@
 #define OVL_DISK_DEVICE_NAME L"WinFsp.Disk"
 
 #define OVL_MAX_COMPONENT 255
-#define WHITEOUT_DIR L"\uF03A\uF02E"
-#define COPY_STAGE_DIR L"\uF03A\uF02Fcopy-up"
+#define WHITEOUT_DIR L"\uF03Awhiteout\uF02E"
+#define COPY_STAGE_DIR L"\uF03Acopy-up\uF02E"
 #define COPY_BUF_SIZE (1024 * 1024)
 #define ALLOC_UNIT ((UINT64)512 * 8)
 

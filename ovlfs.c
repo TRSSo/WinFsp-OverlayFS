@@ -2262,6 +2262,8 @@ static NTSTATUS OvlEnumLayer(PCWSTR DirPath, BOOLEAN IsUpper, NAMESET *Set,
       break;
     }
   } while (FindNextFileW(F, &Fd));
+  if (NT_SUCCESS(R) && GetLastError() != ERROR_NO_MORE_FILES)
+    R = W32Err(GetLastError());
   FindClose(F);
   if (NT_SUCCESS(R) && HasMarkers) {
     PWSTR MarkerDir = StrCat3(DirPath, L"\\", WHITEOUT_DIR);
@@ -2289,15 +2291,19 @@ static NTSTATUS OvlReadDirectory(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   if (FspFileSystemAcquireDirectoryBuffer(&Desc->DirBuffer, Reset, &R)) {
     NAMESET Set;
     if (!NameSetInit(&Set, 256)) {
-      FspFileSystemReleaseDirectoryBuffer(&Desc->DirBuffer);
-      return STATUS_NO_MEMORY;
+      R = STATUS_NO_MEMORY;
+    } else {
+      if (Desc->UpperExists)
+        R = OvlEnumLayer(Desc->UpperPath, TRUE, &Set, &Desc->DirBuffer, &R);
+      if (NT_SUCCESS(R) && HasLowerDirectory(Desc))
+        R = OvlEnumLayer(Desc->LowerPath, FALSE, &Set, &Desc->DirBuffer, &R);
+      NameSetFree(&Set);
     }
-    if (Desc->UpperExists)
-      R = OvlEnumLayer(Desc->UpperPath, TRUE, &Set, &Desc->DirBuffer, &R);
-    if (NT_SUCCESS(R) && HasLowerDirectory(Desc))
-      R = OvlEnumLayer(Desc->LowerPath, FALSE, &Set, &Desc->DirBuffer, &R);
-    NameSetFree(&Set);
     FspFileSystemReleaseDirectoryBuffer(&Desc->DirBuffer);
+    /* WinFsp serializes QueryDirectory on the file node. Discard the
+       partial snapshot so a retry with a marker will rebuild it. */
+    if (!NT_SUCCESS(R))
+      FspFileSystemDeleteDirectoryBuffer(&Desc->DirBuffer);
   }
   if (!NT_SUCCESS(R))
     return R;

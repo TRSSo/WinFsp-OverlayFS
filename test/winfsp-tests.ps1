@@ -15,8 +15,8 @@ if (($Mode -eq 'Drive') -ne ([IO.Path]::GetPathRoot($Mount) -eq $Mount)) {
 # test executable stops on the first failing assertion.
 $testFlags = @('--external', '--resilient', '--case-insensitive-cmp')
 $patterns = @(
-  'create*', '-create_notraverse_test', '-create_backup_test', '-create_restore_test'
-  'delete*', '-delete_access_test', '-delete_ex_test'
+  'create*', '-create_backup_test', '-create_restore_test'
+  'delete*', '-delete_ex_test'
   'rename*', '-rename_ex_test'
   'querydir*', '-querydir_expire_cache_test'
   'rdwr*', 'lock*', 'exec*', 'getfile*'
@@ -29,7 +29,7 @@ $listed = & $testExe @listArgs
 if ($LASTEXITCODE -ne 0) { throw "WinFsp --list failed: $LASTEXITCODE" }
 $cases = @($listed | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\w+_test$' })
 Write-Host "Selected WinFsp cases ($($cases.Count)): $($cases -join ', ')"
-if ($cases.Count -ne 62 -or @($cases | Sort-Object -Unique).Count -ne 62) {
+if ($cases.Count -ne 64 -or @($cases | Sort-Object -Unique).Count -ne 64) {
   throw 'Unexpected test selection for pinned WinFsp v2.2B4'
 }
 
@@ -47,9 +47,12 @@ if (@($driveOnly | Where-Object { $_ -notin $cases }).Count) {
 $cases = @($cases | Where-Object { ($_ -in $driveOnly) -eq ($Mode -eq 'Drive') })
 Write-Host "$Mode group ($($cases.Count)): $($cases -join ', ')"
 
-# Stock WinFsp passthrough reproduces these exact assertions:
+# WinFsp passthrough controls reproduce these exact assertions:
 # https://github.com/TRSSo/WinFsp-OverlayFS/actions/runs/49406075777
 $known = @{
+  # delete_access_test reproduces only without automatically enabled backup/restore privileges.
+  # https://github.com/TRSSo/WinFsp-OverlayFS/actions/runs/49441167574
+  delete_access_test   = 'info-test.c:594:delete_access_dotest'
   getfileattr_test    = 'info-test.c:94:getfileattr_dotest'
   rename_flipflop_test = 'info-test.c:1561:rename_flipflop_dotest'
   rename_mmap_test     = 'info-test.c:1672:rename_mmap_dotest'
@@ -86,7 +89,10 @@ foreach ($name in $expectedWarnings) {
   if ($test.ExitCode -eq -1073740791 -and $known.ContainsKey($name) -and
       $output -match "(?m)^\s*$name\.{2,}\s+KO\b" -and
       $output -match ('(?m)^\s*ASSERT\(.+\) failed at ' + [regex]::Escape($known[$name]) + ' \(err=c0000022:5\)\r?$')) {
-    Write-Host "::warning::Known WinFsp passthrough assertion: $name at $($known[$name])"
+    $control = if ($name -eq 'delete_access_test') {
+      'WinFsp passthrough without backup/restore privileges'
+    } else { 'WinFsp passthrough' }
+    Write-Host "::warning::Known ${control} assertion: $name at $($known[$name])"
     continue
   }
   $failures += "$name ($($test.ExitCode))"

@@ -148,6 +148,11 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 }
                 Write-Host "PASS atomic EA file and directory creation / $Label / $phase"
             }
+            if ($phase -eq 'write') {
+                & $copyProbe '--ea-mounted-overwrite' $mount
+                if ($LASTEXITCODE -ne 0) { throw "Mounted EA overwrite regression: $LASTEXITCODE" }
+                Write-Host "PASS EA overwrite replaces EA list and preserves ADS / $Label"
+            }
             Write-Host "PASS $Label / $phase (lower preserved)"
             if ($phase -eq 'write') {
                 Test-AtomicCopyUp $mount $Upper $Lower $copyProbe $Label

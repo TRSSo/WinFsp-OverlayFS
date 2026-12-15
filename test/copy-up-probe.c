@@ -1551,7 +1551,75 @@ static int TestEaCreate(PCWSTR Path, BOOLEAN Directory) {
   return Result;
 }
 
+static int TestMountedEaOverwrite(PCWSTR Root) {
+  BYTE Ea[] = {
+    0,0,0,0, 0,8,4,0, 'N','E','W','.','T','E','S','T',0, 0,0x13,0x37,0xff
+  };
+  static const WCHAR Leaf[] = L"ea-overwrite-fixture.bin";
+  PWSTR Path = StrCat3(Root, L"\\", Leaf);
+  PWSTR Stream = Path ? StrCat2(Path, L":keep") : NULL;
+  if (!Path || !Stream || !LoadEaFunctions())
+    return 161;
+  HANDLE Parent = CreateFileW(Root, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING,
+                                FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  HANDLE Old = CreateFileW(Path, GENERIC_READ | GENERIC_WRITE, OVL_SHARE, NULL, CREATE_NEW,
+                            FILE_ATTRIBUTE_NORMAL, NULL);
+  HANDLE Ads = CreateFileW(Stream, GENERIC_WRITE, OVL_SHARE, NULL, CREATE_NEW,
+                            FILE_ATTRIBUTE_NORMAL, NULL);
+  DWORD Transferred;
+  if (Parent == INVALID_HANDLE_VALUE || Old == INVALID_HANDLE_VALUE || Ads == INVALID_HANDLE_VALUE ||
+      !WriteFile(Old, "original", 8, &Transferred, NULL) ||
+      !WriteFile(Ads, "kept", 4, &Transferred, NULL) || NativeEaProbe(L"set", Path))
+    return 162;
+  CloseHandle(Ads);
+  UNICODE_STRING Name;
+  Name.Buffer = (PWSTR)Leaf;
+  Name.Length = (USHORT)(wcslen(Leaf) * sizeof(WCHAR));
+  Name.MaximumLength = Name.Length + sizeof(WCHAR);
+  OBJECT_ATTRIBUTES Obj;
+  InitializeObjectAttributes(&Obj, &Name, OBJ_CASE_INSENSITIVE, Parent, NULL);
+  LARGE_INTEGER Allocation = {0}, Size;
+  IO_STATUS_BLOCK Io = {0};
+  HANDLE Out = INVALID_HANDLE_VALUE;
+  /* Invalid input must not truncate the original data or touch its EAs. */
+  Ea[8] = ':';
+  NTSTATUS R = g_NtCreate(&Out, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, &Obj, &Io,
+                          &Allocation, FILE_ATTRIBUTE_NORMAL, OVL_SHARE, FILE_OVERWRITE,
+                          FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, Ea, sizeof Ea);
+  if (R != STATUS_INVALID_EA_NAME || !GetFileSizeEx(Old, &Size) ||
+      Size.QuadPart != 8 || NativeEaProbe(L"check", Path)) {
+    fprintf(stderr, "Invalid mounted EA overwrite changed the file: %08lX\n", (ULONG)R);
+    return 163;
+  }
+  Ea[8] = 'N';
+  R = g_NtCreate(&Out, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, &Obj, &Io,
+                  &Allocation, FILE_ATTRIBUTE_NORMAL, OVL_SHARE, FILE_OVERWRITE,
+                  FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, Ea, sizeof Ea);
+  ULONG Result[64] = {0};
+  if (!NT_SUCCESS(R) || !GetFileSizeEx(Out, &Size) || Size.QuadPart != 0 ||
+      !NT_SUCCESS(g_QueryEa(Out, &Io, Result, sizeof Result, FALSE, NULL, 0, NULL, TRUE)) ||
+      Io.Information != sizeof Ea || memcmp(Result, Ea, sizeof Ea)) {
+    fprintf(stderr, "Mounted overwrite did not replace EOF and EA list: %08lX, bytes=%llu\n",
+            (ULONG)R, (unsigned long long)Io.Information);
+    return 164;
+  }
+  CloseHandle(Out);
+  CloseHandle(Old);
+  Ads = CreateFileW(Stream, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  CHAR Body[4];
+  if (Ads == INVALID_HANDLE_VALUE || !ReadFile(Ads, Body, sizeof Body, &Transferred, NULL) ||
+      Transferred != sizeof Body || memcmp(Body, "kept", sizeof Body))
+    return 165;
+  CloseHandle(Ads);
+  CloseHandle(Parent);
+  free(Stream);
+  free(Path);
+  return 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 3 && !wcscmp(argv[1], L"--ea-mounted-overwrite"))
+    return TestMountedEaOverwrite(argv[2]);
   if (argc == 4 && !wcscmp(argv[1], L"--create-with-ea"))
     return TestEaCreate(argv[3], !wcscmp(argv[2], L"directory"));
   if (argc == 4 && !wcscmp(argv[1], L"--native-ea"))

@@ -3003,7 +3003,49 @@ End:
 }
 
 
+static int TestPosixRenameAnchor(PCWSTR Src, PCWSTR Dst, PCWSTR BackingSrc,
+                                 PCWSTR Moved, PCWSTR BackingDst, PCWSTR WrongDst) {
+  HANDLE Source = OpenPosixProbeFile(Src, GENERIC_READ | DELETE, OPEN_EXISTING);
+  HANDLE Physical = INVALID_HANDLE_VALUE;
+  NTSTATUS R = STATUS_UNSUCCESSFUL;
+  int Step = 1;
+  if (!ReadPosixProbeByte(Source, 'a'))
+    goto End;
+  Step = 2;
+  Physical = OpenPosixProbeFile(BackingSrc, DELETE, OPEN_EXISTING);
+  if (Physical == INVALID_HANDLE_VALUE)
+    goto End;
+  R = ProbeRenamePathEx(Physical, BackingSrc, Moved, 2);
+  CloseHandle(Physical);
+  if (!NT_SUCCESS(R) || !PosixPathIs(Moved, 'a'))
+    goto End;
+
+  Step = 3;
+  Physical = OpenPosixProbeFile(BackingSrc, GENERIC_WRITE, CREATE_NEW);
+  BOOL Created = WritePosixProbeByte(Physical, 'p');
+  if (Physical != INVALID_HANDLE_VALUE) CloseHandle(Physical);
+  if (!Created)
+    goto End;
+
+  Step = 4;
+  R = ProbeRenamePathEx(Source, Src, Dst, 2);
+  if (!NT_SUCCESS(R))
+    goto End;
+  Step = 5;
+  if (PosixPathIs(BackingDst, 'a') && PosixPathIs(WrongDst, 0) &&
+      PosixPathIs(Moved, 0) && PosixPathIs(BackingSrc, 'p') && ReadPosixProbeByte(Source, 'a'))
+    Step = 0;
+
+End:
+  if (Step) fprintf(stderr, "POSIX rename anchor: %ls step=%d status=0x%08lX last=%lu\n",
+                    Src, Step, (ULONG)R, GetLastError());
+  if (Source != INVALID_HANDLE_VALUE) CloseHandle(Source);
+  return Step ? 194 : 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 8 && !wcscmp(argv[1], L"--posix-rename-anchor"))
+    return TestPosixRenameAnchor(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
   if (argc == 7 && !wcscmp(argv[1], L"--posix-no-replace"))
     return TestPosixNoReplace(argv[3], argv[4], argv[5], argv[6], !wcscmp(argv[2], L"lower"));
   if (argc == 6 && !wcscmp(argv[1], L"--late-posix-unlink"))

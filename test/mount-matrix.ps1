@@ -342,6 +342,20 @@ function Test-PosixNoReplace($Mount, $Upper, $Lower, $Label, $Phase) {
     }
 }
 
+function Test-PosixRenameAnchor($Mount, $Upper, $Label, $Phase) {
+    $left = "posix-anchor-$Phase-left"
+    $right = "posix-anchor-$Phase-right"
+    $null = [IO.Directory]::CreateDirectory((Join-Path $Upper $left))
+    $null = [IO.Directory]::CreateDirectory((Join-Path $Upper $right))
+    $src = "$left\source"
+    $dst = "$left\dest"
+    $backingSrc = Join-Path $Upper $src
+    [IO.File]::WriteAllText($backingSrc, 'a')
+    & $copyProbe '--posix-rename-anchor' ([IO.Path]::Combine($Mount, $src)) ([IO.Path]::Combine($Mount, $dst)) $backingSrc (Join-Path $Upper "$right\relocated") (Join-Path $Upper $dst) (Join-Path $Upper "$right\dest")
+    if ($LASTEXITCODE -ne 0) { throw "POSIX rename destination anchor failed: $Label / $Phase" }
+    Write-Host "PASS POSIX rename destination anchor / $Label / $Phase"
+}
+
 function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase) {
     $cases = @('upper', 'shadow', 'lower')
     foreach ($kind in $cases) {
@@ -390,6 +404,7 @@ function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase
         Test-LatePosixUnlink $Mount $Upper $Lower $Label $Phase
         Test-PosixRenameRollback $Mount $Upper $Lower $Label $Phase
         Test-PosixNoReplace $Mount $Upper $Lower $Label $Phase
+        Test-PosixRenameAnchor $Mount $Upper $Label $Phase
         Test-ReadonlyRenameCases $Mount $Upper $Lower $Label $Phase
         Test-PosixDirectoryCases $Mount $Upper $Lower $Label $Phase
         Test-PosixLinkCases $Mount $Upper $Lower $Label $Phase

@@ -3214,7 +3214,7 @@ static BOOLEAN RemoveEmptyUpperDirectory(PCWSTR DirPath) {
   return Ok && RemoveDirectoryW(DirPath);
 }
 
-static NTSTATUS RenameUpperPosix(HANDLE Source, PCWSTR From, PCWSTR To, ULONG Flags);
+static NTSTATUS RenameUpperPosix(HANDLE Source, PCWSTR To, ULONG Flags);
 
 /* Move the complete directory before clearing any child marker. A failed
    move leaves the original directory and markers in place. */
@@ -3230,7 +3230,7 @@ static NTSTATUS StageDirectoryRemoval(PCWSTR DirPath, HANDLE PosixHandle) {
       break;
     }
     if (PosixHandle)
-      R = RenameUpperPosix(PosixHandle, DirPath, Stage, 2 /* POSIX, no replace */);
+      R = RenameUpperPosix(PosixHandle, Stage, 2 /* POSIX, no replace */);
     else
       R = MoveFileExW(DirPath, Stage, MOVEFILE_WRITE_THROUGH) ? STATUS_SUCCESS : W32Err(GetLastError());
     if (NT_SUCCESS(R))
@@ -4097,7 +4097,7 @@ static ULONG NativeRenameFlags(FSP_FILE_SYSTEM *Fs, BOOLEAN ReplaceIfExists) {
 }
 
 /* Rename the already-open source, not another object reopened by pathname. */
-static NTSTATUS RenameUpperPosix(HANDLE Source, PCWSTR From, PCWSTR To, ULONG Flags) {
+static NTSTATUS RenameUpperPosix(HANDLE Source, PCWSTR To, ULONG Flags) {
   typedef NTSTATUS (NTAPI *SET_INFO)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG,
                                      FILE_INFORMATION_CLASS);
   typedef struct {
@@ -4106,8 +4106,8 @@ static NTSTATUS RenameUpperPosix(HANDLE Source, PCWSTR From, PCWSTR To, ULONG Fl
     ULONG FileNameLength;
     WCHAR FileName[1];
   } OVL_RENAME_EX;
-  PCWSTR Src = wcsrchr(From, L'\\'), Dst = wcsrchr(To, L'\\');
-  if (!Src || !Dst || !Dst[1])
+  PCWSTR Dst = wcsrchr(To, L'\\');
+  if (!Dst || !Dst[1])
     return STATUS_INVALID_PARAMETER;
   SET_INFO SetInfo = (SET_INFO)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
                                              "NtSetInformationFile");
@@ -4126,26 +4126,28 @@ static NTSTATUS RenameUpperPosix(HANDLE Source, PCWSTR From, PCWSTR To, ULONG Fl
   Info->FileNameLength = (ULONG)Bytes;
   memcpy(Info->FileName, Dst + 1, Bytes);
 
-  NTSTATUS R = STATUS_SUCCESS;
-  if (Src - From != Dst - To || wcsncmp(From, To, (SIZE_T)(Src - From))) {
-    PWSTR Parent = StrDup(To);
-    if (!Parent)
-      R = STATUS_NO_MEMORY;
-    else {
-      Parent[Dst - To] = 0;
-      HANDLE H = OpenUnderlying(Parent, TRUE, FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                                FILE_OPEN_REPARSE_POINT);
-      if (H == INVALID_HANDLE_VALUE)
+  /* Anchor the destination even for a logical same-directory rename:
+     the open source may have been moved directly on the backing filesystem. */
+  SIZE_T ParentLen = (SIZE_T)(Dst - To), RootLen = wcslen(g_UpperRoot);
+  PWSTR Parent = StrDup(To);
+  NTSTATUS R = STATUS_NO_MEMORY;
+  if (Parent) {
+    Parent[ParentLen] = 0;
+    PCWSTR ParentPath = RootLen == ParentLen + 1 && g_UpperRoot[ParentLen] == L'\\' &&
+                                !_wcsnicmp(Parent, g_UpperRoot, ParentLen) ? g_UpperRoot : Parent;
+    HANDLE H = OpenUnderlying(ParentPath, TRUE, FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                              FILE_OPEN_REPARSE_POINT);
+    R = H == INVALID_HANDLE_VALUE ? W32Err(GetLastError()) : STATUS_SUCCESS;
+    free(Parent);
+    if (H != INVALID_HANDLE_VALUE) {
+      Info->RootDirectory = H;
+      FILE_ATTRIBUTE_TAG_INFO Attr;
+      if (!GetFileInformationByHandleEx(H, FileAttributeTagInfo, &Attr, sizeof Attr))
         R = W32Err(GetLastError());
-      free(Parent);
-      if (H != INVALID_HANDLE_VALUE) {
-        Info->RootDirectory = H;
-        FILE_ATTRIBUTE_TAG_INFO Attr;
-        if (!GetFileInformationByHandleEx(H, FileAttributeTagInfo, &Attr, sizeof Attr))
-          R = W32Err(GetLastError());
-        else if (Attr.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
-          R = STATUS_REPARSE_POINT_NOT_RESOLVED;
-      }
+      else if (Attr.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+        R = STATUS_REPARSE_POINT_NOT_RESOLVED;
+      else if (!(Attr.FileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+        R = STATUS_NOT_A_DIRECTORY;
     }
   }
   if (NT_SUCCESS(R)) {
@@ -4280,7 +4282,7 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
       R = RenameUpperHandle(StagedLink ? UpperHandle : Desc->Handle, NewUpper);
     } else if (NativeFlags) {
       R = RenameUpperPosix(UpperHandle != INVALID_HANDLE_VALUE ? UpperHandle : Desc->Handle,
-                            Desc->UpperPath, NewUpper, NativeFlags);
+                            NewUpper, NativeFlags);
     } else if (!MoveFileExW(Desc->UpperPath, NewUpper,
                             (ReplaceIfExists ? MOVEFILE_REPLACE_EXISTING : 0) |
                                 MOVEFILE_WRITE_THROUGH)) {

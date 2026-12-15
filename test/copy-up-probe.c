@@ -821,6 +821,59 @@ static int TestOverwriteAllocation(BOOL RealLimit) {
   return Removed ? 0 : 69;
 }
 
+static int TestConstrainedWrites(void) {
+  PWSTR Path = StrCat2(g_UpperRoot, L"\\constrained-write-probe");
+  if (!Path)
+    return 78;
+  HANDLE File = CreateFileW(Path, GENERIC_READ | GENERIC_WRITE, OVL_SHARE,
+                            NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (File == INVALID_HANDLE_VALUE)
+    return 79;
+
+  DWORD Count = 0;
+  if (!WriteFile(File, "12345", 5, &Count, NULL) || Count != 5)
+    return 80;
+  OVL_DESC Desc = {0};
+  Desc.Handle = File;
+  Desc.GrantedAccess = SYNCHRONIZE;
+  FSP_FSCTL_FILE_INFO Info;
+  char Payload[] = "abcdefgh";
+  const struct {
+    UINT64 Offset;
+    ULONG Length;
+    BOOLEAN Append, Constrained;
+    ULONG Written, Size;
+    const char *Contents;
+  } Cases[] = {
+    {0, 8, FALSE, TRUE, 5, 5, "abcde"},
+    {3, 4, FALSE, TRUE, 2, 5, "abcab"},
+    {5, 1, FALSE, TRUE, 0, 5, "abcab"},
+    {7, 1, FALSE, TRUE, 0, 5, "abcab"},
+    {(UINT64)-1, 1, TRUE, TRUE, 0, 5, "abcab"},
+    {(UINT64)-1, 1, TRUE, FALSE, 1, 6, "abcaba"},
+  };
+  const LARGE_INTEGER Zero = {0};
+  for (SIZE_T I = 0; I < sizeof Cases / sizeof Cases[0]; ++I) {
+    ULONG Transferred;
+    char Data[sizeof Payload] = {0};
+    NTSTATUS R = OvlWrite(NULL, &Desc, Payload, Cases[I].Offset, Cases[I].Length,
+                          Cases[I].Append, Cases[I].Constrained, &Transferred, &Info);
+    if (!NT_SUCCESS(R) || Transferred != Cases[I].Written || Info.FileSize != Cases[I].Size ||
+        !SetFilePointerEx(File, Zero, NULL, FILE_BEGIN) ||
+        !ReadFile(File, Data, sizeof Data, &Count, NULL) || Count != Cases[I].Size ||
+        memcmp(Data, Cases[I].Contents, Count)) {
+      fprintf(stderr, "Write at EOF boundary: case=%zu status=0x%08lX bytes=%lu\n",
+              I, (ULONG)R, Transferred);
+      return 81;
+    }
+  }
+
+  CloseHandle(File);
+  BOOL Removed = DeleteFileW(Path);
+  free(Path);
+  return Removed ? 0 : 82;
+}
+
 static int TestBasicInfoUpdate(void) {
   PWSTR Path = StrCat2(g_UpperRoot, L"\\basic-info-probe");
   if (!Path)
@@ -920,6 +973,8 @@ int wmain(int argc, wchar_t **argv) {
       Result = TestNamedLookup();
     } else if (!wcscmp(argv[3], L"rename-lookup")) {
       Result = TestRenameLookupError();
+    } else if (!wcscmp(argv[3], L"constrained-write")) {
+      Result = TestConstrainedWrites();
     } else if (!wcscmp(argv[3], L"basic-info")) {
       Result = TestBasicInfoUpdate();
     } else if (!wcscmp(argv[3], L"create-rollback")) {

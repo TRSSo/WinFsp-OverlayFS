@@ -3107,6 +3107,16 @@ static VOID OvlCleanup(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName,
   if (!(Flags & FspCleanupDelete)) {
     if (Flags & FspCleanupSetAllocationSize)
       TrimUpperAllocation(Desc);
+    /* A metadata-only ADS handle cannot service paging I/O. Finish backing
+       cleanup now, so its implicit access-time update cannot race a later
+       SetFileTime on a different handle while WinFsp queues Close. */
+    if (Desc->IsStream && Desc->Handle != INVALID_HANDLE_VALUE &&
+        (Desc->GrantedAccess & FILE_WRITE_ATTRIBUTES) &&
+        !(Desc->GrantedAccess & ~(FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES |
+                                  READ_CONTROL | SYNCHRONIZE))) {
+      CloseHandle(Desc->Handle);
+      Desc->Handle = INVALID_HANDLE_VALUE;
+    }
     return;
   }
 

@@ -2715,6 +2715,46 @@ static VOID RollbackCreate(OVL_DESC *Desc) {
   CloseHandle(H);
 }
 
+/* Forward initial allocation and EAs as part of the backing FILE_CREATE. */
+static NTSTATUS CreateBackingFile(PCWSTR Path, UINT32 Options, UINT32 Access,
+                              UINT32 Attr, PSECURITY_DESCRIPTOR Sd, UINT64 Size,
+                              PVOID Ea, ULONG EaLength, PHANDLE Handle) {
+  if (wcsncmp(Path, L"\\\\?\\", 4) && wcsncmp(Path, L"\\\\.\\", 4))
+    return STATUS_OBJECT_PATH_SYNTAX_BAD;
+  SIZE_T NameChars = wcslen(Path);
+  if (NameChars > (USHRT_MAX / sizeof(WCHAR)) - 1)
+    return STATUS_NAME_TOO_LONG;
+  if (Size > MAXLONGLONG)
+    return STATUS_INVALID_PARAMETER;
+
+  /* NormalizeRootDir supplies an extended DOS/device prefix. Both
+     spellings map to the NT DOS-device namespace, including UNC paths. */
+  PWSTR NtPath = StrCat2(L"\\??\\", Path + 4);
+  if (!NtPath)
+    return STATUS_NO_MEMORY;
+  UNICODE_STRING Name;
+  Name.Length = (USHORT)(NameChars * sizeof(WCHAR));
+  Name.MaximumLength = Name.Length + sizeof(WCHAR);
+  Name.Buffer = NtPath;
+  OBJECT_ATTRIBUTES Obj;
+  InitializeObjectAttributes(&Obj, &Name, OBJ_CASE_INSENSITIVE, NULL, Sd);
+  IO_STATUS_BLOCK Io = {0};
+  LARGE_INTEGER Allocation;
+  Allocation.QuadPart = (LONGLONG)Size;
+  BOOLEAN IsDir = !!(Options & FILE_DIRECTORY_FILE);
+  ULONG CreateOptions = (IsDir ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE) |
+      (Options & (FILE_WRITE_THROUGH | FILE_NO_EA_KNOWLEDGE)) |
+      FILE_OPEN_REPARSE_POINT;
+  if (Access & SYNCHRONIZE)
+    CreateOptions |= FILE_SYNCHRONOUS_IO_NONALERT;
+  NTSTATUS R = g_NtCreate(Handle, Access, &Obj, &Io,
+                          !IsDir && Size ? &Allocation : NULL,
+                          Attr ? Attr : FILE_ATTRIBUTE_NORMAL, OVL_SHARE,
+                          FILE_CREATE, CreateOptions, Ea, EaLength);
+  free(NtPath);
+  return R;
+}
+
 static NTSTATUS OpenNamedStream(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PCWSTR Suffix,
                                  UINT32 Options, UINT32 Access, BOOLEAN Create,
                                  BOOLEAN Write, UINT64 Allocation,
@@ -2780,7 +2820,14 @@ static NTSTATUS OpenNamedStream(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PCWSTR Suffix,
   Desc->StreamOnDirectory = View.IsDirectory;
   Desc->WriteThrough = !!(Options & FILE_WRITE_THROUGH);
   Desc->GrantedAccess = Access;
-  if (Create) {
+  if (Create && Allocation) {
+    R = CreateBackingFile(Desc->UpperPath, Options, Access, FILE_ATTRIBUTE_NORMAL,
+                          NULL, Allocation, NULL, 0, &H);
+    if (!NT_SUCCESS(R)) {
+      FreeDesc(Desc);
+      goto done;
+    }
+  } else if (Create) {
     DWORD Flags = FILE_FLAG_OPEN_REPARSE_POINT |
         (View.IsDirectory ? FILE_FLAG_BACKUP_SEMANTICS : 0);
     if (!(Access & SYNCHRONIZE))
@@ -2797,17 +2844,9 @@ static NTSTATUS OpenNamedStream(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PCWSTR Suffix,
     goto done;
   }
 
-  if (Create && Allocation) {
-    FILE_ALLOCATION_INFO Alloc;
-    Alloc.AllocationSize.QuadPart = (LONGLONG)Allocation;
-    if (!SetFileInformationByHandle(H, FileAllocationInfo, &Alloc, sizeof Alloc))
-      R = W32Err(GetLastError());
-  }
-  if (NT_SUCCESS(R)) {
-    R = GetFileInfoFromHandle(H, Info);
-    if (NT_SUCCESS(R))
-      Info->FileAttributes &= ~FILE_ATTRIBUTE_DIRECTORY;
-  }
+  R = GetFileInfoFromHandle(H, Info);
+  if (NT_SUCCESS(R))
+    Info->FileAttributes &= ~FILE_ATTRIBUTE_DIRECTORY;
   if (!NT_SUCCESS(R)) {
     CloseHandle(H);
     if (Create)
@@ -2824,47 +2863,6 @@ done:
   free(Upper);
   free(Lower);
   FreeStreamView(&View);
-  return R;
-}
-
-/* The backing filesystem validates and attaches the EA list as part of
-   FILE_CREATE. Never publish a name first and attach its EAs afterward. */
-static NTSTATUS CreateWithEas(PCWSTR Path, UINT32 Options, UINT32 Access,
-                              UINT32 Attr, PSECURITY_DESCRIPTOR Sd, UINT64 Size,
-                              PVOID Ea, ULONG EaLength, PHANDLE Handle) {
-  if (wcsncmp(Path, L"\\\\?\\", 4) && wcsncmp(Path, L"\\\\.\\", 4))
-    return STATUS_OBJECT_PATH_SYNTAX_BAD;
-  SIZE_T NameChars = wcslen(Path);
-  if (NameChars > (USHRT_MAX / sizeof(WCHAR)) - 1)
-    return STATUS_NAME_TOO_LONG;
-  if (Size > MAXLONGLONG)
-    return STATUS_INVALID_PARAMETER;
-
-  /* NormalizeRootDir supplies an extended DOS/device prefix. Both
-     spellings map to the NT DOS-device namespace, including UNC paths. */
-  PWSTR NtPath = StrCat2(L"\\??\\", Path + 4);
-  if (!NtPath)
-    return STATUS_NO_MEMORY;
-  UNICODE_STRING Name;
-  Name.Length = (USHORT)(NameChars * sizeof(WCHAR));
-  Name.MaximumLength = Name.Length + sizeof(WCHAR);
-  Name.Buffer = NtPath;
-  OBJECT_ATTRIBUTES Obj;
-  InitializeObjectAttributes(&Obj, &Name, OBJ_CASE_INSENSITIVE, NULL, Sd);
-  IO_STATUS_BLOCK Io = {0};
-  LARGE_INTEGER Allocation;
-  Allocation.QuadPart = (LONGLONG)Size;
-  BOOLEAN IsDir = !!(Options & FILE_DIRECTORY_FILE);
-  ULONG CreateOptions = (IsDir ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE) |
-      (Options & (FILE_WRITE_THROUGH | FILE_NO_EA_KNOWLEDGE)) |
-      FILE_OPEN_REPARSE_POINT;
-  if (Access & SYNCHRONIZE)
-    CreateOptions |= FILE_SYNCHRONOUS_IO_NONALERT;
-  NTSTATUS R = g_NtCreate(Handle, Access, &Obj, &Io,
-                          !IsDir && Size ? &Allocation : NULL,
-                          Attr ? Attr : FILE_ATTRIBUTE_NORMAL, OVL_SHARE,
-                          FILE_CREATE, CreateOptions, Ea, EaLength);
-  free(NtPath);
   return R;
 }
 
@@ -2945,9 +2943,9 @@ static NTSTATUS OvlCreateCore(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   if (!(GrantedAccess & SYNCHRONIZE))
     Flags |= FILE_FLAG_OVERLAPPED;
   HANDLE h = INVALID_HANDLE_VALUE;
-  if (EaLength)
-    R = CreateWithEas(Upper, CreateOptions, GrantedAccess, FileAttributes, SecurityDescriptor,
-                      AllocationSize, Ea, EaLength, &h);
+  if (EaLength || (!IsDir && AllocationSize))
+    R = CreateBackingFile(Upper, CreateOptions, GrantedAccess, FileAttributes, SecurityDescriptor,
+                          AllocationSize, Ea, EaLength, &h);
   else {
     h = CreateFileW(Upper, GrantedAccess, OVL_SHARE, &Sa, CREATE_NEW, Flags, 0);
     if (h == INVALID_HANDLE_VALUE)
@@ -2959,14 +2957,7 @@ static NTSTATUS OvlCreateCore(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   }
   d->Handle = h;
 
-  if (!EaLength && !IsDir && AllocationSize) {
-    FILE_ALLOCATION_INFO Info;
-    Info.AllocationSize.QuadPart = (LONGLONG)AllocationSize;
-    if (!SetFileInformationByHandle(h, FileAllocationInfo, &Info, sizeof Info))
-      R = W32Err(GetLastError());
-  }
-  if (NT_SUCCESS(R))
-    R = GetFileInfoFromHandle(h, FileInfo);
+  R = GetFileInfoFromHandle(h, FileInfo);
   if (!NT_SUCCESS(R)) {
     RollbackCreate(d);
     FreeDesc(d);

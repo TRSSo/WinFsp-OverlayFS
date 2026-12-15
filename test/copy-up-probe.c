@@ -1573,7 +1573,7 @@ static int TestEaCreate(PCWSTR Path, BOOLEAN Directory) {
   UINT32 Options = Directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE;
   HANDLE H = INVALID_HANDLE_VALUE;
   Entry[8] = ':';
-  NTSTATUS R = CreateWithEas(Normalized, Options, GENERIC_READ | GENERIC_WRITE,
+  NTSTATUS R = CreateBackingFile(Normalized, Options, GENERIC_READ | GENERIC_WRITE,
                               FILE_ATTRIBUTE_NORMAL, NULL, 0, Entry, sizeof Entry, &H);
   if (NT_SUCCESS(R))
     CloseHandle(H);
@@ -1584,7 +1584,7 @@ static int TestEaCreate(PCWSTR Path, BOOLEAN Directory) {
   }
 
   Entry[8] = 'A';
-  R = CreateWithEas(Normalized, Options, GENERIC_READ | GENERIC_WRITE,
+  R = CreateBackingFile(Normalized, Options, GENERIC_READ | GENERIC_WRITE,
                       FILE_ATTRIBUTE_NORMAL, NULL, Directory ? 0 : 65536, Entry, sizeof Entry, &H);
   if (NT_SUCCESS(R))
     CloseHandle(H);
@@ -1593,6 +1593,64 @@ static int TestEaCreate(PCWSTR Path, BOOLEAN Directory) {
     fprintf(stderr, "EA create failed: directory=%d, status=%08lX\n", Directory, (ULONG)R);
   free(Normalized);
   return Result;
+}
+
+static int TestPreallocatedCreate(PCWSTR Root, BOOL TestLimit) {
+  if (!LoadEaFunctions())
+    return 156;
+  PWSTR Base = NormalizeRootDir(Root);
+  if (!Base)
+    return 156;
+  /* Include a directory's ADS: it must allocate the stream, not its host. */
+  static PCWSTR Leaves[] = {
+    L"\\preallocate-probe.bin", L"\\preallocate-stream-host:probe",
+    L"\\preallocate-dir-host:probe"
+  };
+  PWSTR Host = StrCat2(Base, L"\\preallocate-stream-host");
+  PWSTR Directory = StrCat2(Base, L"\\preallocate-dir-host");
+  HANDLE H = Host ? CreateFileW(Host, GENERIC_WRITE, OVL_SHARE, NULL, CREATE_NEW,
+                                FILE_ATTRIBUTE_NORMAL, NULL) : INVALID_HANDLE_VALUE;
+  if (H == INVALID_HANDLE_VALUE || !Directory || !CreateDirectoryW(Directory, NULL))
+    return 156;
+  CloseHandle(H);
+  DWORD Access = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
+  for (SIZE_T I = 0; I < ARRAYSIZE(Leaves); ++I) {
+    PWSTR Path = StrCat2(Base, Leaves[I]);
+    if (!Path)
+      return 156;
+    if (TestLimit) {
+      NTSTATUS R = CreateBackingFile(Path, FILE_NON_DIRECTORY_FILE, Access,
+          I ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_READONLY, NULL,
+          268435456ull + 4096, NULL, 0, &H);
+      if (NT_SUCCESS(R))
+        CloseHandle(H);
+      HANDLE Leftover = OpenUnderlying(Path, I == 2, FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0);
+      DWORD E = GetLastError();
+      if (Leftover != INVALID_HANDLE_VALUE)
+        CloseHandle(Leftover);
+      if (R != STATUS_DISK_FULL || Leftover != INVALID_HANDLE_VALUE || !MissingPath(E)) {
+        fprintf(stderr, "Preallocation failure leaked a name: kind=%zu status=%08lX lookup=%lu\n",
+                I, (ULONG)R, E);
+        return 157;
+      }
+    }
+    NTSTATUS R = CreateBackingFile(Path, FILE_NON_DIRECTORY_FILE, Access, FILE_ATTRIBUTE_NORMAL,
+                                    NULL, 65536, NULL, 0, &H);
+    FILE_STANDARD_INFO Info = {0};
+    if (!NT_SUCCESS(R) ||
+        !GetFileInformationByHandleEx(H, FileStandardInfo, &Info, sizeof Info) ||
+        Info.EndOfFile.QuadPart || Info.AllocationSize.QuadPart < 65536) {
+      fprintf(stderr, "Initial preallocation incorrect: kind=%zu status=%08lX EOF=%lld allocation=%lld error=%lu\n",
+              I, (ULONG)R, Info.EndOfFile.QuadPart, Info.AllocationSize.QuadPart, GetLastError());
+      return 158;
+    }
+    CloseHandle(H);
+    free(Path);
+  }
+  free(Directory);
+  free(Host);
+  free(Base);
+  return 0;
 }
 
 static int TestMountedEaOverwrite(PCWSTR Root) {
@@ -2195,6 +2253,8 @@ int wmain(int argc, wchar_t **argv) {
   if (argc == 6 && !wcscmp(argv[1], L"--stream-cache"))
     return TestMountedStreamCache(!wcscmp(argv[2], L"directory"), argv[3], argv[4],
                                   wcstoul(argv[5], NULL, 10));
+  if (argc == 4 && !wcscmp(argv[1], L"--create-preallocated"))
+    return TestPreallocatedCreate(argv[2], !wcscmp(argv[3], L"limit"));
   if (argc == 3 && !wcscmp(argv[1], L"--ea-mounted-overwrite"))
     return TestMountedEaOverwrite(argv[2]);
   if (argc == 4 && !wcscmp(argv[1], L"--create-with-ea"))

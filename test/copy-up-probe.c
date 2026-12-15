@@ -2876,7 +2876,96 @@ End:
 }
 
 
+
+static int TestLatePosixUnlinkFailure(PCWSTR Path, PCWSTR Backing, PCWSTR Storage, BOOL Metadata) {
+  PWSTR Marker = StrCat2(Storage, L"\\source");
+  HANDLE Old = INVALID_HANDLE_VALUE, Del = INVALID_HANDLE_VALUE;
+  DWORD OriginalAttr = GetFileAttributesW(Backing);
+  ULONG Flags = 3; /* DELETE | POSIX_SEMANTICS, do not ignore read-only */
+  BOOL StorageBlocked = FALSE, BackingReadOnly = FALSE;
+  int Step = 1;
+  if (!Marker || OriginalAttr == INVALID_FILE_ATTRIBUTES)
+    goto End;
+  Old = OpenPosixProbeFile(Path, GENERIC_READ, OPEN_EXISTING);
+  Del = OpenPosixProbeFile(Path, DELETE, OPEN_EXISTING);
+  if (Del == INVALID_HANDLE_VALUE || !ReadPosixProbeByte(Old, 'u') ||
+      !SetFileInformationByHandle(Del, FileDispositionInfoEx, &Flags, sizeof Flags))
+    goto End;
+
+  Step = 2;
+  DWORD Attr = GetFileAttributesW(Storage);
+  if (Attr == INVALID_FILE_ATTRIBUTES || !(Attr & FILE_ATTRIBUTE_DIRECTORY) ||
+      !PosixPathIs(Marker, 0))
+    goto End;
+
+  Step = 3;
+  /* Change the real backing after SetDelete has already succeeded. */
+  if (Metadata) {
+    if (!RemoveDirectoryW(Storage))
+      goto End;
+    HANDLE H = OpenPosixProbeFile(Storage, GENERIC_WRITE, CREATE_NEW);
+    if (H == INVALID_HANDLE_VALUE)
+      goto End;
+    StorageBlocked = TRUE;
+    BOOL Written = WritePosixProbeByte(H, 'b');
+    CloseHandle(H);
+    if (!Written)
+      goto End;
+  } else {
+    if (!SetFileAttributesW(Backing, OriginalAttr | FILE_ATTRIBUTE_READONLY))
+      goto End;
+    BackingReadOnly = TRUE;
+  }
+  CloseHandle(Del);
+  Del = INVALID_HANDLE_VALUE;
+
+  Step = 4;
+  if (!PosixPathIs(Backing, 'u') || !ReadPosixProbeByte(Old, 'u'))
+    goto End;
+  if (Metadata) {
+    if (!PosixPathIs(Storage, 'b') || !DeleteFileW(Storage))
+      goto End;
+    StorageBlocked = FALSE;
+  } else {
+    DWORD AttrAfter = GetFileAttributesW(Backing);
+    if (!PosixPathIs(Marker, 0) || AttrAfter == INVALID_FILE_ATTRIBUTES ||
+        !(AttrAfter & FILE_ATTRIBUTE_READONLY) || !SetFileAttributesW(Backing, OriginalAttr))
+      goto End;
+    BackingReadOnly = FALSE;
+  }
+
+  Step = 5;
+  if (!PosixPathIs(Path, 'u'))
+    goto End;
+  Del = OpenPosixProbeFile(Path, DELETE, OPEN_EXISTING);
+  if (Del == INVALID_HANDLE_VALUE ||
+      !SetFileInformationByHandle(Del, FileDispositionInfoEx, &Flags, sizeof Flags))
+    goto End;
+  CloseHandle(Del);
+  Del = INVALID_HANDLE_VALUE;
+  if (PosixPathIs(Path, 0) && ReadPosixProbeByte(Old, 'u') &&
+      GetFileAttributesW(Marker) != INVALID_FILE_ATTRIBUTES)
+    Step = 0;
+
+End:
+  if (Step) fprintf(stderr, "Late POSIX unlink: %ls metadata=%d step=%d last=%lu\n",
+                    Path, Metadata, Step, GetLastError());
+  if (Del != INVALID_HANDLE_VALUE) {
+    ULONG Cancel = 0;
+    SetFileInformationByHandle(Del, FileDispositionInfoEx, &Cancel, sizeof Cancel);
+    CloseHandle(Del);
+  }
+  if (Old != INVALID_HANDLE_VALUE) CloseHandle(Old);
+  if (StorageBlocked) DeleteFileW(Storage);
+  if (BackingReadOnly) SetFileAttributesW(Backing, OriginalAttr);
+  free(Marker);
+  return Step ? 192 : 0;
+}
+
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 6 && !wcscmp(argv[1], L"--late-posix-unlink"))
+    return TestLatePosixUnlinkFailure(argv[3], argv[4], argv[5], !wcscmp(argv[2], L"marker"));
   if (argc == 4 && !wcscmp(argv[1], L"--legacy-readonly-delete"))
     return TestLegacyReadonlyDelete(argv[3], !wcscmp(argv[2], L"lower"));
   if (argc == 6 && !wcscmp(argv[1], L"--whiteout-preflight"))

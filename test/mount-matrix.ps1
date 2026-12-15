@@ -306,6 +306,21 @@ function Test-LegacyReadonlyDelete($Mount, $Upper, $Lower, $Label, $Phase) {
     }
 }
 
+function Test-LatePosixUnlink($Mount, $Upper, $Lower, $Label, $Phase) {
+    $whiteout = ([string][char]0xF03A) + 'whiteout' + [char]0xF02E
+    foreach ($failure in @('marker', 'read-only')) {
+        $stem = "late-posix-$Phase-$failure"
+        $upperDir = Join-Path $Upper $stem
+        $null = [IO.Directory]::CreateDirectory($upperDir)
+        $backing = Join-Path $upperDir 'source'
+        [IO.File]::WriteAllText($backing, 'u')
+        & $copyProbe '--late-posix-unlink' $failure (Join-Path $Mount "$stem\source") $backing (Join-Path $upperDir $whiteout)
+        if ($LASTEXITCODE -ne 0) { throw "Late POSIX unlink rollback failed: $Label / $Phase / $failure" }
+        Assert-Content (Join-Path $Lower $stem) 'source' 'l'
+        Write-Host "PASS late POSIX unlink rollback / $Label / $Phase / $failure"
+    }
+}
+
 function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase) {
     $cases = @('upper', 'shadow', 'lower')
     foreach ($kind in $cases) {
@@ -351,6 +366,7 @@ function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase
         }
         Test-LegacyReadonlyDelete $Mount $Upper $Lower $Label $Phase
         Test-PosixWhiteoutPreflight $Mount $Upper $Lower $Label $Phase
+        Test-LatePosixUnlink $Mount $Upper $Lower $Label $Phase
         Test-PosixRenameRollback $Mount $Upper $Lower $Label $Phase
         Test-ReadonlyRenameCases $Mount $Upper $Lower $Label $Phase
         Test-PosixDirectoryCases $Mount $Upper $Lower $Label $Phase
@@ -411,6 +427,14 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                     Assert-Content $Lower "$stem-left\source" 's'
                 }
                 Write-Host "PASS POSIX backing rename retry after remount / $Label"
+                foreach ($failure in @('marker', 'read-only')) {
+                    $stem = "late-posix-write-$failure"
+                    if ([IO.File]::Exists((Join-Path $mount "$stem\source"))) {
+                        throw "Late unlink retry remount exposed the lower source: $stem"
+                    }
+                    Assert-Content (Join-Path $Lower $stem) 'source' 'l'
+                }
+                Write-Host "PASS late POSIX unlink retry after remount / $Label"
             }
             Test-OverlayState $mount $Upper $Lower $phase
             if ($Label -eq 'ntfs-ntfs') {
@@ -693,6 +717,11 @@ try {
     [IO.File]::WriteAllText((Join-Path $seed 'ordinary-cross-right\anchor.txt'), 'anchor')
     foreach ($phase in @('write', 'remount')) {
         [IO.File]::WriteAllText((Join-Path $seed "legacy-readonly-delete-$Phase-shadow"), 'l')
+        foreach ($failure in @('marker', 'read-only')) {
+            $dir = Join-Path $seed "late-posix-$Phase-$failure"
+            $null = [IO.Directory]::CreateDirectory($dir)
+            [IO.File]::WriteAllText((Join-Path $dir 'source'), 'l')
+        }
         foreach ($case in @('upper', 'lower', 'acl')) {
             $dir = Join-Path $seed "posix-preflight-$Phase-$case"
             $null = [IO.Directory]::CreateDirectory($dir)

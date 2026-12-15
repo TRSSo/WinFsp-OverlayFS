@@ -24,7 +24,8 @@ $patterns = @(
   'getsecurity_test', 'setsecurity_test', 'dirnotify_test', '+oplock*'
   '+security_stress_meta_test', '+querydir_nodup_test', '+querydir_single_test'
   'reparse*', '+ea*'
-  # Base overwrite preserves streams. The expire-cache case has no external test body.
+  # Base overwrite preserves streams. The upstream expire-cache case has no
+  # external body; Test-MountedStreamCache covers actual mounts instead.
   'stream*', '-stream_create_overwrite_test', '-stream_getstreaminfo_expire_cache_test'
 )
 $listArgs = $testFlags + '--list' + $patterns

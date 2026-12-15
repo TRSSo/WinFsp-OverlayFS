@@ -1660,7 +1660,143 @@ static int TestEaOverwriteRollback(PCWSTR Root) {
   return Good ? 0 : 168;
 }
 
+#define CACHE_TEST_STREAMS 12
+#define CACHE_TEST_MAIN (1u << 31)
+
+static PWSTR CacheTestStreamPath(PCWSTR Host, UINT Index) {
+  WCHAR Suffix[24];
+  swprintf_s(Suffix, ARRAYSIZE(Suffix), L":cached%02u:$DATA", Index);
+  return StrCat2(Host, Suffix);
+}
+
+static BOOL WriteCacheTestStream(PCWSTR Host, UINT Index) {
+  PWSTR Path = CacheTestStreamPath(Host, Index);
+  if (!Path)
+    return FALSE;
+  HANDLE H = CreateFileW(Path, GENERIC_WRITE, OVL_SHARE, NULL, CREATE_NEW,
+                         FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  free(Path);
+  if (H == INVALID_HANDLE_VALUE)
+    return FALSE;
+  BYTE Buffer[CACHE_TEST_STREAMS + 1] = {0};
+  DWORD Bytes;
+  BOOL Ok = WriteFile(H, Buffer, Index + 1, &Bytes, NULL) && Bytes == Index + 1;
+  CloseHandle(H);
+  return Ok;
+}
+
+static BOOL ReplaceCacheTestStream(PCWSTR Host) {
+  PWSTR Old = CacheTestStreamPath(Host, 2);
+  if (!Old)
+    return FALSE;
+  BOOL Ok = DeleteFileW(Old) && WriteCacheTestStream(Host, CACHE_TEST_STREAMS);
+  free(Old);
+  return Ok;
+}
+
+/* Keep one public enumeration open across a backing change and expiry.
+   A new enumeration must then see the new complete set. */
+static BOOL ReadCacheTestListing(PCWSTR Path, PCWSTR Backing, DWORD Pause, PDWORD Mask) {
+  *Mask = 0;
+  WIN32_FIND_STREAM_DATA Data;
+  HANDLE Find = FindFirstStreamW(Path, FindStreamInfoStandard, &Data, 0);
+  if (Find == INVALID_HANDLE_VALUE) {
+    fprintf(stderr, "FindFirstStreamW failed: %lu\n", GetLastError());
+    return FALSE;
+  }
+  DWORD Seen = 0, Count = 0, Error = ERROR_SUCCESS;
+  BOOL Ok = TRUE;
+  for (;;) {
+    DWORD Bit = 0;
+    if (!_wcsicmp(Data.cStreamName, L"::$DATA") && Data.StreamSize.QuadPart == 0)
+      Bit = CACHE_TEST_MAIN;
+    for (UINT I = 0; !Bit && I <= CACHE_TEST_STREAMS; I++) {
+      WCHAR Name[24];
+      swprintf_s(Name, ARRAYSIZE(Name), L":cached%02u:$DATA", I);
+      if (!_wcsicmp(Data.cStreamName, Name) && Data.StreamSize.QuadPart == (LONGLONG)I + 1)
+        Bit = 1u << I;
+    }
+    if (!Bit || (Seen & Bit)) {
+      fprintf(stderr, "Unexpected stream in cache listing: %ls (%lld)\n",
+              Data.cStreamName, Data.StreamSize.QuadPart);
+      Ok = FALSE;
+      break;
+    }
+    Seen |= Bit;
+    if (Backing && ++Count == 4) {
+      if (!ReplaceCacheTestStream(Backing)) {
+        fprintf(stderr, "Backing stream replacement failed: %lu\n", GetLastError());
+        Ok = FALSE;
+        break;
+      }
+      Sleep(Pause);
+    }
+    if (!FindNextStreamW(Find, &Data)) {
+      Error = GetLastError();
+      break;
+    }
+  }
+  BOOL Closed = FindClose(Find);
+  *Mask = Seen;
+  if (!Ok || Error != ERROR_HANDLE_EOF || !Closed)
+    fprintf(stderr, "Stream listing failed: seen=%08lX last=%lu\n", Seen, Error);
+  return Ok && Error == ERROR_HANDLE_EOF && Closed;
+}
+
+static int TestMountedStreamCache(BOOLEAN Directory, PCWSTR Path, PCWSTR Backing, DWORD Timeout) {
+  if (Directory) {
+    if (!CreateDirectoryW(Path, NULL))
+      return 173;
+  } else {
+    HANDLE H = CreateFileW(Path, GENERIC_WRITE, OVL_SHARE, NULL, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (H == INVALID_HANDLE_VALUE)
+      return 173;
+    CloseHandle(H);
+  }
+  for (UINT I = 0; I < CACHE_TEST_STREAMS; I++)
+    if (!WriteCacheTestStream(Path, I))
+      return 174;
+  HANDLE Keep = CreateFileW(Path, FILE_READ_ATTRIBUTES, OVL_SHARE, NULL, OPEN_EXISTING,
+                            FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (Keep == INVALID_HANDLE_VALUE)
+    return 175;
+
+  DWORD Before = ((1u << CACHE_TEST_STREAMS) - 1u) | (Directory ? 0 : CACHE_TEST_MAIN);
+  DWORD After = (Before & ~(1u << 2)) | (1u << CACHE_TEST_STREAMS);
+  DWORD Seen;
+  const ULONGLONG Start = GetTickCount64();
+  BOOL Ok = ReadCacheTestListing(Path, Backing, Timeout + 100, &Seen) && Seen == Before;
+  if (Ok) {
+    /* WinFsp evicts entries on its volume timer, not exactly at the first
+       wall-clock tick after the requested TTL. Accept only the complete old
+       or complete new snapshot, and require eventual refresh. */
+    do {
+      Ok = ReadCacheTestListing(Path, NULL, 0, &Seen);
+      if (!Ok || Seen == After)
+        break;
+      if (Seen != Before || GetTickCount64() - Start >= Timeout + 5000u) {
+        Ok = FALSE;
+        break;
+      }
+      Sleep(100);
+    } while (TRUE);
+  }
+  if (!Ok)
+    fprintf(stderr, "Stream cache did not produce the required snapshot: %08lX -> %08lX, got %08lX\n",
+            Before, After, Seen);
+  else
+    fprintf(stdout, "ADS cache refreshed within %llu ms\n",
+            (unsigned long long)(GetTickCount64() - Start));
+  CloseHandle(Keep);
+  BOOL Removed = Directory ? RemoveDirectoryW(Path) : DeleteFileW(Path);
+  return Ok && Removed ? 0 : 176;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 6 && !wcscmp(argv[1], L"--stream-cache"))
+    return TestMountedStreamCache(!wcscmp(argv[2], L"directory"), argv[3], argv[4],
+                                  wcstoul(argv[5], NULL, 10));
   if (argc == 3 && !wcscmp(argv[1], L"--ea-overwrite-rollback"))
     return TestEaOverwriteRollback(argv[2]);
   if (argc == 3 && !wcscmp(argv[1], L"--ea-mounted-overwrite"))

@@ -986,3 +986,22 @@ function Test-LegacyFileRenameIdentity($Mount, $Upper, $Probe, $Label, $Phase) {
         Write-Host "PASS legacy file rename identity / $Label / $Phase / $mode"
     }
 }
+
+function Test-LegacyLowerFileRename($Mount, $Upper, $Lower, $Probe, $Label, $Phase) {
+    $failed = @()
+    foreach ($mode in @('no-replace', 'replace')) {
+        $stem = "legacy-lower-rename-$Phase-$mode"
+        $src = "$stem\source"
+        $dst = "$stem\dest"
+        $upperDst = Join-Path $Upper $dst
+        $null = [IO.Directory]::CreateDirectory((Join-Path $Upper $stem))
+        if ($mode -eq 'replace') { [IO.File]::WriteAllText($upperDst, 't') }
+        & $Probe '--legacy-lower-rename' ([IO.Path]::Combine($Mount, $src)) ([IO.Path]::Combine($Mount, $dst)) (Join-Path $Upper $src) $upperDst $mode
+        if ($LASTEXITCODE -ne 0) { $failed += $mode; continue }
+        Assert-Content $Mount $dst 'l'
+        Assert-Content $Lower $src 'l'
+        if ([IO.File]::Exists((Join-Path $Mount $src))) { throw "Legacy rename exposed old lower file: $src" }
+        Write-Host "PASS legacy lower file rename identity / $Label / $Phase / $mode"
+    }
+    if ($failed.Count) { throw "Legacy lower file rename failed: $Label / $Phase / $failed" }
+}

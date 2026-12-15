@@ -1979,7 +1979,71 @@ static int TestLegacyFileRename(PCWSTR Src, PCWSTR Dst, PCWSTR UpperSrc, PCWSTR 
   return Result;
 }
 
+static BOOL LegacyPathHasByte(PCWSTR Path, CHAR Expected) {
+  HANDLE H = CreateFileW(Path, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  if (H == INVALID_HANDLE_VALUE)
+    return FALSE;
+  CHAR Byte;
+  DWORD Count;
+  BOOL Match = ReadFile(H, &Byte, 1, &Count, NULL) && Count == 1 && Byte == Expected;
+  CloseHandle(H);
+  return Match;
+}
+
+static int TestLegacyLowerRename(PCWSTR Src, PCWSTR Dst, PCWSTR UpperSrc, PCWSTR UpperDst,
+                                  BOOL Replace) {
+  HANDLE Source = CreateFileW(Src, DELETE | GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  HANDLE Blocker = INVALID_HANDLE_VALUE;
+  NTSTATUS R = STATUS_UNSUCCESSFUL;
+  int Step = 1;
+  if (Source == INVALID_HANDLE_VALUE || GetFileAttributesW(UpperSrc) != INVALID_FILE_ATTRIBUTES)
+    goto End;
+
+  HANDLE Foreign = CreateFileW(UpperSrc, GENERIC_WRITE, OVL_SHARE, NULL, CREATE_NEW, 0, NULL);
+  DWORD Count;
+  BOOL Created = Foreign != INVALID_HANDLE_VALUE && WriteFile(Foreign, "p", 1, &Count, NULL) && Count == 1;
+  if (Foreign != INVALID_HANDLE_VALUE) CloseHandle(Foreign);
+  if (!Created)
+    goto End;
+
+  Step = 2;
+  R = RenameUpperHandle(Source, Dst, Replace);
+  if (NT_SUCCESS(R) || !LegacyPathHasByte(UpperSrc, 'p') ||
+      (Replace ? !LegacyPathHasByte(UpperDst, 't') :
+                 GetFileAttributesW(UpperDst) != INVALID_FILE_ATTRIBUTES))
+    goto End;
+  if (!DeleteFileW(UpperSrc))
+    goto End;
+
+  if (Replace) {
+    /* Force the next attempt to fail only after publishing its own copy. */
+    Step = 3;
+    Blocker = CreateFileW(UpperDst, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                          NULL, OPEN_EXISTING, 0, NULL);
+    if (Blocker == INVALID_HANDLE_VALUE)
+      goto End;
+    R = RenameUpperHandle(Source, Dst, TRUE);
+    if (NT_SUCCESS(R) || !LegacyPathHasByte(UpperSrc, 'l') || !LegacyPathHasByte(UpperDst, 't'))
+      goto End;
+    CloseHandle(Blocker);
+    Blocker = INVALID_HANDLE_VALUE;
+  }
+
+  Step = 4;
+  R = RenameUpperHandle(Source, Dst, Replace);
+  if (NT_SUCCESS(R) && LegacyPathHasByte(UpperDst, 'l'))
+    Step = 0;
+
+End:
+  if (Step) fprintf(stderr, "Legacy lower rename: step=%d status=0x%08lX\n", Step, (ULONG)R);
+  if (Blocker != INVALID_HANDLE_VALUE) CloseHandle(Blocker);
+  if (Source != INVALID_HANDLE_VALUE) CloseHandle(Source);
+  return Step ? 202 : 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 7 && !wcscmp(argv[1], L"--legacy-lower-rename"))
+    return TestLegacyLowerRename(argv[2], argv[3], argv[4], argv[5], !wcscmp(argv[6], L"replace"));
   if (argc == 7 && !wcscmp(argv[1], L"--legacy-file-rename"))
     return TestLegacyFileRename(argv[2], argv[3], argv[4], argv[5], !wcscmp(argv[6], L"replace"));
   int PosixResult = RunPosixProbe(argc, argv);

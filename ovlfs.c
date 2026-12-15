@@ -4319,8 +4319,8 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     } else if (NativeFlags) {
       R = RenameUpperPosix(UpperHandle != INVALID_HANDLE_VALUE ? UpperHandle : Desc->Handle,
                             NewUpper, NativeFlags);
-    } else if (Desc->UpperExists && !Desc->IsDirectory) {
-      /* A legacy rename must move the opened file, not a new occupant of its path. */
+    } else if (Desc->UpperExists && NativeSource) {
+      /* Move the opened upper object, not a new occupant of its old name. */
       R = RenameUpperHandle(Desc->Handle, NewUpper, ReplaceIfExists);
     } else if (!MoveFileExW(Desc->UpperPath, NewUpper,
                             (ReplaceIfExists ? MOVEFILE_REPLACE_EXISTING : 0) |

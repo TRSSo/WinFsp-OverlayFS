@@ -310,6 +310,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-MountedStreams $mount $Lower $Upper $Label $phase
                 Test-LowerOnlyCrossParentRename $mount $Upper $Lower $Label $phase
                 Test-LegacyFileRenameIdentity $mount $Upper $copyProbe $Label $phase
+                Test-LegacyUpperDirectoryRename $mount $Upper $copyProbe $Label $phase
                 Test-LegacyLowerFileRename $mount $Upper $Lower $copyProbe $Label $phase
                 Test-PosixWhiteout $mount $Upper $Lower $copyProbe $Label $phase
                 Test-PosixBoundary $mount $Upper $copyProbe $Label $phase

@@ -977,7 +977,7 @@ function Test-LegacyFileRenameIdentity($Mount, $Upper, $Probe, $Label, $Phase) {
         $null = [IO.Directory]::CreateDirectory((Join-Path $Upper $stem))
         [IO.File]::WriteAllText((Join-Path $Upper $src), 'a')
         if ($mode -eq 'replace') { [IO.File]::WriteAllText((Join-Path $Upper $dst), 't') }
-        & $Probe '--legacy-file-rename' ([IO.Path]::Combine($Mount, $src)) ([IO.Path]::Combine($Mount, $dst)) (Join-Path $Upper $src) $moved $mode
+        & $Probe '--legacy-upper-rename' ([IO.Path]::Combine($Mount, $src)) ([IO.Path]::Combine($Mount, $dst)) (Join-Path $Upper $src) $moved $mode 'file'
         if ($LASTEXITCODE -ne 0) { throw "Legacy file rename failed: $Label / $Phase / $mode" }
         Assert-Content $Upper $dst 'a'
         Assert-Content $Upper $src 'p'
@@ -1004,4 +1004,29 @@ function Test-LegacyLowerFileRename($Mount, $Upper, $Lower, $Probe, $Label, $Pha
         Write-Host "PASS legacy lower file rename identity / $Label / $Phase / $mode"
     }
     if ($failed.Count) { throw "Legacy lower file rename failed: $Label / $Phase / $failed" }
+}
+
+function Test-LegacyUpperDirectoryRename($Mount, $Upper, $Probe, $Label, $Phase) {
+    $failed = @()
+    foreach ($layout in @('same', 'cross')) {
+        $left = "legacy-upper-dir-$Phase-$layout-left"
+        $right = if ($layout -eq 'cross') { "legacy-upper-dir-$Phase-$layout-right" } else { $left }
+        $src = "$left\source"
+        $dst = "$right\dest"
+        $upperSrc = Join-Path $Upper $src
+        $moved = Join-Path $Upper "$left\moved"
+        $null = [IO.Directory]::CreateDirectory($upperSrc)
+        $null = [IO.Directory]::CreateDirectory((Join-Path $Upper $right))
+        [IO.File]::WriteAllText((Join-Path $upperSrc 'child'), 'a')
+        & $Probe '--legacy-upper-rename' ([IO.Path]::Combine($Mount, $src)) ([IO.Path]::Combine($Mount, $dst)) $upperSrc $moved 'no-replace' 'directory'
+        if ($LASTEXITCODE -ne 0 -or ![IO.Directory]::Exists($upperSrc) -or
+            [IO.File]::Exists((Join-Path $upperSrc 'child')) -or [IO.Directory]::Exists($moved)) {
+            $failed += $layout
+            continue
+        }
+        Assert-Content $Upper "$dst\child" 'a'
+        Assert-Content $Mount "$dst\child" 'a'
+        Write-Host "PASS legacy upper directory rename identity / $Label / $Phase / $layout"
+    }
+    if ($failed.Count) { throw "Legacy upper directory rename moved the wrong object or failed: $Label / $Phase / $failed" }
 }

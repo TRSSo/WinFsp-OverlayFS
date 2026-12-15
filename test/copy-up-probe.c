@@ -1950,33 +1950,36 @@ static int TestMountedDirectoryCache(PCWSTR Path, PCWSTR Backing, DWORD Timeout)
 
 #include "posix-probe.h"
 
-static int TestLegacyFileRename(PCWSTR Src, PCWSTR Dst, PCWSTR UpperSrc, PCWSTR Moved, BOOL Replace) {
-  HANDLE Source = CreateFileW(Src, DELETE, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+static int TestLegacyUpperRename(PCWSTR Src, PCWSTR Dst, PCWSTR UpperSrc, PCWSTR Moved,
+                                 BOOL Replace, BOOL Directory) {
+  HANDLE Source = CreateFileW(Src, DELETE, OVL_SHARE, NULL, OPEN_EXISTING,
+                              Directory ? FILE_FLAG_BACKUP_SEMANTICS : 0, NULL);
   if (Source == INVALID_HANDLE_VALUE)
     return 199;
 
-  int Result = 200;
+  NTSTATUS R = STATUS_UNSUCCESSFUL;
+  int Step = 1;
   if (MoveFileExW(UpperSrc, Moved, 0)) {
-    HANDLE New = CreateFileW(UpperSrc, GENERIC_WRITE, OVL_SHARE, NULL, CREATE_NEW, 0, NULL);
-    DWORD Bytes;
-    BOOL Wrote = New != INVALID_HANDLE_VALUE && WriteFile(New, "p", 1, &Bytes, NULL) && Bytes == 1;
-    if (New != INVALID_HANDLE_VALUE) CloseHandle(New);
-    if (Wrote) {
-      DWORD NameBytes = (DWORD)(wcslen(Dst) * sizeof(WCHAR));
-      DWORD Size = FIELD_OFFSET(FILE_RENAME_INFO, FileName) + NameBytes + sizeof(WCHAR);
-      FILE_RENAME_INFO *Info = calloc(1, Size);
-      if (Info) {
-        Info->ReplaceIfExists = Replace;
-        Info->FileNameLength = NameBytes;
-        memcpy(Info->FileName, Dst, NameBytes);
-        Result = SetFileInformationByHandle(Source, FileRenameInfo, Info, Size) ? 0 : 201;
-        free(Info);
-      }
+    BOOL Created;
+    if (Directory) {
+      Created = CreateDirectoryW(UpperSrc, NULL);
+    } else {
+      HANDLE New = CreateFileW(UpperSrc, GENERIC_WRITE, OVL_SHARE, NULL, CREATE_NEW, 0, NULL);
+      DWORD Bytes;
+      Created = New != INVALID_HANDLE_VALUE && WriteFile(New, "p", 1, &Bytes, NULL) && Bytes == 1;
+      if (New != INVALID_HANDLE_VALUE) CloseHandle(New);
+    }
+    if (Created) {
+      Step = 2;
+      R = RenameUpperHandle(Source, Dst, Replace);
+      if (NT_SUCCESS(R))
+        Step = 0;
     }
   }
-  if (Result) fprintf(stderr, "Legacy file rename: step=%d last=%lu\n", Result, GetLastError());
+  if (Step) fprintf(stderr, "Legacy upper rename: step=%d status=0x%08lX last=%lu\n",
+                    Step, (ULONG)R, GetLastError());
   CloseHandle(Source);
-  return Result;
+  return Step ? 200 : 0;
 }
 
 static BOOL LegacyPathHasByte(PCWSTR Path, CHAR Expected) {
@@ -2044,8 +2047,9 @@ End:
 int wmain(int argc, wchar_t **argv) {
   if (argc == 7 && !wcscmp(argv[1], L"--legacy-lower-rename"))
     return TestLegacyLowerRename(argv[2], argv[3], argv[4], argv[5], !wcscmp(argv[6], L"replace"));
-  if (argc == 7 && !wcscmp(argv[1], L"--legacy-file-rename"))
-    return TestLegacyFileRename(argv[2], argv[3], argv[4], argv[5], !wcscmp(argv[6], L"replace"));
+  if (argc == 8 && !wcscmp(argv[1], L"--legacy-upper-rename"))
+    return TestLegacyUpperRename(argv[2], argv[3], argv[4], argv[5], !wcscmp(argv[6], L"replace"),
+                                  !wcscmp(argv[7], L"directory"));
   int PosixResult = RunPosixProbe(argc, argv);
   if (PosixResult >= 0)
     return PosixResult;

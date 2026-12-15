@@ -1907,29 +1907,26 @@ static NTSTATUS OvlOverwrite(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   HANDLE AttrHandle = Desc->Handle;
   FILE_ATTRIBUTE_TAG_INFO Previous;
   BOOLEAN ChangedAttributes = FALSE;
-  if (ReplaceFileAttributes || FileAttributes) {
-    if (!GetFileInformationByHandleEx(Desc->Handle, FileAttributeTagInfo,
-                                      &Previous, sizeof Previous))
-      return W32Err(GetLastError());
-    DWORD Attributes = ReplaceFileAttributes ? FileAttributes
-                                             : (Previous.FileAttributes | FileAttributes);
-    Attributes &= ~FILE_ATTRIBUTE_NORMAL;
-    if (!Attributes)
-      Attributes = FILE_ATTRIBUTE_NORMAL;
-    if (Attributes != Previous.FileAttributes) {
-      if (!(Desc->GrantedAccess & FILE_WRITE_ATTRIBUTES)) {
-        AttrHandle = ReOpenFile(Desc->Handle, FILE_WRITE_ATTRIBUTES, OVL_SHARE, 0);
-        if (AttrHandle == INVALID_HANDLE_VALUE)
-          return W32Err(GetLastError());
-      }
-      FILE_BASIC_INFO Basic = {0};
-      Basic.FileAttributes = Attributes;
-      if (!SetFileInformationByHandle(AttrHandle, FileBasicInfo, &Basic, sizeof Basic)) {
-        R = W32Err(GetLastError());
-        goto exit;
-      }
-      ChangedAttributes = TRUE;
+  if (!GetFileInformationByHandleEx(Desc->Handle, FileAttributeTagInfo,
+                                    &Previous, sizeof Previous))
+    return W32Err(GetLastError());
+  DWORD Attributes = ReplaceFileAttributes ? FileAttributes
+                                           : (Previous.FileAttributes | FileAttributes);
+  /* A backing SetEndOfFile need not add Archive for an already-empty file. */
+  Attributes = (Attributes & ~FILE_ATTRIBUTE_NORMAL) | FILE_ATTRIBUTE_ARCHIVE;
+  if (Attributes != Previous.FileAttributes) {
+    if (!(Desc->GrantedAccess & FILE_WRITE_ATTRIBUTES)) {
+      AttrHandle = ReOpenFile(Desc->Handle, FILE_WRITE_ATTRIBUTES, OVL_SHARE, 0);
+      if (AttrHandle == INVALID_HANDLE_VALUE)
+        return W32Err(GetLastError());
     }
+    FILE_BASIC_INFO Basic = {0};
+    Basic.FileAttributes = Attributes;
+    if (!SetFileInformationByHandle(AttrHandle, FileBasicInfo, &Basic, sizeof Basic)) {
+      R = W32Err(GetLastError());
+      goto exit;
+    }
+    ChangedAttributes = TRUE;
   }
 
   /* Check requested attributes and reserve space before clearing EOF. */

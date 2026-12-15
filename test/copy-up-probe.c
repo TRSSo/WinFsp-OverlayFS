@@ -811,7 +811,9 @@ static int TestOverwriteAllocation(BOOL RealLimit) {
     return 68;
   }
   R = OvlOverwrite(NULL, &Desc, 0, TRUE, 0, &Info);
-  if (!NT_SUCCESS(R) || (Info.FileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)))
+  if (!NT_SUCCESS(R) ||
+      (Info.FileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE)) !=
+          FILE_ATTRIBUTE_ARCHIVE)
     return 68;
   CloseHandle(Writer);
   BOOL Removed = DeleteFileW(Path);

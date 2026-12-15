@@ -148,6 +148,15 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 & $copyProbe $Lower $Upper 'delete-publication'
                 if ($LASTEXITCODE -ne 0) { throw "Delete publication failed its checks: $LASTEXITCODE" }
                 Write-Host "PASS delete safeguards upper file and directory / $Label"
+                [IO.File]::WriteAllText((Join-Path $Upper 'delete-uncertain.txt'), 'upper content')
+                $null = [IO.Directory]::CreateDirectory((Join-Path $Upper 'delete-uncertain-dir'))
+                & $copyProbe $Lower $Upper 'delete-unknown'
+                if ($LASTEXITCODE -ne 0) { throw "Indeterminate lower delete failed its checks: $LASTEXITCODE" }
+                if ([IO.File]::Exists((Join-Path $mount 'delete-uncertain.txt'))) {
+                    throw 'Deletion revealed a lower file that was unreadable at open'
+                }
+                Assert-Content $mount 'delete-uncertain-dir\child.txt' 'lower child'
+                Write-Host "PASS deletion resolves an unknown lower entry / $Label"
                 if ($Label -in @('ntfs-ntfs', 'dwarfs-ntfs')) {
                     $linkTarget = Join-Path $Upper 'link-delete-target'
                     $null = [IO.Directory]::CreateDirectory($linkTarget)
@@ -247,6 +256,9 @@ try {
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'open-lookup'))
     [IO.File]::WriteAllText((Join-Path $seed 'open-lookup\seed.txt'), 'lower parent')
     [IO.File]::WriteAllText((Join-Path $seed 'delete-publication.txt'), 'lower content')
+    [IO.File]::WriteAllText((Join-Path $seed 'delete-uncertain.txt'), 'lower content')
+    $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'delete-uncertain-dir'))
+    [IO.File]::WriteAllText((Join-Path $seed 'delete-uncertain-dir\child.txt'), 'lower child')
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'delete-publication-dir'))
     [IO.File]::WriteAllText((Join-Path $seed 'delete-upper-file-link'), 'lower file')
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'delete-upper-dir-link'))

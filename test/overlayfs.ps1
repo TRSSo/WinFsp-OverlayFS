@@ -12,6 +12,28 @@ function Assert-Pristine([string] $Path) {
 }
 
 function Test-NtfsFixtures([string] $Mount, [string] $Upper, [string] $Lower) {
+    # The merged parent may exist in only one layer.
+    $upperParent = Join-Path $Upper 'lookup-upper-only'
+    $lowerParent = Join-Path $Lower 'lookup-lower-only'
+    $null = [IO.Directory]::CreateDirectory($upperParent)
+    $null = [IO.Directory]::CreateDirectory($lowerParent)
+    [IO.File]::WriteAllText((Join-Path $lowerParent 'existing.txt'), 'from lower')
+    Assert-Content $Mount 'lookup-lower-only\existing.txt' 'from lower'
+    foreach ($case in @(
+        @{ Path = 'lookup-upper-only\missing.txt'; Expected = [IO.FileNotFoundException] }
+        @{ Path = 'lookup-absent-parent\missing.txt'; Expected = [IO.DirectoryNotFoundException] }
+    )) {
+        try {
+            $handle = [IO.File]::OpenRead((Join-Path $Mount $case.Path))
+            $handle.Dispose()
+        } catch {
+            if ($case.Expected.IsInstanceOfType($_.Exception.GetBaseException())) { continue }
+            throw
+        }
+        throw "Opening missing path unexpectedly succeeded: $($case.Path)"
+    }
+    Write-Host 'Lower-only lookup and merged missing-path status passed'
+
     # Test copy-up and SetSecurity separately; neither may change lower.
     $aclFile = 'acl-copy.txt'
     $lowerAclFile = Join-Path $lower $aclFile

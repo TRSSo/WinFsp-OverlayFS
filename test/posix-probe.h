@@ -1261,7 +1261,50 @@ End:
   return Step ? 197 : 0;
 }
 
+static int TestPosixLowerDirectoryCopyRetry(PCWSTR Src, PCWSTR Dst, PCWSTR LowerFile,
+                                            PCWSTR UpperNested, PCWSTR BackingDst, PCWSTR Marker) {
+  HANDLE Source = OpenUnderlying(Src, TRUE, DELETE | SYNCHRONIZE, 0);
+  HANDLE Blocker = INVALID_HANDLE_VALUE;
+  PWSTR UpperFile = StrCat2(UpperNested, L"\\blocked");
+  NTSTATUS R = STATUS_UNSUCCESSFUL;
+  int Step = 1;
+  if (Source == INVALID_HANDLE_VALUE || !UpperFile ||
+      GetFileAttributesW(UpperNested) != INVALID_FILE_ATTRIBUTES)
+    goto End;
+
+  Blocker = CreateFileW(LowerFile, GENERIC_READ, FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (Blocker == INVALID_HANDLE_VALUE)
+    goto End;
+
+  Step = 2;
+  R = ProbeRenamePathEx(Source, Src, Dst, 2);
+  DWORD Attr = GetFileAttributesW(UpperNested);
+  if (R != STATUS_SHARING_VIOLATION || Attr == INVALID_FILE_ATTRIBUTES ||
+      !(Attr & FILE_ATTRIBUTE_DIRECTORY) || !PosixPathIs(UpperFile, 0) ||
+      GetFileAttributesW(BackingDst) != INVALID_FILE_ATTRIBUTES ||
+      GetFileAttributesW(Marker) != INVALID_FILE_ATTRIBUTES)
+    goto End;
+
+  Step = 3;
+  CloseHandle(Blocker);
+  Blocker = INVALID_HANDLE_VALUE;
+  R = ProbeRenamePathEx(Source, Src, Dst, 2);
+  if (NT_SUCCESS(R) && GetFileAttributesW(Marker) != INVALID_FILE_ATTRIBUTES)
+    Step = 0;
+
+End:
+  if (Step) fprintf(stderr, "POSIX partial directory copy retry: %ls step=%d status=0x%08lX last=%lu\n",
+                    Src, Step, (ULONG)R, GetLastError());
+  if (Blocker != INVALID_HANDLE_VALUE) CloseHandle(Blocker);
+  if (Source != INVALID_HANDLE_VALUE) CloseHandle(Source);
+  free(UpperFile);
+  return Step ? 198 : 0;
+}
+
 static int RunPosixProbe(int argc, wchar_t **argv) {
+  if (argc == 8 && !wcscmp(argv[1], L"--posix-lower-dir-copy-retry"))
+    return TestPosixLowerDirectoryCopyRetry(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
   if (argc == 7 && !wcscmp(argv[1], L"--posix-lower-dir-retry"))
     return TestPosixLowerDirectoryRetry(argv[2], argv[3], argv[4], argv[5], argv[6]);
   if (argc == 9 && !wcscmp(argv[1], L"--posix-lower-shadow"))

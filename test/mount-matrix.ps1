@@ -108,12 +108,19 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             if ($Label -eq 'ntfs-ntfs') {
                 $eaMount = Join-Path $mount 'ea-mounted.bin'
                 if ($phase -eq 'write') {
+                    Assert-NativeEa 'check' $eaMount
+                    if ([IO.File]::Exists((Join-Path $Upper 'ea-mounted.bin'))) {
+                        throw 'Querying lower EA triggered copy-up'
+                    }
+                    Assert-NativeEa 'update' $eaMount
+                    Assert-Content $mount 'ea-mounted.bin' 'lower'
                     [IO.File]::AppendAllText($eaMount, ' upper')
                 }
+                Assert-NativeEa 'updated' $eaMount
                 Assert-Content $mount 'ea-mounted.bin' 'lower upper'
                 Assert-Content $Lower 'ea-mounted.bin' 'lower'
                 Assert-NativeEa 'check' (Join-Path $Lower 'ea-mounted.bin')
-                Assert-NativeEa 'check' (Join-Path $Upper 'ea-mounted.bin')
+                Assert-NativeEa 'updated' (Join-Path $Upper 'ea-mounted.bin')
                 Write-Host "PASS NTFS EA stays intact across mounted copy-up / $phase"
             } elseif ($Label -in @('dwarfs-ntfs','dwarfs-memfs-live') -and $phase -in @('write','remount')) {
                 & $copyProbe '--match-eas' (Join-Path $Lower 'config.txt') (Join-Path $Upper 'config.txt')

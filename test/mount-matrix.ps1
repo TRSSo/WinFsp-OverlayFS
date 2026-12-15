@@ -146,7 +146,7 @@ function Test-PosixDirectoryCases($Mount, $Upper, $Lower, $Label, $Phase) {
     & $copyProbe '--posix-directory' $native 0
     if ($LASTEXITCODE -ne 0) { throw "Backing POSIX directory unlink control failed: $Label / $Phase" }
     Write-Host "PASS backing POSIX directory unlink / $Label / $Phase"
-    $cases = [ordered]@{ 'upper' = 0; 'shadow' = 0; 'lower' = 0; 'lower-child' = 145; 'upper-child' = 145; 'markers' = 50 }
+    $cases = [ordered]@{ 'upper' = 0; 'shadow' = 0; 'lower' = 0; 'lower-child' = 145; 'upper-child' = 145; 'markers' = 0 }
     foreach ($kind in $cases.Keys) {
         $name = "posix-directory-$Phase-$kind"
         $path = Join-Path $Mount $name
@@ -161,7 +161,7 @@ function Test-PosixDirectoryCases($Mount, $Upper, $Lower, $Label, $Phase) {
         if ($kind -eq 'lower-child') { Assert-Content $path 'child' 'lower' }
         if ($kind -eq 'upper-child') { Assert-Content $path 'child' 'upper' }
         if ($kind -eq 'markers') {
-            if ([IO.File]::Exists((Join-Path $path 'child'))) { throw 'POSIX rejection exposed a hidden child' }
+            if ([IO.File]::Exists((Join-Path $path 'child'))) { throw 'POSIX removal and recreation exposed a hidden child' }
             Assert-Content (Join-Path $Lower $name) 'child' 'lower'
         }
         if ($cases[$kind] -eq 0 -and $kind -ne 'upper') {
@@ -250,6 +250,13 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
         $overlay = Start-Filesystem $overlayExe @('-l', $Lower, '-u', $Upper, '-m', $mountPoint, '-i', [string]$cacheTimeoutMs)
         try {
             Wait-Path $visible $overlay
+            if ($posixExe -and $phase -eq 'remount') {
+                $dir = Join-Path $mount 'posix-directory-write-markers'
+                if (![IO.Directory]::Exists($dir) -or [IO.File]::Exists((Join-Path $dir 'child'))) {
+                    throw 'Remount lost the recreated marked directory or exposed its hidden child'
+                }
+                Write-Host "PASS recreated POSIX marked directory after remount / $Label"
+            }
             Test-OverlayState $mount $Upper $Lower $phase
             if ($Label -eq 'ntfs-ntfs') {
                 $eaMount = Join-Path $mount 'ea-mounted.bin'

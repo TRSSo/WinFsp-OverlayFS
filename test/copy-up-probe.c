@@ -2811,7 +2811,74 @@ End:
 }
 
 
+
+static BOOL LegacyDeleteRefused(HANDLE H, BOOL Extended) {
+  if (Extended) {
+    ULONG Flags = 1; /* DELETE, no POSIX and no IGNORE_READONLY */
+    if (SetFileInformationByHandle(H, FileDispositionInfoEx, &Flags, sizeof Flags)) {
+      Flags = 0;
+      SetFileInformationByHandle(H, FileDispositionInfoEx, &Flags, sizeof Flags);
+      return FALSE;
+    }
+  } else {
+    FILE_DISPOSITION_INFO Info = {TRUE};
+    if (SetFileInformationByHandle(H, FileDispositionInfo, &Info, sizeof Info)) {
+      Info.DeleteFile = FALSE;
+      SetFileInformationByHandle(H, FileDispositionInfo, &Info, sizeof Info);
+      return FALSE;
+    }
+  }
+  return GetLastError() == ERROR_ACCESS_DENIED;
+}
+
+static int TestLegacyReadonlyDelete(PCWSTR Path, BOOL LowerOnly) {
+  HANDLE Old = INVALID_HANDLE_VALUE, Del = INVALID_HANDLE_VALUE, New = INVALID_HANDLE_VALUE;
+  ULONG Ignore = 0x11; /* DELETE | IGNORE_READONLY_ATTRIBUTE, still non-POSIX */
+  CHAR Data = LowerOnly ? 'l' : 'r';
+  int Step = 1;
+  Old = OpenPosixProbeFile(Path, GENERIC_READ, OPEN_EXISTING);
+  Del = OpenPosixProbeFile(Path, DELETE, OPEN_EXISTING);
+  if (Del == INVALID_HANDLE_VALUE || !ReadPosixProbeByte(Old, Data))
+    goto End;
+  Step = 2;
+  if (!LegacyDeleteRefused(Del, FALSE) || !LegacyDeleteRefused(Del, TRUE) ||
+      !PosixPathIs(Path, Data) || !(GetFileAttributesW(Path) & FILE_ATTRIBUTE_READONLY))
+    goto End;
+  Step = 3;
+  if (!SetFileInformationByHandle(Del, FileDispositionInfoEx, &Ignore, sizeof Ignore))
+    goto End;
+  CloseHandle(Del);
+  Del = INVALID_HANDLE_VALUE;
+
+  Step = 4;
+  /* The ignore flag grants permission to delete a read-only name. It
+     must not give non-POSIX requests immediate name reuse. */
+  New = OpenPosixProbeFile(Path, GENERIC_WRITE, CREATE_NEW);
+  if (New != INVALID_HANDLE_VALUE || !ReadPosixProbeByte(Old, Data))
+    goto End;
+  CloseHandle(Old);
+  Old = INVALID_HANDLE_VALUE;
+  Step = 5;
+  for (UINT I = 0; I < 20; I++) {
+    if (PosixPathIs(Path, 0)) {
+      Step = 0;
+      break;
+    }
+    Sleep(50);
+  }
+
+End:
+  if (Step) fprintf(stderr, "Legacy read-only delete: %ls step=%d last=%lu\n", Path, Step, GetLastError());
+  if (New != INVALID_HANDLE_VALUE) CloseHandle(New);
+  if (Del != INVALID_HANDLE_VALUE) CloseHandle(Del);
+  if (Old != INVALID_HANDLE_VALUE) CloseHandle(Old);
+  return Step ? 191 : 0;
+}
+
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 4 && !wcscmp(argv[1], L"--legacy-readonly-delete"))
+    return TestLegacyReadonlyDelete(argv[3], !wcscmp(argv[2], L"lower"));
   if (argc == 6 && !wcscmp(argv[1], L"--whiteout-preflight"))
     return TestWhiteoutPreflight(argv[4], argv[5], !wcscmp(argv[2], L"lower"),
                                   !wcscmp(argv[3], L"acl"));

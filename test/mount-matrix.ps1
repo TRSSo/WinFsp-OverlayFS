@@ -450,6 +450,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $seed 'publish-src\folder\child.txt'), 'lower source')
     [IO.File]::WriteAllText((Join-Path $seed 'rollback-file.txt'), 'lower rollback file')
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'rename-handle-src'))
+    [IO.File]::WriteAllText((Join-Path $seed 'rename-handle-src\child.txt'), 'lower directory child')
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'delete-check'))
     [IO.File]::WriteAllText((Join-Path $seed 'delete-check\child.txt'), 'lower child')
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'lookup-check'))

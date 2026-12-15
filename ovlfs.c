@@ -69,6 +69,7 @@ typedef struct _OVL_DESC {
   DWORD LowerAttributes;
   BOOLEAN IsLink;
   BOOLEAN IsStream;
+  BOOLEAN StreamOnDirectory;
   UINT32 GrantedAccess;
 } OVL_DESC;
 
@@ -988,51 +989,68 @@ static NTSTATUS MergedLookup(PCWSTR Rel, PDWORD Attr) {
 /* ------------------------------------------------------------------ */
 
 /* Read the lower directory before creating its upper counterpart. */
+static NTSTATUS StageDirectoryStreams(HANDLE Source, PCWSTR Lower, PCWSTR Upper,
+                                      SECURITY_ATTRIBUTES *Sa, FILE_BASIC_INFO *Basic,
+                                      PBOOLEAN Handled);
+
+static NTSTATUS CheckUpperDirectoryCollision(PCWSTR Upper) {
+  DWORD Attr = GetFileAttributesW(Upper);
+  if (Attr == INVALID_FILE_ATTRIBUTES)
+    return W32Err(GetLastError());
+  if (Attr & FILE_ATTRIBUTE_REPARSE_POINT)
+    return STATUS_NOT_SUPPORTED;
+  return (Attr & FILE_ATTRIBUTE_DIRECTORY) ? STATUS_SUCCESS : STATUS_OBJECT_PATH_NOT_FOUND;
+}
+
 static NTSTATUS CopyUpperDirectory(PCWSTR Lower, DWORD LowerAttr, PCWSTR Upper) {
   HANDLE Sh = CreateFileW(Lower, FILE_READ_ATTRIBUTES, OVL_SHARE, NULL, OPEN_EXISTING,
                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
   if (Sh == INVALID_HANDLE_VALUE)
     return W32Err(GetLastError());
   FILETIME C, A, W;
-  BOOL Ok = GetFileTime(Sh, &C, &A, &W);
-  DWORD Error = Ok ? ERROR_SUCCESS : GetLastError();
-  CloseHandle(Sh);
-  if (!Ok)
-    return W32Err(Error);
+  if (!GetFileTime(Sh, &C, &A, &W)) {
+    NTSTATUS R = W32Err(GetLastError());
+    CloseHandle(Sh);
+    return R;
+  }
+  FILE_BASIC_INFO Basic = {0};
+  Basic.FileAttributes = LowerAttr & (FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN |
+      FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_ATTRIBUTE_OFFLINE);
+  if (!Basic.FileAttributes)
+    Basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+  Basic.CreationTime.QuadPart = ((UINT64)C.dwHighDateTime << 32) | C.dwLowDateTime;
+  Basic.LastAccessTime.QuadPart = ((UINT64)A.dwHighDateTime << 32) | A.dwLowDateTime;
+  Basic.LastWriteTime.QuadPart = ((UINT64)W.dwHighDateTime << 32) | W.dwLowDateTime;
 
   SECURITY_DESCRIPTOR Sd;
   PVOID Backing;
   NTSTATUS R = GetCopySecurity(Lower, &Sd, &Backing);
-  if (!NT_SUCCESS(R))
+  if (!NT_SUCCESS(R)) {
+    CloseHandle(Sh);
     return R;
-  SECURITY_ATTRIBUTES Sa = {sizeof Sa, &Sd, FALSE};
-  Ok = CreateDirectoryW(Upper, &Sa);
-  Error = Ok ? ERROR_SUCCESS : GetLastError();
-  free(Backing);
-  if (!Ok) {
-    if (Error != ERROR_ALREADY_EXISTS && Error != ERROR_FILE_EXISTS)
-      return W32Err(Error);
-    DWORD Attr = GetFileAttributesW(Upper);
-    if (Attr == INVALID_FILE_ATTRIBUTES)
-      return W32Err(GetLastError());
-    if (Attr & FILE_ATTRIBUTE_REPARSE_POINT)
-      return STATUS_NOT_SUPPORTED;
-    return (Attr & FILE_ATTRIBUTE_DIRECTORY) ? STATUS_SUCCESS : STATUS_OBJECT_PATH_NOT_FOUND;
   }
+  SECURITY_ATTRIBUTES Sa = {sizeof Sa, &Sd, FALSE};
+  BOOLEAN Handled = FALSE;
+  if (g_LowerHasStreams)
+    R = StageDirectoryStreams(Sh, Lower, Upper, &Sa, &Basic, &Handled);
+  CloseHandle(Sh);
+  if (Handled || !NT_SUCCESS(R)) {
+    free(Backing);
+    return R;
+  }
+
+  BOOL Ok = CreateDirectoryW(Upper, &Sa);
+  DWORD Error = Ok ? ERROR_SUCCESS : GetLastError();
+  free(Backing);
+  if (!Ok)
+    return (Error == ERROR_ALREADY_EXISTS || Error == ERROR_FILE_EXISTS)
+        ? CheckUpperDirectoryCollision(Upper) : W32Err(Error);
 
   /* Keep metadata writes best effort for restrictive backing directory ACLs. */
   HANDLE Dh = CreateFileW(Upper, FILE_WRITE_ATTRIBUTES, OVL_SHARE, NULL, OPEN_EXISTING,
                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
   if (Dh != INVALID_HANDLE_VALUE) {
-    FILE_BASIC_INFO Info = {0};
-    Info.FileAttributes = LowerAttr & (FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN |
-        FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_ATTRIBUTE_OFFLINE);
-    if (!Info.FileAttributes)
-      Info.FileAttributes = FILE_ATTRIBUTE_NORMAL;
-    Info.CreationTime.QuadPart = ((UINT64)C.dwHighDateTime << 32) | C.dwLowDateTime;
-    Info.LastAccessTime.QuadPart = ((UINT64)A.dwHighDateTime << 32) | A.dwLowDateTime;
-    Info.LastWriteTime.QuadPart = ((UINT64)W.dwHighDateTime << 32) | W.dwLowDateTime;
-    SetFileInformationByHandle(Dh, FileBasicInfo, &Info, sizeof Info);
+    SetFileInformationByHandle(Dh, FileBasicInfo, &Basic, sizeof Basic);
     CloseHandle(Dh);
   }
   return STATUS_SUCCESS;
@@ -1402,12 +1420,22 @@ static NTSTATUS QueryBackingStreams(HANDLE Handle, PVOID *PList, PDWORD PCapacit
       return STATUS_NO_MEMORY;
     }
     List = NewList;
+    memset(List, 0, sizeof(FILE_STREAM_INFO));
     if (GetFileInformationByHandleEx(Handle, FileStreamInfo, List, Capacity)) {
+      const FILE_STREAM_INFO *First = List;
+      if (!First->StreamNameLength && !First->NextEntryOffset) {
+        free(List);
+        return STATUS_SUCCESS;
+      }
       *PList = List;
       *PCapacity = Capacity;
       return STATUS_SUCCESS;
     }
     DWORD Error = GetLastError();
+    if (Error == ERROR_HANDLE_EOF || Error == ERROR_NO_MORE_FILES) {
+      free(List);
+      return STATUS_SUCCESS;
+    }
     if ((Error != ERROR_MORE_DATA && Error != ERROR_INSUFFICIENT_BUFFER) || Capacity > MAXDWORD / 2) {
       free(List);
       return W32Err(Error);
@@ -1415,13 +1443,9 @@ static NTSTATUS QueryBackingStreams(HANDLE Handle, PVOID *PList, PDWORD PCapacit
   }
 }
 
-static NTSTATUS CopyNamedStreams(HANDLE SourceHandle, PCWSTR Src,
-                                 PCWSTR Stage, PVOID Buffer) {
-  if (!g_LowerHasStreams)
-    return STATUS_SUCCESS;
-  PVOID List;
-  DWORD Capacity;
-  NTSTATUS R = QueryBackingStreams(SourceHandle, &List, &Capacity);
+static NTSTATUS CopyStreamList(HANDLE SourceHandle, PCWSTR Src, PCWSTR Stage,
+                              PVOID Buffer, const void *List, DWORD Capacity) {
+  NTSTATUS R = STATUS_SUCCESS;
   BY_HANDLE_FILE_INFORMATION Source;
   BOOLEAN HaveIdentity = FALSE;
   const DWORD Header = FIELD_OFFSET(FILE_STREAM_INFO, StreamName);
@@ -1467,6 +1491,82 @@ static NTSTATUS CopyNamedStreams(HANDLE SourceHandle, PCWSTR Src,
       break;
     Offset += EntrySize;
   }
+  return R;
+}
+
+static NTSTATUS CopyNamedStreams(HANDLE Source, PCWSTR Src, PCWSTR Stage, PVOID Buffer) {
+  if (!g_LowerHasStreams)
+    return STATUS_SUCCESS;
+  PVOID List;
+  DWORD Capacity;
+  NTSTATUS R = QueryBackingStreams(Source, &List, &Capacity);
+  if (NT_SUCCESS(R) && List)
+    R = CopyStreamList(Source, Src, Stage, Buffer, List, Capacity);
+  free(List);
+  return R;
+}
+
+/* A directory with streams must be populated off-name, like a file.
+   Ordinary directories still use the direct, ACL-preserving create path. */
+static NTSTATUS StageDirectoryStreams(HANDLE Source, PCWSTR Lower, PCWSTR Upper,
+                                      SECURITY_ATTRIBUTES *Sa, FILE_BASIC_INFO *Basic,
+                                      PBOOLEAN Handled) {
+  PVOID List;
+  DWORD Capacity;
+  NTSTATUS R = QueryBackingStreams(Source, &List, &Capacity);
+  if (!NT_SUCCESS(R) || !List)
+    return R;
+
+  *Handled = TRUE;
+  PVOID Buffer = malloc(COPY_BUF_SIZE);
+  PWSTR Dir = NULL, Stage = NULL;
+  if (!Buffer)
+    R = STATUS_NO_MEMORY;
+  else
+    R = EnsureStageDirectory(&Dir);
+  if (NT_SUCCESS(R)) {
+    for (int I = 0; I < 16; ++I) {
+      Stage = NewStagePath(Dir, L".dir");
+      if (!Stage) {
+        R = STATUS_NO_MEMORY;
+        break;
+      }
+      if (CreateDirectoryW(Stage, Sa))
+        break;
+      DWORD Error = GetLastError();
+      free(Stage);
+      Stage = NULL;
+      R = W32Err(Error);
+      if (Error != ERROR_ALREADY_EXISTS && Error != ERROR_FILE_EXISTS)
+        break;
+    }
+    if (Stage) {
+      HANDLE H = CreateFileW(Stage, DELETE | FILE_WRITE_ATTRIBUTES,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+      if (H == INVALID_HANDLE_VALUE) {
+        R = W32Err(GetLastError());
+        RemoveDirectoryW(Stage);
+      } else {
+        R = CopyStreamList(Source, Lower, Stage, Buffer, List, Capacity);
+        if (NT_SUCCESS(R) &&
+            !SetFileInformationByHandle(H, FileBasicInfo, Basic, sizeof *Basic))
+          R = W32Err(GetLastError());
+        BOOLEAN Publishing = NT_SUCCESS(R);
+        if (Publishing)
+          R = RenameUpperHandle(H, Upper);
+        if (!NT_SUCCESS(R)) {
+          DiscardLinkStage(H); /* Disposition targets the staged directory handle. */
+          if (Publishing && R == STATUS_OBJECT_NAME_COLLISION)
+            R = CheckUpperDirectoryCollision(Upper);
+        } else
+          CloseHandle(H);
+      }
+    }
+  }
+  free(Stage);
+  free(Dir);
+  free(Buffer);
   free(List);
   return R;
 }
@@ -2100,6 +2200,7 @@ typedef struct {
   PWSTR Upper;
   PWSTR Lower;
   BOOLEAN IsUpper;
+  BOOLEAN IsDirectory;
 } STREAM_VIEW;
 
 static VOID FreeStreamView(STREAM_VIEW *View) {
@@ -2154,8 +2255,7 @@ static NTSTATUS LookupStreamBase(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PCWSTR Suffix
   /* Let WinFsp reparse the main name, not a backing handle on the service token. */
   if (Attr & FILE_ATTRIBUTE_REPARSE_POINT)
     return STATUS_OBJECT_NAME_NOT_FOUND;
-  if (Attr & FILE_ATTRIBUTE_DIRECTORY)
-    return STATUS_NOT_SUPPORTED; /* Directory streams need directory copy-up. */
+  View->IsDirectory = !!(Attr & FILE_ATTRIBUTE_DIRECTORY);
   return STATUS_SUCCESS;
 }
 
@@ -2304,7 +2404,8 @@ static NTSTATUS OpenNamedStream(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PCWSTR Suffix,
     /* Check the stream before materializing its base on an OPEN miss or a
        CREATE collision. The upper base then owns all stream visibility. */
     if (Lower) {
-      HANDLE Existing = OpenUnderlying(Lower, FALSE, SYNCHRONIZE, FILE_OPEN_REPARSE_POINT);
+      HANDLE Existing = OpenUnderlying(Lower, View.IsDirectory, SYNCHRONIZE,
+                                       FILE_OPEN_REPARSE_POINT);
       DWORD Error = Existing == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
       if (Existing != INVALID_HANDLE_VALUE)
         CloseHandle(Existing);
@@ -2340,16 +2441,18 @@ static NTSTATUS OpenNamedStream(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PCWSTR Suffix,
     goto done;
   }
   Desc->IsStream = TRUE;
+  Desc->StreamOnDirectory = View.IsDirectory;
   Desc->GrantedAccess = Access;
   if (Create) {
-    DWORD Flags = FILE_FLAG_OPEN_REPARSE_POINT;
+    DWORD Flags = FILE_FLAG_OPEN_REPARSE_POINT |
+        (View.IsDirectory ? FILE_FLAG_BACKUP_SEMANTICS : 0);
     if (!(Access & SYNCHRONIZE))
       Flags |= FILE_FLAG_OVERLAPPED;
     if (Options & FILE_WRITE_THROUGH)
       Flags |= FILE_FLAG_WRITE_THROUGH;
     H = CreateFileW(Desc->UpperPath, Access, OVL_SHARE, NULL, CREATE_NEW, Flags, NULL);
   } else
-    H = OpenUnderlying(View.IsUpper ? Desc->UpperPath : Desc->LowerPath, FALSE, Access,
+    H = OpenUnderlying(View.IsUpper ? Desc->UpperPath : Desc->LowerPath, View.IsDirectory, Access,
                        Options | FILE_OPEN_REPARSE_POINT);
   if (H == INVALID_HANDLE_VALUE) {
     R = W32Err(GetLastError());
@@ -2363,8 +2466,11 @@ static NTSTATUS OpenNamedStream(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PCWSTR Suffix,
     if (!SetFileInformationByHandle(H, FileAllocationInfo, &Alloc, sizeof Alloc))
       R = W32Err(GetLastError());
   }
-  if (NT_SUCCESS(R))
+  if (NT_SUCCESS(R)) {
     R = GetFileInfoFromHandle(H, Info);
+    if (NT_SUCCESS(R))
+      Info->FileAttributes &= ~FILE_ATTRIBUTE_DIRECTORY;
+  }
   if (!NT_SUCCESS(R)) {
     CloseHandle(H);
     if (Create)
@@ -3122,7 +3228,8 @@ static NTSTATUS OvlGetStreamInfo(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   (void)Fs;
   OVL_DESC *Desc = FileContext;
   *Transferred = 0;
-  if (Desc->IsDirectory || Desc->IsLink) {
+  BOOLEAN OnDirectory = Desc->IsDirectory || Desc->StreamOnDirectory;
+  if (Desc->IsLink || (OnDirectory && !Desc->UpperExists && !g_LowerHasStreams)) {
     FspFileSystemAddStreamInfo(NULL, Buffer, Length, Transferred);
     return STATUS_SUCCESS;
   }
@@ -3149,7 +3256,7 @@ static NTSTATUS OvlGetStreamInfo(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
       return STATUS_NO_MEMORY;
     memcpy(Base, Path, Count * sizeof(WCHAR));
     Base[Count] = L'\0';
-    H = OpenUnderlying(Base, FALSE, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+    H = OpenUnderlying(Base, OnDirectory, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                         FILE_OPEN_REPARSE_POINT);
     DWORD Error = H == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
     free(Base);
@@ -3164,6 +3271,10 @@ static NTSTATUS OvlGetStreamInfo(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   if (!NT_SUCCESS(R))
     return R;
 
+  if (!List) {
+    FspFileSystemAddStreamInfo(NULL, Buffer, Length, Transferred);
+    return STATUS_SUCCESS;
+  }
   const DWORD Header = FIELD_OFFSET(FILE_STREAM_INFO, StreamName);
   for (DWORD Offset = 0;;) {
     if (Capacity - Offset < Header) {
@@ -3180,7 +3291,8 @@ static NTSTATUS OvlGetStreamInfo(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     }
     const SIZE_T Decoration = ARRAYSIZE(L"::$DATA") - 1;
     SIZE_T Chars = NameSize / sizeof(WCHAR);
-    if (Chars >= Decoration && Info->StreamName[0] == L':' &&
+    if (Chars >= Decoration && (!OnDirectory || Chars > Decoration) &&
+        Info->StreamName[0] == L':' &&
         !_wcsnicmp(Info->StreamName + Chars - 6, L":$DATA", 6)) {
       if (!AddStreamRecord(Buffer, Length, Transferred, Info->StreamName + 1,
                            Chars - Decoration, Info->StreamSize.QuadPart,
@@ -3201,7 +3313,11 @@ static NTSTATUS OvlGetStreamInfo(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
 static NTSTATUS OvlGetFileInfo(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
                                FSP_FSCTL_FILE_INFO *FileInfo) {
   (void)Fs;
-  return GetFileInfoFromHandle(((OVL_DESC *)FileContext)->Handle, FileInfo);
+  OVL_DESC *Desc = FileContext;
+  NTSTATUS R = GetFileInfoFromHandle(Desc->Handle, FileInfo);
+  if (NT_SUCCESS(R) && Desc->IsStream)
+    FileInfo->FileAttributes &= ~FILE_ATTRIBUTE_DIRECTORY;
+  return R;
 }
 
 /* 设置文件基本属性 (时间戳、文件属性) */

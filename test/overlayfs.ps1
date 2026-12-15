@@ -371,6 +371,41 @@ function Test-CopyStageRecovered([string] $Upper, [string] $Label) {
 }
 
 
+function Invoke-DirectoryStreamProbe([string] $Probe, [string] $Mode, [string] $Path,
+                                     [string] $Name, [string] $Value = '-') {
+    & $Probe '--directory-stream' $Mode $Path $Name $Value
+    if ($LASTEXITCODE -ne 0) { throw "Directory stream $Mode $Name failed: $LASTEXITCODE" }
+}
+
+function Test-MountedDirectoryStreams([string] $Mount, [string] $Lower, [string] $Upper,
+                                       [string] $Probe, [string] $Label, [string] $Phase) {
+    $dir = Join-Path $Mount 'directory-ads'
+    $moved = Join-Path $Mount 'directory-ads-moved'
+    if ($Phase -eq 'write') {
+        if ($Label -eq 'ntfs-ntfs') {
+            Invoke-DirectoryStreamProbe $Probe check $dir Preserved 'lower directory stream'
+            if ([IO.Directory]::Exists((Join-Path $Upper 'directory-ads'))) {
+                throw 'Reading a directory stream caused copy-up'
+            }
+        }
+        Invoke-DirectoryStreamProbe $Probe set $dir Added 'upper directory stream'
+        Invoke-DirectoryStreamProbe $Probe set $dir Temporary 'temp'
+        Invoke-DirectoryStreamProbe $Probe delete $dir Temporary
+        if ($Label -eq 'ntfs-ntfs') {
+            Invoke-DirectoryStreamProbe $Probe check $dir Preserved 'lower directory stream'
+        }
+        [IO.Directory]::Move($dir, $moved)
+    }
+    Invoke-DirectoryStreamProbe $Probe check $moved Added 'upper directory stream'
+    Assert-Content $Mount 'directory-ads-moved\seed.txt' 'directory seed'
+    Assert-Content $Lower 'directory-ads\seed.txt' 'directory seed'
+    if ([IO.Directory]::Exists($dir)) { throw 'Renamed directory exposed its old lower path' }
+    if ($Label -eq 'ntfs-ntfs') {
+        Invoke-DirectoryStreamProbe $Probe check $moved Preserved 'lower directory stream'
+    }
+    Write-Host "PASS mounted directory ADS / $Label / $Phase"
+}
+
 function Test-MountedStreams([string] $Mount, [string] $Lower, [string] $Upper,
                               [string] $Label, [string] $Phase) {
     $name = 'ads-live.txt'

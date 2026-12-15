@@ -1357,7 +1357,67 @@ static int TestGuidIdentity(PCWSTR Path) {
   return DeleteFileW(Path) ? 0 : 127;
 }
 
+static int DirectoryStreamProbe(PCWSTR Mode, PCWSTR Directory, PCWSTR Stream,
+                                PCWSTR Expected) {
+  PWSTR Path = StrCat3(Directory, L":", Stream);
+  if (!Path)
+    return 131;
+  BOOL Set = !wcscmp(Mode, L"set"), Remove = !wcscmp(Mode, L"delete");
+  SIZE_T Length = wcslen(Expected) * sizeof(WCHAR);
+  DWORD Count = 0;
+  BOOL Ok;
+  if (Remove)
+    Ok = DeleteFileW(Path);
+  else {
+    HANDLE H = CreateFileW(Path, Set ? GENERIC_WRITE : GENERIC_READ, OVL_SHARE,
+                            NULL, Set ? CREATE_ALWAYS : OPEN_EXISTING, 0, NULL);
+    if (H == INVALID_HANDLE_VALUE) {
+      fprintf(stderr, "Directory stream open failed: %ls %ls, error=%lu\n",
+              Mode, Stream, GetLastError());
+      free(Path);
+      return 132;
+    }
+    BYTE Data[1024];
+    Ok = Set ? WriteFile(H, Expected, (DWORD)Length, &Count, NULL) && Count == Length
+             : ReadFile(H, Data, sizeof Data, &Count, NULL) && Count == Length &&
+                 !memcmp(Data, Expected, Length);
+    CloseHandle(H);
+  }
+  free(Path);
+  if (!Ok) {
+    fprintf(stderr, "Directory stream operation failed: %ls %ls, error=%lu\n",
+            Mode, Stream, GetLastError());
+    return 133;
+  }
+  if (Set)
+    return 0;
+  PWSTR Wanted = StrCat3(L":", Stream, L":$DATA");
+  if (!Wanted)
+    return 134;
+  WIN32_FIND_STREAM_DATA Entry;
+  HANDLE Find = FindFirstStreamW(Directory, FindStreamInfoStandard, &Entry, 0);
+  DWORD Error = Find == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+  BOOL Listed = FALSE;
+  if (Find != INVALID_HANDLE_VALUE) {
+    do {
+      if (!_wcsicmp(Entry.cStreamName, Wanted))
+        Listed = TRUE;
+    } while (FindNextStreamW(Find, &Entry));
+    Error = GetLastError();
+    FindClose(Find);
+  }
+  free(Wanted);
+  if (Error != ERROR_HANDLE_EOF || Listed == Remove) {
+    fprintf(stderr, "Directory stream list failed: %ls %ls, found=%d error=%lu\n",
+            Mode, Stream, Listed, Error);
+    return 135;
+  }
+  return 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 6 && !wcscmp(argv[1], L"--directory-stream"))
+    return DirectoryStreamProbe(argv[2], argv[3], argv[4], argv[5]);
   if (argc == 3 && !wcscmp(argv[1], L"--guid-identity"))
     return TestGuidIdentity(argv[2]);
   if (argc >= 2 && !wcscmp(argv[1], L"--link-control"))

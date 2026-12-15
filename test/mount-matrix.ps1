@@ -124,6 +124,11 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 if ($LASTEXITCODE -ne 0) { throw "Injected named lookup failed its checks: $LASTEXITCODE" }
                 Assert-Content $mount 'lookup-check\shared.txt' 'upper data'
                 Write-Host "PASS named lookup falls back only on missing paths / $Label"
+                [IO.File]::WriteAllText((Join-Path $Upper 'rename-lookup-src.txt'), 'source content')
+                & $copyProbe $Lower $Upper 'rename-lookup'
+                if ($LASTEXITCODE -ne 0) { throw "Rename destination lookup failed its checks: $LASTEXITCODE" }
+                Assert-Content $mount 'rename-lookup-dst.txt' 'source content'
+                Write-Host "PASS rename stops on destination lookup errors / $Label"
             }
             if ($phase -eq 'remount') { Test-CopyStageRecovered $Upper $Label }
             if ($phase -in @('write', 'remount')) {

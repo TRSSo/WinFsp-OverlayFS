@@ -84,6 +84,7 @@ typedef struct _OVL_DESC {
   BOOLEAN IsLink;
   BOOLEAN IsStream;
   BOOLEAN StreamOnDirectory;
+  BOOLEAN WriteThrough;
   UINT8 PosixDisposition;
   UINT32 GrantedAccess;
   HANDLE PosixDeleteHandle;
@@ -2713,6 +2714,7 @@ static NTSTATUS OpenNamedStream(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PCWSTR Suffix,
   }
   Desc->IsStream = TRUE;
   Desc->StreamOnDirectory = View.IsDirectory;
+  Desc->WriteThrough = !!(Options & FILE_WRITE_THROUGH);
   Desc->GrantedAccess = Access;
   if (Create) {
     DWORD Flags = FILE_FLAG_OPEN_REPARSE_POINT |
@@ -3112,6 +3114,7 @@ Opened:
     FreeDesc(d);
     return STATUS_IO_REPARSE_TAG_NOT_HANDLED;
   }
+  d->WriteThrough = !!(CreateOptions & FILE_WRITE_THROUGH);
   d->GrantedAccess = GrantedAccess;
   /* FILE_NAME_NORMALIZED can follow the link; keep the link name. */
   if (d->IsLink) {
@@ -3152,7 +3155,8 @@ static NTSTATUS OvlOverwriteEx(FSP_FILE_SYSTEM *Fs, PVOID Context, UINT32 Attr,
   LARGE_INTEGER Size;
   Size.QuadPart = (LONGLONG)Allocation;
   ULONG Access = Desc->GrantedAccess | (Replace ? DELETE : FILE_WRITE_DATA);
-  ULONG Options = FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT;
+  ULONG Options = FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT |
+      (Desc->WriteThrough ? FILE_WRITE_THROUGH : 0);
   if (Access & SYNCHRONIZE)
     Options |= FILE_SYNCHRONOUS_IO_NONALERT;
   HANDLE H;
@@ -4631,7 +4635,7 @@ int wmain(int argc, wchar_t **argv) {
   }
 
   if (!LoadEaFunctions()) {
-    fprintf(stderr, "Unable to load native EA operations\n");
+    fprintf(stderr, "Unable to load native file operations\n");
     return 1;
   }
 

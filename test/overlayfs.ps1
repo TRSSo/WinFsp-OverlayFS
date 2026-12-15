@@ -222,7 +222,14 @@ function Test-OverlayState([string] $Mount, [string] $Upper, [string] $Lower, [s
     $added = Join-Path $Mount 'upper-only.txt'
     if ($phase -ne 'remount') { Assert-Pristine $mount }
     if ($phase -eq 'write') {
-        [IO.File]::WriteAllText($visible, 'changed')
+        # Test copy-up followed by a data edit, not native CREATE_ALWAYS,
+        # which is allowed to replace metadata on the backing filesystem.
+        $file = [IO.File]::Open($visible, [IO.FileMode]::Open, [IO.FileAccess]::Write)
+        try {
+            $bytes = [Text.Encoding]::UTF8.GetBytes('changed')
+            $file.SetLength(0)
+            $file.Write($bytes, 0, $bytes.Length)
+        } finally { $file.Dispose() }
         [IO.File]::Delete($deleted)
         [IO.File]::WriteAllText($added, 'new')
     }

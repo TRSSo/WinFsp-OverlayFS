@@ -882,7 +882,8 @@ static int TestOverwriteAllocation(BOOL RealLimit) {
             (ULONG)R, Info.FileSize, Info.AllocationSize);
     return 68;
   }
-  R = OvlOverwrite(NULL, &Desc, FILE_ATTRIBUTE_NORMAL, TRUE, 0, &Info);
+  /* Native supersede cannot omit an existing hidden/system attribute. */
+  R = OvlOverwrite(NULL, &Desc, FILE_ATTRIBUTE_HIDDEN, TRUE, 0, &Info);
   if (!NT_SUCCESS(R) ||
       (Info.FileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE)) != FILE_ATTRIBUTE_ARCHIVE) {
     fprintf(stderr, "Backing supersede failed: status=0x%08lX attributes=0x%lx\n",

@@ -1100,7 +1100,58 @@ static int TestCreateRollback(BOOL Directory) {
   return 0;
 }
 
+static int LinkControl(int argc, wchar_t **argv) {
+  HANDLE Token;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &Token))
+    return 100;
+  TOKEN_PRIVILEGES Privileges = {0};
+  Privileges.PrivilegeCount = 1;
+  Privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+  if (!LookupPrivilegeValueW(NULL, L"SeCreateSymbolicLinkPrivilege", &Privileges.Privileges[0].Luid)) {
+    CloseHandle(Token);
+    return 101;
+  }
+  BOOL Ok = AdjustTokenPrivileges(Token, FALSE, &Privileges, 0, NULL, NULL);
+  DWORD Error = GetLastError();
+  CloseHandle(Token);
+  if (!Ok || Error != ERROR_SUCCESS) {
+    fprintf(stderr, "Cannot enable test symlink privilege: %lu\n", Error);
+    return 102;
+  }
+  if (argc == 6 && !wcscmp(argv[2], L"create")) {
+    DWORD Flags = !wcscmp(argv[5], L"dir") ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0;
+    Ok = CreateSymbolicLinkW(argv[3], argv[4], Flags);
+  } else if (argc == 4 && !wcscmp(argv[2], L"clear")) {
+    HANDLE H = CreateFileW(argv[3], FILE_WRITE_ATTRIBUTES, OVL_SHARE, NULL, OPEN_EXISTING,
+                            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (H == INVALID_HANDLE_VALUE) {
+      fprintf(stderr, "Open link object failed: %lu\n", GetLastError());
+      return 103;
+    }
+    REPARSE_DATA_BUFFER Data = {0};
+    Data.ReparseTag = IO_REPARSE_TAG_SYMLINK;
+    DWORD Bytes;
+    Ok = DeviceIoControl(H, FSCTL_DELETE_REPARSE_POINT, &Data, REPARSE_DATA_BUFFER_HEADER_SIZE,
+                         NULL, 0, &Bytes, NULL);
+    Error = GetLastError();
+    CloseHandle(H);
+    SetLastError(Error);
+  } else
+    return 104;
+  if (!Ok) {
+    Error = GetLastError();
+    fprintf(stderr, "Link operation failed: %lu\n", Error);
+    if (Error == ERROR_REPARSE_TAG_INVALID || Error == ERROR_REPARSE_TAG_MISMATCH ||
+        Error == ERROR_CANT_ACCESS_FILE || Error == ERROR_NOT_SUPPORTED)
+      return 106;
+    return 105;
+  }
+  return 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc >= 2 && !wcscmp(argv[1], L"--link-control"))
+    return LinkControl(argc, argv);
   if (argc != 7 && argc != 5 && argc != 4 && argc != 3)
     return 2;
   g_LowerRoot = NormalizeRootDir(argv[1]);

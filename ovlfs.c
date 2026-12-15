@@ -87,6 +87,7 @@ typedef struct _OVL_DESC {
   UINT8 PosixDisposition;
   UINT32 GrantedAccess;
   HANDLE PosixDeleteHandle;
+  HANDLE PendingRenameDirectory;
   LONG DirectoryEpoch;
 } OVL_DESC;
 
@@ -203,6 +204,8 @@ static VOID ClearPosixDisposition(OVL_DESC *Desc) {
 /* 释放文件描述符及其关联的资源 */
 static VOID FreeDesc(OVL_DESC *Desc) {
   ClearPosixDisposition(Desc);
+  if (Desc->PendingRenameDirectory)
+    CloseHandle(Desc->PendingRenameDirectory);
   if (Desc->Handle != INVALID_HANDLE_VALUE)
     CloseHandle(Desc->Handle);
   FspFileSystemDeleteDirectoryBuffer(&Desc->DirBuffer);
@@ -4161,6 +4164,18 @@ static NTSTATUS RenameUpperPosix(HANDLE Source, PCWSTR To, ULONG Flags) {
   return R;
 }
 
+static NTSTATUS CompareDirectoryHandles(HANDLE Expected, HANDLE Current) {
+  BY_HANDLE_FILE_INFORMATION Before, Now;
+  NTSTATUS R = STATUS_SUCCESS;
+  if (!GetFileInformationByHandle(Expected, &Before) || !GetFileInformationByHandle(Current, &Now))
+    R = W32Err(GetLastError());
+  else if (!(Before.nFileIndexHigh || Before.nFileIndexLow) ||
+           Before.dwVolumeSerialNumber != Now.dwVolumeSerialNumber ||
+           Before.nFileIndexHigh != Now.nFileIndexHigh || Before.nFileIndexLow != Now.nFileIndexLow)
+    R = STATUS_FILE_DELETED;
+  return R;
+}
+
 static NTSTATUS CheckUpperDirectoryIdentity(const OVL_DESC *Desc) {
   HANDLE Current = OpenUnderlying(Desc->UpperPath, TRUE, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                                    FILE_OPEN_REPARSE_POINT);
@@ -4168,16 +4183,46 @@ static NTSTATUS CheckUpperDirectoryIdentity(const OVL_DESC *Desc) {
     DWORD Error = GetLastError();
     return MissingPath(Error) ? STATUS_FILE_DELETED : W32Err(Error);
   }
-  BY_HANDLE_FILE_INFORMATION Before, Now;
-  NTSTATUS R = STATUS_SUCCESS;
-  if (!GetFileInformationByHandle(Desc->Handle, &Before) || !GetFileInformationByHandle(Current, &Now))
-    R = W32Err(GetLastError());
-  else if (!(Before.nFileIndexHigh || Before.nFileIndexLow) ||
-           Before.dwVolumeSerialNumber != Now.dwVolumeSerialNumber ||
-           Before.nFileIndexHigh != Now.nFileIndexHigh || Before.nFileIndexLow != Now.nFileIndexLow)
-    R = STATUS_FILE_DELETED;
+  NTSTATUS R = CompareDirectoryHandles(Desc->Handle, Current);
   CloseHandle(Current);
   return R;
+}
+
+static NTSTATUS BindRenameDirectory(OVL_DESC *Desc) {
+  if (!Desc->PendingRenameDirectory) {
+    if (!Desc->LowerPath)
+      return STATUS_OBJECT_NAME_NOT_FOUND;
+    NTSTATUS R = EnsureUpperParents(Desc->RelName);
+    if (NT_SUCCESS(R))
+      R = CopyUpPath(Desc->LowerPath, Desc->UpperPath);
+    if (!NT_SUCCESS(R))
+      return R;
+  }
+  HANDLE H = OpenUnderlying(Desc->UpperPath, TRUE, Desc->GrantedAccess, FILE_OPEN_REPARSE_POINT);
+  if (H == INVALID_HANDLE_VALUE) {
+    NTSTATUS R = W32Err(GetLastError());
+    /* Keep a witness to a published copy if the requested open was denied. */
+    if (!Desc->PendingRenameDirectory) {
+      HANDLE Witness = OpenUnderlying(Desc->UpperPath, TRUE, FILE_READ_ATTRIBUTES,
+                                      FILE_OPEN_REPARSE_POINT);
+      if (Witness != INVALID_HANDLE_VALUE)
+        Desc->PendingRenameDirectory = Witness;
+    }
+    return R;
+  }
+  if (Desc->PendingRenameDirectory) {
+    NTSTATUS R = CompareDirectoryHandles(Desc->PendingRenameDirectory, H);
+    if (!NT_SUCCESS(R)) {
+      CloseHandle(H);
+      return R;
+    }
+    CloseHandle(Desc->PendingRenameDirectory);
+    Desc->PendingRenameDirectory = NULL;
+  }
+  CloseHandle(Desc->Handle);
+  Desc->Handle = H;
+  Desc->UpperExists = TRUE;
+  return STATUS_SUCCESS;
 }
 
 /* 重命名文件或目录 (处理跨层移动及 whiteout 更新) */
@@ -4235,8 +4280,7 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   if (!NT_SUCCESS(R))
     return R;
   ULONG ExtendedFlags = CaseOnly || Link ? 0 : NativeRenameFlags(Fs, ReplaceIfExists);
-  BOOLEAN BindCopy = !Desc->IsDirectory || (ExtendedFlags & 2u);
-  if (!Link && BindCopy && !Desc->UpperExists) {
+  if (!Link && !Desc->UpperExists && !Desc->PendingRenameDirectory) {
     /* Path-based copy-up must not adopt an upper entry the handle never opened. */
     DWORD Attr;
     R = QueryPathAttributes(Desc->UpperPath, &Attr);
@@ -4278,15 +4322,10 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
       (!Desc->UpperExists || (!CaseOnly && Desc->IsDirectory && HasLowerDirectory(&Source)))) {
     /* Bind a lower handle to its own copy so the final move and retries
        do not reopen a potentially different file at the old pathname. */
-    if (CaseOnly || (BindCopy && !Desc->UpperExists))
-      R = EnsureUpperWritable(Desc);
-    if (!CaseOnly && NT_SUCCESS(R) && (!Desc->UpperExists || Desc->IsDirectory)) {
-      /* The destination's prepared parents do not include the source's. */
-      if (!Desc->UpperExists)
-        R = EnsureUpperParents(Desc->RelName);
-      if (NT_SUCCESS(R))
-        R = EnsureUpperRecursive(Desc->RelName);
-    }
+    if (!Desc->UpperExists)
+      R = Desc->IsDirectory ? BindRenameDirectory(Desc) : EnsureUpperWritable(Desc);
+    if (!CaseOnly && NT_SUCCESS(R) && Desc->IsDirectory)
+      R = EnsureUpperRecursive(Desc->RelName);
     if (!NT_SUCCESS(R)) {
       free(NewLower);
       free(NewUpper);

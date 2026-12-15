@@ -312,6 +312,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-LegacyFileRenameIdentity $mount $Upper $copyProbe $Label $phase
                 Test-LegacyUpperDirectoryRename $mount $Upper $copyProbe $Label $phase
                 Test-LegacyMergedDirectoryRename $mount $Upper $Lower $copyProbe $Label $phase
+                Test-LegacyLowerDirectoryRename $mount $Upper $Lower $copyProbe $Label $phase
                 Test-LegacyLowerFileRename $mount $Upper $Lower $copyProbe $Label $phase
                 Test-PosixWhiteout $mount $Upper $Lower $copyProbe $Label $phase
                 Test-PosixBoundary $mount $Upper $copyProbe $Label $phase
@@ -403,6 +404,13 @@ try {
             $dir = Join-Path $seed "legacy-lower-rename-$Phase-$mode"
             $null = [IO.Directory]::CreateDirectory($dir)
             [IO.File]::WriteAllText((Join-Path $dir 'source'), 'l')
+        }
+    }
+    foreach ($phase in @('write', 'remount')) {
+        foreach ($kind in @('file', 'directory')) {
+            $dir = Join-Path $seed "legacy-lower-dir-$Phase-$kind-left\source\nested"
+            $null = [IO.Directory]::CreateDirectory($dir)
+            [IO.File]::WriteAllText((Join-Path $dir 'child'), 'l')
         }
     }
     New-PosixSeed $seed

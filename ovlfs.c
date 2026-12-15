@@ -919,6 +919,12 @@ static NTSTATUS CopyFileRaw(PCWSTR Src, DWORD SrcAttr, PCWSTR Dst) {
       0, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, 0);
   if (Sh == INVALID_HANDLE_VALUE)
     return W32Err(GetLastError());
+  FILETIME C, A, W;
+  if (!GetFileTime(Sh, &C, &A, &W)) {
+    R = W32Err(GetLastError());
+    CloseHandle(Sh);
+    return R;
+  }
   SECURITY_DESCRIPTOR Sd;
   PVOID Backing;
   R = GetCopySecurity(Src, &Sd, &Backing);
@@ -966,12 +972,9 @@ static NTSTATUS CopyFileRaw(PCWSTR Src, DWORD SrcAttr, PCWSTR Dst) {
   free(Buf);
   if (NT_SUCCESS(R)) {
     FILE_BASIC_INFO Info = {0};
-    FILETIME C, A2, W2;
-    if (GetFileTime(Sh, &C, &A2, &W2)) {
-      Info.CreationTime.QuadPart = ((UINT64)C.dwHighDateTime << 32) | C.dwLowDateTime;
-      Info.LastAccessTime.QuadPart = ((UINT64)A2.dwHighDateTime << 32) | A2.dwLowDateTime;
-      Info.LastWriteTime.QuadPart = ((UINT64)W2.dwHighDateTime << 32) | W2.dwLowDateTime;
-    }
+    Info.CreationTime.QuadPart = ((UINT64)C.dwHighDateTime << 32) | C.dwLowDateTime;
+    Info.LastAccessTime.QuadPart = ((UINT64)A.dwHighDateTime << 32) | A.dwLowDateTime;
+    Info.LastWriteTime.QuadPart = ((UINT64)W.dwHighDateTime << 32) | W.dwLowDateTime;
     Info.FileAttributes = SrcAttr & (FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN |
         FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_ATTRIBUTE_OFFLINE);
     if (!Info.FileAttributes)

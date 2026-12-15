@@ -1,5 +1,6 @@
 /* Test-only barriers and injected backing I/O failures. */
 #include <windows.h>
+#include <wchar.h>
 
 static HANDLE Ready, Resume;
 static LONG Writes;
@@ -148,7 +149,9 @@ int wmain(int argc, wchar_t **argv) {
       !QueryPersistentAcls(g_LowerRoot, &g_LowerHasAcls))
     return 3;
   if (argc == 3 || argc == 5) {
+    InitializeCriticalSection(&g_CopyUpCs);
     int Result = argc == 3 ? TestRenameHandle() : TestRenameRollback(argv[3], argv[4]);
+    DeleteCriticalSection(&g_CopyUpCs);
     free(g_LowerRoot);
     free(g_UpperRoot);
     return Result;

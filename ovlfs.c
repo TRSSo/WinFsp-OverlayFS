@@ -86,6 +86,7 @@ typedef struct _OVL_DESC {
   BOOLEAN StreamOnDirectory;
   BOOLEAN WriteThrough;
   UINT8 PosixDisposition;
+  BOOLEAN IgnoreReadonlyDelete;
   UINT32 GrantedAccess;
   HANDLE PosixDeleteHandle;
   HANDLE PendingRenameDirectory;
@@ -2303,7 +2304,8 @@ static NTSTATUS CheckLegacyDelete(OVL_DESC *View) {
   if (!GetFileInformationByHandleEx(View->Handle, FileAttributeTagInfo, &Info, sizeof Info))
     return W32Err(GetLastError());
   View->IsLink = !!(Info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
-  return (Info.FileAttributes & FILE_ATTRIBUTE_READONLY) ? STATUS_CANNOT_DELETE : STATUS_SUCCESS;
+  return (Info.FileAttributes & FILE_ATTRIBUTE_READONLY) && !View->IgnoreReadonlyDelete ?
+      STATUS_CANNOT_DELETE : STATUS_SUCCESS;
 }
 
 static NTSTATUS OvlCanDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName) {
@@ -2391,6 +2393,7 @@ static NTSTATUS OvlSetDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR File
                              BOOLEAN DeleteFile) {
   OVL_DESC *Desc = FileContext;
   if (!DeleteFile) {
+    Desc->IgnoreReadonlyDelete = FALSE;
     ClearPosixDisposition(Desc);
     return STATUS_SUCCESS;
   }
@@ -2400,8 +2403,14 @@ static NTSTATUS OvlSetDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR File
   ULONG Flags = Request && Request->Kind == FspFsctlTransactSetInformationKind &&
       Request->Req.SetInformation.FileInformationClass == 64 /* FileDispositionInformationEx */ ?
       Request->Req.SetInformation.Info.DispositionEx.Flags : 0;
-  if (!(Flags & 2)) /* FILE_DISPOSITION_POSIX_SEMANTICS */
-    return OvlCanDelete(Fs, FileContext, FileName);
+  if (!(Flags & 2)) { /* FILE_DISPOSITION_POSIX_SEMANTICS */
+    BOOLEAN Previous = Desc->IgnoreReadonlyDelete;
+    Desc->IgnoreReadonlyDelete = !!(Flags & 0x10);
+    NTSTATUS R = OvlCanDelete(Fs, FileContext, FileName);
+    if (!NT_SUCCESS(R))
+      Desc->IgnoreReadonlyDelete = Previous;
+    return R;
+  }
 
   if (Desc->IsStream)
     return STATUS_NOT_SUPPORTED;
@@ -3477,11 +3486,14 @@ static VOID DeleteEntry(const OVL_DESC *Desc) {
   if (Desc->IsDirectory) {
     Deleted = Desc->IsLink ? RemoveDirectoryW(Desc->UpperPath) :
                             DeleteUpperDirectory(Desc->UpperPath);
-  } else {
-    /* Use the upper handle, which was opened without following reparse points. */
-    FILE_DISPOSITION_INFO Disposition = {TRUE};
-    Deleted = SetFileInformationByHandle(Desc->Handle, FileDispositionInfo,
+  } else if (Desc->IgnoreReadonlyDelete) {
+    ULONG Disposition = 0x11; /* DELETE | IGNORE_READONLY, not POSIX */
+    Deleted = SetFileInformationByHandle(Desc->Handle, FileDispositionInfoEx,
                                          &Disposition, sizeof Disposition);
+  } else {
+    /* DeleteFileW performs native name cleanup even while a mapping retains
+       the backing data handle. Never modify the target's attributes. */
+    Deleted = DeleteFileW(Desc->UpperPath);
   }
   FinishWhiteout(Marker, Deleted ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL);
 }

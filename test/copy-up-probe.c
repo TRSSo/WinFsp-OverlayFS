@@ -70,7 +70,6 @@ static BOOL WINAPI TestGetFileInformation(HANDLE Handle, LPBY_HANDLE_FILE_INFORM
 }
 
 static BOOL FailLinkPublication;
-static HANDLE BlockedDeleteHandle;
 static PCWSTR BlockedMarker, BlockedDelete, ExpectedDeleteMarker;
 static BOOL SawDeleteMarker, KeepStagedMarkers;
 
@@ -96,11 +95,6 @@ static BOOL WINAPI TestSetFileInfo(HANDLE File, FILE_INFO_BY_HANDLE_CLASS Class,
   }
   if (Class == FileBasicInfo && File == FailedBasicInfoHandle) {
     SetLastError(ERROR_WRITE_FAULT);
-    return FALSE;
-  }
-  if (Class == FileDispositionInfo && BlockedDeleteHandle && File == BlockedDeleteHandle) {
-    SawDeleteMarker = GetFileAttributesW(ExpectedDeleteMarker) != INVALID_FILE_ATTRIBUTES;
-    SetLastError(ERROR_SHARING_VIOLATION);
     return FALSE;
   }
   return SetFileInformationByHandle(File, Class, Info, Size);
@@ -672,7 +666,6 @@ static int TestDeletePublication(BOOL Directory, BOOL Link) {
   }
 
   BlockedDelete = Desc.UpperPath;
-  BlockedDeleteHandle = Desc.Handle;
   ExpectedDeleteMarker = Marker;
   for (int Existing = 0; Existing <= 1; ++Existing) {
     if (Existing && !NT_SUCCESS(MakeWhiteout(Name)))
@@ -688,7 +681,6 @@ static int TestDeletePublication(BOOL Directory, BOOL Link) {
     }
   }
   BlockedDelete = NULL;
-  BlockedDeleteHandle = NULL;
   ExpectedDeleteMarker = NULL;
   if (!DeleteFileW(Marker))
     return 46;

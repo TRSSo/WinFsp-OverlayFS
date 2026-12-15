@@ -2184,7 +2184,59 @@ End:
   return Step ? 182 : 0;
 }
 
+
+#include "posix-rename.h"
+
+static int TestPosixMountedRename(PCWSTR Src, PCWSTR Dst, BOOL LowerTarget) {
+  HANDLE Source = INVALID_HANDLE_VALUE, Old = INVALID_HANDLE_VALUE;
+  DWORD ReadWrite = GENERIC_READ | GENERIC_WRITE;
+  PCWSTR Leaf = wcsrchr(Dst, L'\\');
+  CHAR Before = LowerTarget ? 'l' : 't';
+  NTSTATUS R = STATUS_UNSUCCESSFUL;
+  int Step = 1;
+  if (!Leaf)
+    goto End;
+  Old = OpenPosixProbeFile(Dst, LowerTarget ? GENERIC_READ : ReadWrite, OPEN_EXISTING);
+  Source = OpenPosixProbeFile(Src, ReadWrite | DELETE, OPEN_EXISTING);
+  if (!ReadPosixProbeByte(Old, Before) || !ReadPosixProbeByte(Source, 'a'))
+    goto End;
+
+  Step = 2;
+  R = ProbePosixReplace(Source, Leaf + 1);
+  if (!NT_SUCCESS(R) || !PosixPathIs(Src, 0) ||
+      !PosixPathIs(Dst, 'a') || !ReadPosixProbeByte(Old, Before))
+    goto End;
+
+  Step = 3;
+  if (SetFilePointer(Source, 0, NULL, FILE_BEGIN) != 0 ||
+      !WritePosixProbeByte(Source, 'b') || !PosixPathIs(Dst, 'b') ||
+      !ReadPosixProbeByte(Old, Before))
+    goto End;
+  if (!LowerTarget && (SetFilePointer(Old, 0, NULL, FILE_BEGIN) != 0 ||
+      !WritePosixProbeByte(Old, 'x') || !ReadPosixProbeByte(Old, 'x') ||
+      !ReadPosixProbeByte(Source, 'b') || !PosixPathIs(Dst, 'b')))
+    goto End;
+
+  Step = 4;
+  CloseHandle(Old);
+  Old = INVALID_HANDLE_VALUE;
+  CloseHandle(Source);
+  Source = INVALID_HANDLE_VALUE;
+  if (PosixPathIs(Dst, 'b') && DeleteFileW(Dst) &&
+      PosixPathIs(Dst, 0) && PosixPathIs(Src, 0))
+    Step = 0;
+
+End:
+  if (Step) fprintf(stderr, "Mounted POSIX replace failed: %ls step=%d status=0x%08lX last=%lu\n",
+                    Dst, Step, (ULONG)R, GetLastError());
+  if (Source != INVALID_HANDLE_VALUE) CloseHandle(Source);
+  if (Old != INVALID_HANDLE_VALUE) CloseHandle(Old);
+  return Step ? 183 : 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 5 && !wcscmp(argv[1], L"--posix-mounted-rename"))
+    return TestPosixMountedRename(argv[3], argv[4], !wcscmp(argv[2], L"lower"));
   if (argc == 4 && !wcscmp(argv[1], L"--posix-mounted-unlink"))
     return TestPosixMountedUnlink(argv[3], !wcscmp(argv[2], L"lower"));
   if (argc == 4 && !wcscmp(argv[1], L"--posix-boundary"))

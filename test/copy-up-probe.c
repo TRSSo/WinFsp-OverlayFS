@@ -254,6 +254,62 @@ static int TestDeleteScan(void) {
   return 0;
 }
 
+static int TestAllocationCleanup(BOOL ReadOnly, BOOL Nonempty) {
+  PWSTR Path = StrCat2(g_UpperRoot, L"\\allocation-cleanup-probe.bin");
+  if (!Path)
+    return 24;
+  const DWORD WriteAccess = FILE_WRITE_DATA | FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+  const DWORD ReadAccess = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+  HANDLE Writer = CreateFileW(Path, WriteAccess, OVL_SHARE, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (Writer == INVALID_HANDLE_VALUE)
+    return 25;
+  const char Payload[] = "keep the data";
+  const DWORD Length = Nonempty ? sizeof Payload : 0;
+  DWORD Count = 0;
+  /* Keep the native writer open through Cleanup to model a delayed Close. */
+  if (Nonempty && (!WriteFile(Writer, Payload, Length, &Count, NULL) || Count != Length))
+    return 26;
+  FILE_ALLOCATION_INFO Allocation;
+  Allocation.AllocationSize.QuadPart = 65536;
+  FILE_STANDARD_INFO Before, After;
+  if (!SetFileInformationByHandle(Writer, FileAllocationInfo, &Allocation, sizeof Allocation) ||
+      !GetFileInformationByHandleEx(Writer, FileStandardInfo, &Before, sizeof Before) ||
+      Before.AllocationSize.QuadPart != 65536 || Before.EndOfFile.QuadPart != Length)
+    return 27;
+  OVL_DESC Desc = {0};
+  Desc.UpperExists = TRUE;
+  Desc.GrantedAccess = ReadOnly ? ReadAccess : WriteAccess;
+  Desc.Handle = ReadOnly ? OpenUnderlying(Path, FALSE, ReadAccess, 0) : Writer;
+  if (Desc.Handle == INVALID_HANDLE_VALUE)
+    return 28;
+  OvlCleanup(NULL, &Desc, NULL, 0);
+  if (!GetFileInformationByHandleEx(Writer, FileStandardInfo, &After, sizeof After) ||
+      After.AllocationSize.QuadPart != Before.AllocationSize.QuadPart)
+    return 29;
+  OvlCleanup(NULL, &Desc, NULL, FspCleanupSetAllocationSize);
+  if (!GetFileInformationByHandleEx(Writer, FileStandardInfo, &After, sizeof After))
+    return 30;
+  if (After.EndOfFile.QuadPart != Length || After.AllocationSize.QuadPart < Length ||
+      (Nonempty ? After.AllocationSize.QuadPart >= 65536 : After.AllocationSize.QuadPart != 0)) {
+    fprintf(stderr, "Allocation survived last cleanup or data length changed: readonly=%d alloc=%lld eof=%lld\n",
+            ReadOnly, After.AllocationSize.QuadPart, After.EndOfFile.QuadPart);
+    return 31;
+  }
+  if (Nonempty) {
+    LARGE_INTEGER Zero = {0};
+    char Data[sizeof Payload];
+    if (!SetFilePointerEx(Writer, Zero, NULL, FILE_BEGIN) ||
+        !ReadFile(Writer, Data, Length, &Count, NULL) || Count != Length || memcmp(Data, Payload, Length))
+      return 32;
+  }
+  if (ReadOnly)
+    CloseHandle(Desc.Handle);
+  CloseHandle(Writer);
+  BOOL Removed = DeleteFileW(Path);
+  free(Path);
+  return Removed ? 0 : 33;
+}
+
 static int TestNamedLookup(void) {
   OVL_DESC Parent = {0};
   Parent.RelName = L"\\lookup-check";
@@ -299,9 +355,14 @@ int wmain(int argc, wchar_t **argv) {
       Result = TestDirectoryReadFailure(TRUE);
       if (!Result)
         Result = TestDirectoryReadFailure(FALSE);
+    } else if (!wcscmp(argv[3], L"allocation")) {
+      Result = TestAllocationCleanup(FALSE, FALSE);
+      if (!Result)
+        Result = TestAllocationCleanup(TRUE, TRUE);
+    } else if (!wcscmp(argv[3], L"lookup")) {
+      Result = TestNamedLookup();
     } else {
-      Result = !wcscmp(argv[3], L"delete") ? TestDeleteScan() :
-          !wcscmp(argv[3], L"lookup") ? TestNamedLookup() : 2;
+      Result = !wcscmp(argv[3], L"delete") ? TestDeleteScan() : 2;
     }
     free(g_LowerRoot);
     free(g_UpperRoot);

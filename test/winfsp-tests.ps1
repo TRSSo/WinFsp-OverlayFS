@@ -62,7 +62,8 @@ $failures = @()
 $expectedWarnings = @($cases | Where-Object { $known.ContainsKey($_) })
 $normal = @($cases | Where-Object { !$known.ContainsKey($_) })
 
-$batchDir = Join-Path $Mount 'winfsp-tests'
+# Do not reuse the directory group's work files on the drive remount.
+$batchDir = Join-Path $Mount "winfsp-tests-$Mode"
 [IO.Directory]::CreateDirectory($batchDir) | Out-Null
 $batchArgs = $testFlags + @($normal | ForEach-Object { "+$_" })
 $stdout = Join-Path $WorkDir 'batch.stdout.log'

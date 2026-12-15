@@ -1829,12 +1829,44 @@ static BOOLEAN RemoveEmptyUpperDirectory(PCWSTR DirPath) {
   return Ok && RemoveDirectoryW(DirPath);
 }
 
+/* WinFsp holds the file-node locks for last-handle cleanup. The backing
+   handle itself can outlive this callback until Close. */
+static VOID TrimUpperAllocation(OVL_DESC *Desc) {
+  if (!Desc->UpperExists || Desc->IsDirectory || Desc->IsLink)
+    return;
+  HANDLE H = Desc->Handle;
+  FILE_STANDARD_INFO Info;
+  if (!GetFileInformationByHandleEx(H, FileStandardInfo, &Info, sizeof Info) ||
+      Info.DeletePending || Info.AllocationSize.QuadPart <= Info.EndOfFile.QuadPart)
+    return;
+  if (!(Desc->GrantedAccess & FILE_WRITE_DATA)) {
+    /* Reopen the same object, not its pathname. The backing ACL still applies. */
+    H = ReOpenFile(H, FILE_WRITE_DATA | FILE_READ_ATTRIBUTES, OVL_SHARE,
+                   FILE_FLAG_OVERLAPPED);
+    if (H == INVALID_HANDLE_VALUE)
+      return;
+    if (!GetFileInformationByHandleEx(H, FileStandardInfo, &Info, sizeof Info)) {
+      CloseHandle(H);
+      return;
+    }
+  }
+  if (!Info.DeletePending && Info.AllocationSize.QuadPart > Info.EndOfFile.QuadPart) {
+    FILE_ALLOCATION_INFO Allocation = {Info.EndOfFile};
+    SetFileInformationByHandle(H, FileAllocationInfo, &Allocation, sizeof Allocation);
+  }
+  if (H != Desc->Handle)
+    CloseHandle(H);
+}
+
 /* 清理文件上下文 (处理删除操作、whiteout 创建及底层 NTFS 维护) */
 static VOID OvlCleanup(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName,
                        ULONG Flags) {
   OVL_DESC *Desc = FileContext;
-  if (!(Flags & FspCleanupDelete))
+  if (!(Flags & FspCleanupDelete)) {
+    if (Flags & FspCleanupSetAllocationSize)
+      TrimUpperAllocation(Desc);
     return; /* 时间/归档位等由底层 NTFS 自行维护 */
+  }
 
   if (Desc->IsLink) {
     if (Desc->UpperExists &&

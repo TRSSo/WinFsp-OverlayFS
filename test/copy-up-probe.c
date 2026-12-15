@@ -153,9 +153,15 @@ static BOOL WINAPI TestFindNextFile(HANDLE Find, LPWIN32_FIND_DATAW Data) {
   return FindNextFileW(Find, Data);
 }
 
+static PCWSTR FailedStreamPath;
+
 static HANDLE WINAPI TestCreateFile(PCWSTR Path, DWORD Access, DWORD Share,
                                     LPSECURITY_ATTRIBUTES Security, DWORD Disposition,
                                     DWORD Flags, HANDLE Template) {
+  if (Disposition == OPEN_EXISTING && FailedStreamPath && !wcscmp(Path, FailedStreamPath)) {
+    SetLastError(ERROR_READ_FAULT);
+    return INVALID_HANDLE_VALUE;
+  }
   if (Disposition == CREATE_NEW && BlockedMarker && !wcscmp(Path, BlockedMarker)) {
     SetLastError(ERROR_ACCESS_DENIED);
     return INVALID_HANDLE_VALUE;
@@ -1266,6 +1272,29 @@ static int LinkControl(int argc, wchar_t **argv) {
   return 0;
 }
 
+static int TestStreamCopy(BOOL Publish) {
+  PWSTR Src = StrCat2(g_LowerRoot, L"\\stream-copy-probe.bin");
+  PWSTR Dst = StrCat2(g_UpperRoot, L"\\stream-copy-probe.bin");
+  PWSTR Stream = Src ? StrCat2(Src, L":Zone.Identifier:$DATA") : NULL;
+  if (!Src || !Dst || !Stream || !g_LowerHasStreams)
+    return 128;
+  DWORD Attr = GetFileAttributesW(Src);
+  if (Attr == INVALID_FILE_ATTRIBUTES)
+    return 129;
+  if (!Publish)
+    FailedStreamPath = Stream;
+  NTSTATUS R = CopyFileRaw(Src, Attr, Dst);
+  FailedStreamPath = NULL;
+  BOOL Good = Publish ? NT_SUCCESS(R) :
+      R == W32Err(ERROR_READ_FAULT) && GetFileAttributesW(Dst) == INVALID_FILE_ATTRIBUTES;
+  if (!Good)
+    fprintf(stderr, "Stream copy test failed: publish=%d status=%08lX\n", Publish, (ULONG)R);
+  free(Stream);
+  free(Dst);
+  free(Src);
+  return Good ? 0 : 130;
+}
+
 static int TestGuidIdentity(PCWSTR Path) {
   HANDLE H = CreateFileW(Path, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
                           OVL_SHARE, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -1338,7 +1367,7 @@ int wmain(int argc, wchar_t **argv) {
   g_LowerRoot = NormalizeRootDir(argv[1]);
   g_UpperRoot = NormalizeRootDir(argv[2]);
   if (!g_LowerRoot || !g_UpperRoot ||
-      !QueryPersistentAcls(g_LowerRoot, &g_LowerHasAcls))
+      !QueryVolumeFeatures(g_LowerRoot, &g_LowerHasAcls, &g_LowerHasStreams))
     return 3;
   if (argc == 4) {
     int Result;
@@ -1360,6 +1389,10 @@ int wmain(int argc, wchar_t **argv) {
       Result = TestRenameLookupError();
     } else if (!wcscmp(argv[3], L"copy-directory-time")) {
       Result = TestCopyDirectoryMetadata();
+    } else if (!wcscmp(argv[3], L"copy-stream-failure")) {
+      Result = TestStreamCopy(FALSE);
+    } else if (!wcscmp(argv[3], L"copy-stream-success")) {
+      Result = TestStreamCopy(TRUE);
     } else if (!wcscmp(argv[3], L"copy-source-time")) {
       Result = TestCopySourceTimeError();
     } else if (!wcscmp(argv[3], L"lower-link-rollback")) {

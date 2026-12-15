@@ -42,7 +42,7 @@ static PWSTR g_MountRoot;
 static WCHAR g_Label[32] = L"OverlayFS";
 static UINT64 g_AllocUnit = ALLOC_UNIT;
 static HANDLE g_StopEvent;
-static BOOLEAN g_LowerHasAcls;
+static BOOLEAN g_LowerHasAcls, g_LowerHasStreams;
 #define OVL_SEC (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)
 #define OVL_SHARE (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
 static CRITICAL_SECTION g_CopyUpCs;
@@ -408,15 +408,18 @@ static NTSTATUS GetCopySecurity(PCWSTR Lower, SECURITY_DESCRIPTOR *Sd, PVOID *Ba
   return R;
 }
 
-static BOOLEAN QueryPersistentAcls(PCWSTR Path, BOOLEAN *HasAcls) {
+static BOOLEAN QueryVolumeFeatures(PCWSTR Path, BOOLEAN *HasAcls, PBOOLEAN HasStreams) {
   HANDLE H = OpenUnderlying(Path, TRUE, FILE_READ_ATTRIBUTES, 0);
   if (H == INVALID_HANDLE_VALUE)
     return FALSE;
   DWORD Flags = 0;
   BOOL Ok = GetVolumeInformationByHandleW(H, 0, 0, 0, 0, &Flags, 0, 0);
   CloseHandle(H);
-  if (Ok)
+  if (Ok) {
     *HasAcls = !!(Flags & FILE_PERSISTENT_ACLS);
+    if (HasStreams)
+      *HasStreams = !!(Flags & FILE_NAMED_STREAMS);
+  }
   return Ok;
 }
 
@@ -1205,7 +1208,8 @@ static PWSTR NewStagePath(PCWSTR Dir, PCWSTR Suffix) {
   return StrCat3(Dir, L"\\", Name);
 }
 
-static NTSTATUS CreateCopyStage(SECURITY_ATTRIBUTES *Sa, HANDLE *PHandle) {
+static NTSTATUS CreateCopyStage(SECURITY_ATTRIBUTES *Sa, HANDLE *PHandle,
+                                PWSTR *PStagePath) {
   PWSTR Dir;
   NTSTATUS R = EnsureStageDirectory(&Dir);
   if (!NT_SUCCESS(R))
@@ -1222,11 +1226,12 @@ static NTSTATUS CreateCopyStage(SECURITY_ATTRIBUTES *Sa, HANDLE *PHandle) {
                            FILE_SHARE_READ | FILE_SHARE_WRITE, Sa,
                            CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
     Error = H == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
-    free(Path);
     if (H != INVALID_HANDLE_VALUE) {
       *PHandle = H;
+      *PStagePath = Path;
       break;
     }
+    free(Path);
     if (Error != ERROR_FILE_EXISTS && Error != ERROR_ALREADY_EXISTS)
       break;
   }
@@ -1317,12 +1322,155 @@ static NTSTATUS StageLowerLink(const OVL_DESC *Desc, PVOID Data, DWORD Size,
   return R;
 }
 
+static NTSTATUS CopyStreamBytes(HANDLE Src, HANDLE Dst, PVOID Buffer) {
+  for (;;) {
+    DWORD Got;
+    if (!ReadFile(Src, Buffer, COPY_BUF_SIZE, &Got, NULL))
+      return W32Err(GetLastError());
+    if (!Got)
+      return STATUS_SUCCESS;
+    PUINT8 Next = Buffer;
+    while (Got) {
+      DWORD Written;
+      if (!WriteFile(Dst, Next, Got, &Written, NULL))
+        return W32Err(GetLastError());
+      if (!Written || Written > Got)
+        return STATUS_UNEXPECTED_IO_ERROR;
+      Got -= Written;
+      Next += Written;
+    }
+  }
+}
+
+/* Only copy a native named $DATA stream of the still-open source object. */
+static NTSTATUS CopyNamedStream(PCWSTR Src, PCWSTR Stage, PCWSTR Stream,
+                                const BY_HANDLE_FILE_INFORMATION *Source, PVOID Buffer) {
+  PCWSTR Suffix = Stream[0] == L':' ? wcschr(Stream + 1, L':') : NULL;
+  if (!Suffix || Suffix == Stream + 1 || _wcsicmp(Suffix, L":$DATA"))
+    return STATUS_IO_DEVICE_ERROR;
+  for (PCWSTR P = Stream + 1; P < Suffix; ++P)
+    if (*P == L'\\' || *P == L'/')
+      return STATUS_IO_DEVICE_ERROR;
+
+  PWSTR From = StrCat2(Src, Stream);
+  PWSTR To = StrCat2(Stage, Stream);
+  if (!From || !To) {
+    free(From);
+    free(To);
+    return STATUS_NO_MEMORY;
+  }
+
+  HANDLE In = CreateFileW(From, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+  NTSTATUS R = In == INVALID_HANDLE_VALUE ? W32Err(GetLastError()) : STATUS_SUCCESS;
+  if (NT_SUCCESS(R)) {
+    BY_HANDLE_FILE_INFORMATION Info;
+    if (!GetFileInformationByHandle(In, &Info))
+      R = W32Err(GetLastError());
+    else if (Info.dwVolumeSerialNumber != Source->dwVolumeSerialNumber ||
+             Info.nFileIndexHigh != Source->nFileIndexHigh ||
+             Info.nFileIndexLow != Source->nFileIndexLow ||
+             (Info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+      R = STATUS_SHARING_VIOLATION;
+    if (NT_SUCCESS(R)) {
+      HANDLE Out = CreateFileW(To, GENERIC_WRITE, OVL_SHARE, NULL, CREATE_NEW,
+                               FILE_ATTRIBUTE_NORMAL, NULL);
+      if (Out == INVALID_HANDLE_VALUE)
+        R = W32Err(GetLastError());
+      else {
+        R = CopyStreamBytes(In, Out, Buffer);
+        CloseHandle(Out);
+      }
+    }
+    CloseHandle(In);
+  }
+  free(From);
+  free(To);
+  return R;
+}
+
+static NTSTATUS CopyNamedStreams(HANDLE SourceHandle, PCWSTR Src,
+                                 PCWSTR Stage, PVOID Buffer) {
+  if (!g_LowerHasStreams)
+    return STATUS_SUCCESS;
+
+  /* Query the same object whose default stream was copied. A pathname
+     lookup could inventory a replacement file after an out-of-band rename. */
+  PVOID List = NULL;
+  DWORD Capacity = 4096;
+  NTSTATUS R = STATUS_SUCCESS;
+  for (;;) {
+    PVOID NewList = realloc(List, Capacity);
+    if (!NewList) {
+      R = STATUS_NO_MEMORY;
+      break;
+    }
+    List = NewList;
+    if (GetFileInformationByHandleEx(SourceHandle, FileStreamInfo, List, Capacity))
+      break;
+    DWORD Error = GetLastError();
+    if ((Error != ERROR_MORE_DATA && Error != ERROR_INSUFFICIENT_BUFFER) || Capacity > MAXDWORD / 2) {
+      R = W32Err(Error);
+      break;
+    }
+    Capacity *= 2;
+  }
+
+  BY_HANDLE_FILE_INFORMATION Source;
+  BOOLEAN HaveIdentity = FALSE;
+  const DWORD Header = FIELD_OFFSET(FILE_STREAM_INFO, StreamName);
+  for (DWORD Offset = 0; NT_SUCCESS(R);) {
+    if (Capacity - Offset < Header) {
+      R = STATUS_IO_DEVICE_ERROR;
+      break;
+    }
+    const FILE_STREAM_INFO *Info = (const void *)((const BYTE *)List + Offset);
+    DWORD EntrySize = Info->NextEntryOffset ? Info->NextEntryOffset : Capacity - Offset;
+    DWORD NameSize = Info->StreamNameLength;
+    if (EntrySize < Header || EntrySize > Capacity - Offset || !NameSize ||
+        NameSize > EntrySize - Header || NameSize % sizeof(WCHAR) ||
+        (Info->NextEntryOffset && EntrySize % sizeof(DWORD))) {
+      R = STATUS_IO_DEVICE_ERROR;
+      break;
+    }
+    SIZE_T Characters = NameSize / sizeof(WCHAR);
+    if (Characters != ARRAYSIZE(L"::$DATA") - 1 ||
+        _wcsnicmp(Info->StreamName, L"::$DATA", Characters)) {
+      if (!HaveIdentity) {
+        if (!GetFileInformationByHandle(SourceHandle, &Source)) {
+          R = W32Err(GetLastError());
+          break;
+        }
+        if (!Source.nFileIndexLow && !Source.nFileIndexHigh) {
+          R = STATUS_NOT_SUPPORTED;
+          break;
+        }
+        HaveIdentity = TRUE;
+      }
+      PWSTR Name = malloc(NameSize + sizeof(WCHAR));
+      if (!Name) {
+        R = STATUS_NO_MEMORY;
+        break;
+      }
+      memcpy(Name, Info->StreamName, NameSize);
+      Name[Characters] = L'\0';
+      R = CopyNamedStream(Src, Stage, Name, &Source, Buffer);
+      free(Name);
+    }
+    if (!Info->NextEntryOffset)
+      break;
+    Offset += EntrySize;
+  }
+  free(List);
+  return R;
+}
+
 /* 底层文件数据流复制 (用于 copy-up) */
 static NTSTATUS CopyFileRaw(PCWSTR Src, DWORD SrcAttr, PCWSTR Dst) {
   NTSTATUS R = STATUS_SUCCESS;
   HANDLE Sh = CreateFileW(
       Src, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-      0, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, 0);
+      0, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT, 0);
   if (Sh == INVALID_HANDLE_VALUE)
     return W32Err(GetLastError());
   FILETIME C, A, W;
@@ -1340,41 +1488,18 @@ static NTSTATUS CopyFileRaw(PCWSTR Src, DWORD SrcAttr, PCWSTR Dst) {
   }
   SECURITY_ATTRIBUTES Sa = {sizeof Sa, &Sd, FALSE};
   HANDLE Dh;
-  R = CreateCopyStage(&Sa, &Dh);
+  PWSTR StagePath;
+  R = CreateCopyStage(&Sa, &Dh, &StagePath);
   free(Backing);
   if (!NT_SUCCESS(R)) {
     CloseHandle(Sh);
     return R;
   }
   PVOID Buf = malloc(COPY_BUF_SIZE);
-  if (!Buf)
-    R = STATUS_NO_MEMORY;
-  else
-    for (;;) {
-      DWORD Got;
-      if (!ReadFile(Sh, Buf, COPY_BUF_SIZE, &Got, 0)) {
-        R = W32Err(GetLastError());
-        break;
-      }
-      if (Got == 0)
-        break;
-      DWORD Wr;
-      ULONG_PTR Off = 0;
-      while (Got) {
-        if (!WriteFile(Dh, (PUINT8)Buf + Off, Got, &Wr, 0)) {
-          R = W32Err(GetLastError());
-          break;
-        }
-        if (Wr == 0) {
-          R = STATUS_UNEXPECTED_IO_ERROR;
-          break;
-        }
-        Got -= Wr;
-        Off += Wr;
-      }
-      if (!NT_SUCCESS(R))
-        break;
-    }
+  R = Buf ? CopyStreamBytes(Sh, Dh, Buf) : STATUS_NO_MEMORY;
+  if (NT_SUCCESS(R))
+    R = CopyNamedStreams(Sh, Src, StagePath, Buf);
+  free(StagePath);
   free(Buf);
   if (NT_SUCCESS(R)) {
     FILE_BASIC_INFO Info = {0};
@@ -1388,13 +1513,14 @@ static NTSTATUS CopyFileRaw(PCWSTR Src, DWORD SrcAttr, PCWSTR Dst) {
     if (!SetFileInformationByHandle(Dh, FileBasicInfo, &Info, sizeof Info))
       R = W32Err(GetLastError());
   }
-  if (NT_SUCCESS(R))
+  BOOLEAN Publishing = NT_SUCCESS(R);
+  if (Publishing)
     R = RenameUpperHandle(Dh, Dst);
   if (!NT_SUCCESS(R)) {
     /* Delete only our temporary file, never an entry at the final name. */
     FILE_DISPOSITION_INFO Disposition = {TRUE};
     SetFileInformationByHandle(Dh, FileDispositionInfo, &Disposition, sizeof Disposition);
-    if (R == STATUS_OBJECT_NAME_COLLISION) {
+    if (Publishing && R == STATUS_OBJECT_NAME_COLLISION) {
       DWORD Attr = GetFileAttributesW(Dst);
       if (Attr != INVALID_FILE_ATTRIBUTES &&
           !(Attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
@@ -3374,8 +3500,8 @@ int wmain(int argc, wchar_t **argv) {
   }
 
   BOOLEAN UpperHasAcls = FALSE;
-  if (!QueryPersistentAcls(g_UpperRoot, &UpperHasAcls) || !UpperHasAcls ||
-      !QueryPersistentAcls(g_LowerRoot, &g_LowerHasAcls)) {
+  if (!QueryVolumeFeatures(g_UpperRoot, &UpperHasAcls, NULL) || !UpperHasAcls ||
+      !QueryVolumeFeatures(g_LowerRoot, &g_LowerHasAcls, &g_LowerHasStreams)) {
     fprintf(stderr, "Unable to determine volume ACL support, or upper lacks ACL support\n");
     return 1;
   }

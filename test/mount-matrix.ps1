@@ -105,6 +105,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             if ($phase -in @('write', 'remount')) {
                 Test-RecreatedDirectory $mount $Lower $phase
                 Test-RelativeLinks $mount $Upper $Lower $phase
+                Test-ShadowedDirectory $mount $Upper $Lower $phase
                 $mode = if ($drive) { 'Drive' } else { 'Directory' }
                 Write-Host "=== Official WinFsp suite: $Label / $mode ==="
                 $work = Join-Path $root "$Label-$mode"

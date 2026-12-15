@@ -357,6 +357,11 @@ function New-RelativeLinkFixture([string] $Path) {
     $null = [IO.Directory]::CreateSymbolicLink((Join-Path $Path 'alias-dir'), 'link-target')
     $null = [IO.File]::CreateSymbolicLink((Join-Path $Path 'alias-loop'), 'alias-loop')
     $null = [IO.File]::CreateSymbolicLink((Join-Path $Path 'alias-outside'), '..\outside-probe.txt')
+    $shadow = Join-Path $Path 'shadow-dir'
+    $null = [IO.Directory]::CreateDirectory($shadow)
+    [IO.File]::WriteAllText((Join-Path $shadow 'old.txt'), 'lower shadowed child')
+    $null = [IO.File]::CreateSymbolicLink((Join-Path $Path 'alias-shadow-file'), 'shadow-dir\old.txt')
+    $null = [IO.Directory]::CreateSymbolicLink((Join-Path $Path 'alias-shadow-dir'), 'shadow-dir')
 }
 
 function Test-RelativeLinks([string] $Mount, [string] $Upper, [string] $Lower, [string] $Phase) {
@@ -411,4 +416,38 @@ function Test-RelativeLinks([string] $Mount, [string] $Upper, [string] $Lower, [
         throw 'Deleting a symlink did not remove just its name in the merged view'
     }
     Write-Host "PASS relative links / $Phase / merged target, copy-up, whiteout"
+}
+
+
+function Test-ShadowedDirectory([string] $Mount, [string] $Upper, [string] $Lower, [string] $Phase) {
+    $lowerChild = 'shadow-dir\old.txt'
+    if ($Phase -eq 'write') {
+        Assert-Content $Mount $lowerChild 'lower shadowed child'
+        Assert-Content $Mount 'alias-shadow-file' 'lower shadowed child'
+        Assert-Content $Mount 'alias-shadow-dir\old.txt' 'lower shadowed child'
+        [IO.File]::WriteAllText((Join-Path $Upper 'shadow-dir'), 'upper regular file')
+    }
+    Assert-Content $Mount 'shadow-dir' 'upper regular file'
+    foreach ($name in @($lowerChild, 'alias-shadow-file', 'alias-shadow-dir\old.txt')) {
+        $path = Join-Path $Mount $name
+        $missing = $false
+        try { $null = [IO.File]::ReadAllText($path) }
+        catch {
+            $e = $_.Exception.GetBaseException()
+            if ($e -isnot [IO.DirectoryNotFoundException] -and $e -isnot [IO.FileNotFoundException]) { throw }
+            if ($name -eq $lowerChild -and $e -isnot [IO.DirectoryNotFoundException]) { throw }
+            $missing = $true
+        }
+        if (!$missing) { throw "Upper regular file did not hide lower directory entry: $name" }
+    }
+    $rejected = $false
+    try { [IO.File]::WriteAllText((Join-Path $Mount 'shadow-dir\new.txt'), 'unexpected') }
+    catch {
+        if ($_.Exception.GetBaseException() -isnot [IO.DirectoryNotFoundException]) { throw }
+        $rejected = $true
+    }
+    if (!$rejected) { throw 'Created a file below an upper regular file' }
+    Assert-Content $Mount 'shadow-dir' 'upper regular file'
+    Assert-Content $Lower $lowerChild 'lower shadowed child'
+    Write-Host "PASS shadowed directory / $Phase / direct and link paths stay hidden"
 }

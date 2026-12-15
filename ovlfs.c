@@ -556,7 +556,6 @@ static NTSTATUS GetRelativeLinkByName(FSP_FILE_SYSTEM *Fs, PVOID Context,
                                       PVOID Buffer, SIZE_T *Size) {
   (void)Fs;
   (void)Context;
-  (void)IsDirectory;
   if (!*Name || (Name[0] == L'\\' && !Name[1]))
     return STATUS_NOT_A_REPARSE_POINT;
   if (ReservedMetadataPath(Name))
@@ -580,7 +579,11 @@ static NTSTATUS GetRelativeLinkByName(FSP_FILE_SYSTEM *Fs, PVOID Context,
   }
   if (Error != ERROR_SUCCESS || !(Attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
     free(Path);
-    return Error == ERROR_SUCCESS ? STATUS_NOT_A_REPARSE_POINT : W32Err(Error);
+    if (Error != ERROR_SUCCESS)
+      return W32Err(Error);
+    /* A visible upper file wins even when lower has a directory here. */
+    return IsDirectory && !(Attr & FILE_ATTRIBUTE_DIRECTORY) ?
+        STATUS_NOT_A_DIRECTORY : STATUS_NOT_A_REPARSE_POINT;
   }
 
   HANDLE H = OpenUnderlying(Path, TRUE, SYNCHRONIZE, FILE_OPEN_REPARSE_POINT);
@@ -622,10 +625,13 @@ static NTSTATUS CheckLinkParents(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PUINT32 Index
     *End = 0;
     R = GetRelativeLinkByName(Fs, NULL, Copy, TRUE, NULL, NULL);
     *End = L'\\';
-    if (R == STATUS_NOT_A_REPARSE_POINT || R == STATUS_OBJECT_NAME_NOT_FOUND ||
-        R == STATUS_OBJECT_PATH_NOT_FOUND) {
+    if (R == STATUS_NOT_A_REPARSE_POINT) {
       R = STATUS_SUCCESS;
       continue;
+    }
+    if (R == STATUS_NOT_A_DIRECTORY || R == STATUS_OBJECT_NAME_NOT_FOUND) {
+      R = STATUS_OBJECT_PATH_NOT_FOUND;
+      break;
     }
     if (NT_SUCCESS(R)) {
       if (Index)
@@ -710,7 +716,9 @@ static NTSTATUS EnsureUpperDir(PCWSTR Rel) {
   DWORD Attr = GetFileAttributesW(Upper);
   if (Attr != INVALID_FILE_ATTRIBUTES) {
     free(Upper);
-    return (Attr & FILE_ATTRIBUTE_REPARSE_POINT) ? STATUS_NOT_SUPPORTED : STATUS_SUCCESS;
+    if (Attr & FILE_ATTRIBUTE_REPARSE_POINT)
+      return STATUS_NOT_SUPPORTED;
+    return (Attr & FILE_ATTRIBUTE_DIRECTORY) ? STATUS_SUCCESS : STATUS_OBJECT_PATH_NOT_FOUND;
   }
   BOOLEAN Hidden;
   NTSTATUS R = QueryLowerHidden(Rel, TRUE, &Hidden);
@@ -726,6 +734,7 @@ static NTSTATUS EnsureUpperDir(PCWSTR Rel) {
   DWORD LowerAttr = GetFileAttributesW(Lower);
   R = LowerAttr == INVALID_FILE_ATTRIBUTES ? W32Err(GetLastError()) :
       (LowerAttr & FILE_ATTRIBUTE_REPARSE_POINT) ? STATUS_NOT_SUPPORTED :
+      !(LowerAttr & FILE_ATTRIBUTE_DIRECTORY) ? STATUS_OBJECT_PATH_NOT_FOUND :
       CopyUpperDirectory(Lower, Upper);
   if (NT_SUCCESS(R))
     CopyFileMeta(Lower, Upper);

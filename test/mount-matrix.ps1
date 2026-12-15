@@ -219,6 +219,15 @@ function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase
             }
         }
         Test-PosixDirectoryCases $Mount $Upper $Lower $Label $Phase
+        foreach ($mode in @('native', 'overlay')) {
+            $parent = if ($mode -eq 'native') { $Upper } else { $Mount }
+            foreach ($hostKind in @('file', 'directory')) {
+                $path = Join-Path $parent "posix-ads-$Phase-$mode-$hostKind"
+                & $copyProbe '--posix-ads' $mode $hostKind $path
+                if ($LASTEXITCODE -ne 0) { throw "POSIX ADS boundary failed: $Label / $Phase / $mode / $hostKind" }
+                Write-Host "PASS POSIX ADS boundary / $Label / $Phase / $mode / $hostKind"
+            }
+        }
         if ($Phase -eq 'remount') {
             $work = Join-Path $root "$Label-official-posix"
             $null = [IO.Directory]::CreateDirectory($work)

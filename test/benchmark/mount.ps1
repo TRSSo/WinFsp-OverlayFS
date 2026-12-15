@@ -92,9 +92,13 @@ try {
         baseline = Join-Path $WorkDir 'baseline-mount'
         current = Join-Path $WorkDir 'current-mount'
     }
-    $child = Start-BenchProcess $Dwarfs @($image, 'lower') $WorkDir
+    $child = Start-BenchProcess $Dwarfs @($image, 'lower', '-o', 'case_insensitive') $WorkDir
     $processes.Add($child)
     Wait-BenchMount $child $mounts.direct
+    if (![IO.File]::Exists((Join-Path $mounts.direct 'FILES\D00\F0000.TXT'))) {
+        throw 'Benchmark DwarFS lower did not mount case-insensitively'
+    }
+    Write-Host 'PASS benchmark DwarFS lower case-insensitive lookup'
     foreach ($name in @('baseline', 'current')) {
         $upper = Join-Path $WorkDir "$name-upper"
         $null = [IO.Directory]::CreateDirectory($upper)

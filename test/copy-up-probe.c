@@ -1439,6 +1439,31 @@ static int NativeEaProbe(PCWSTR Mode, PCWSTR Path) {
   return Good ? 0 : 152;
 }
 
+/* The DwarFS fixture has one or more real entries. Match the full list
+   length and bytes, using zeroed buffers for backing alignment padding. */
+static int MatchBackingEas(PCWSTR Source, PCWSTR Copy) {
+  HANDLE L = CreateFileW(Source, FILE_READ_EA, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  HANDLE U = CreateFileW(Copy, FILE_READ_EA, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  BOOL Same = FALSE;
+  if (L != INVALID_HANDLE_VALUE && U != INVALID_HANDLE_VALUE) {
+    IO_STATUS_BLOCK A = {0}, B = {0};
+    ULONG Left[1024] = {0}, Right[1024] = {0};
+    NTSTATUS La = g_QueryEa(L, &A, Left, sizeof Left, FALSE, NULL, 0, NULL, TRUE);
+    NTSTATUS Ra = g_QueryEa(U, &B, Right, sizeof Right, FALSE, NULL, 0, NULL, TRUE);
+    Same = NT_SUCCESS(La) && NT_SUCCESS(Ra) && A.Information && A.Information <= sizeof Left &&
+           A.Information == B.Information && !memcmp(Left, Right, A.Information);
+    if (!Same)
+      fprintf(stderr, "EA match failed: %08lX/%llu -> %08lX/%llu\n",
+              (ULONG)La, (unsigned long long)A.Information,
+              (ULONG)Ra, (unsigned long long)B.Information);
+  }
+  if (U != INVALID_HANDLE_VALUE)
+    CloseHandle(U);
+  if (L != INVALID_HANDLE_VALUE)
+    CloseHandle(L);
+  return Same ? 0 : 155;
+}
+
 static NTSTATUS NTAPI DenyEaRead(HANDLE H, PIO_STATUS_BLOCK Io, PVOID B, ULONG L,
                                 BOOLEAN Single, PVOID Names, ULONG NamesLength,
                                 PULONG Index, BOOLEAN Restart) {
@@ -1455,7 +1480,7 @@ static NTSTATUS NTAPI DenyEaWrite(HANDLE H, PIO_STATUS_BLOCK Io, PVOID B, ULONG 
 static int TestEaCopy(void) {
   PWSTR Src = StrCat2(g_LowerRoot, L"\\ea-copy-probe.bin");
   PWSTR Dst = StrCat2(g_UpperRoot, L"\\ea-copy-probe.bin");
-  if (!g_CopyNtfsEas || !Src || !Dst)
+  if (!g_LowerHasEas || !Src || !Dst)
     return 153;
   const DWORD Attr = GetFileAttributesW(Src);
   OVL_QUERY_EA Query = g_QueryEa;
@@ -1478,6 +1503,8 @@ static int TestEaCopy(void) {
 int wmain(int argc, wchar_t **argv) {
   if (argc == 4 && !wcscmp(argv[1], L"--native-ea"))
     return LoadEaFunctions() ? NativeEaProbe(argv[2], argv[3]) : 150;
+  if (argc == 4 && !wcscmp(argv[1], L"--match-eas"))
+    return LoadEaFunctions() ? MatchBackingEas(argv[2], argv[3]) : 150;
   if (argc == 6 && !wcscmp(argv[1], L"--directory-stream"))
     return DirectoryStreamProbe(argv[2], argv[3], argv[4], argv[5]);
   if (argc == 3 && !wcscmp(argv[1], L"--guid-identity"))
@@ -1489,8 +1516,8 @@ int wmain(int argc, wchar_t **argv) {
   g_LowerRoot = NormalizeRootDir(argv[1]);
   g_UpperRoot = NormalizeRootDir(argv[2]);
   if (!g_LowerRoot || !g_UpperRoot ||
-      !QueryVolumeFeatures(g_LowerRoot, &g_LowerHasAcls, &g_LowerHasStreams, &g_CopyNtfsEas) ||
-      (g_CopyNtfsEas && !LoadEaFunctions()))
+      !QueryVolumeFeatures(g_LowerRoot, &g_LowerHasAcls, &g_LowerHasStreams, &g_LowerHasEas) ||
+      (g_LowerHasEas && !LoadEaFunctions()))
     return 3;
   if (argc == 4) {
     int Result;

@@ -115,9 +115,10 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Assert-NativeEa 'check' (Join-Path $Lower 'ea-mounted.bin')
                 Assert-NativeEa 'check' (Join-Path $Upper 'ea-mounted.bin')
                 Write-Host "PASS NTFS EA stays intact across mounted copy-up / $phase"
-            } elseif ($Label -in @('dwarfs-ntfs','dwarfs-memfs-live') -and $phase -eq 'write') {
-                Assert-NativeEa 'empty' (Join-Path $Upper 'config.txt')
-                Write-Host "PASS DwarFS driver EAs are not copied / $Label"
+            } elseif ($Label -in @('dwarfs-ntfs','dwarfs-memfs-live') -and $phase -in @('write','remount')) {
+                & $copyProbe '--match-eas' (Join-Path $Lower 'config.txt') (Join-Path $Upper 'config.txt')
+                if ($LASTEXITCODE -ne 0) { throw "DwarFS EA copy-up mismatch: $LASTEXITCODE" }
+                Write-Host "PASS DwarFS EA bytes preserved / $Label / $phase"
             }
             Write-Host "PASS $Label / $phase (lower preserved)"
             if ($phase -eq 'write') {

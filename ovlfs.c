@@ -42,7 +42,7 @@ static PWSTR g_MountRoot;
 static WCHAR g_Label[32] = L"OverlayFS";
 static UINT64 g_AllocUnit = ALLOC_UNIT;
 static HANDLE g_StopEvent;
-static BOOLEAN g_LowerHasAcls, g_LowerHasStreams, g_UpperHasStreams, g_CopyNtfsEas;
+static BOOLEAN g_LowerHasAcls, g_LowerHasStreams, g_UpperHasStreams, g_LowerHasEas;
 typedef NTSTATUS (NTAPI *OVL_QUERY_EA)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG,
                                        BOOLEAN, PVOID, ULONG, PULONG, BOOLEAN);
 typedef NTSTATUS (NTAPI *OVL_SET_EA)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG);
@@ -416,24 +416,19 @@ static NTSTATUS GetCopySecurity(PCWSTR Lower, SECURITY_DESCRIPTOR *Sd, PVOID *Ba
 }
 
 static BOOLEAN QueryVolumeFeatures(PCWSTR Path, BOOLEAN *HasAcls, PBOOLEAN HasStreams,
-                                   PBOOLEAN CopyNtfsEas) {
+                                   PBOOLEAN HasEas) {
   HANDLE H = OpenUnderlying(Path, TRUE, FILE_READ_ATTRIBUTES, 0);
   if (H == INVALID_HANDLE_VALUE)
     return FALSE;
   DWORD Flags = 0;
-  WCHAR FsName[64];
-  BOOL Ok = GetVolumeInformationByHandleW(H, 0, 0, 0, 0, &Flags,
-                                         CopyNtfsEas ? FsName : NULL,
-                                         CopyNtfsEas ? ARRAYSIZE(FsName) : 0);
+  BOOL Ok = GetVolumeInformationByHandleW(H, 0, 0, 0, 0, &Flags, NULL, 0);
   CloseHandle(H);
   if (Ok) {
     *HasAcls = !!(Flags & FILE_PERSISTENT_ACLS);
     if (HasStreams)
       *HasStreams = !!(Flags & FILE_NAMED_STREAMS);
-    /* DwarFS/FUSE advertises EAs for live driver metadata, not NTFS EA data. */
-    if (CopyNtfsEas)
-      *CopyNtfsEas = (Flags & FILE_SUPPORTS_EXTENDED_ATTRIBUTES) &&
-                     _wcsicmp(FsName, L"NTFS") == 0;
+    if (HasEas)
+      *HasEas = !!(Flags & FILE_SUPPORTS_EXTENDED_ATTRIBUTES);
   }
   return Ok;
 }
@@ -1593,13 +1588,13 @@ static NTSTATUS StageDirectoryStreams(HANDLE Source, PCWSTR Lower, PCWSTR Upper,
   return R;
 }
 
-/* NTFS bounds the full EA list to 64 KiB. The existing copy buffer is
-   larger, and both handles are synchronous with generic EA access. */
-static NTSTATUS CopyNtfsFileEas(HANDLE Source, HANDLE Stage, PVOID Buffer) {
+/* Pass the complete Windows EA list verbatim. Both handles are synchronous
+   with generic EA access. A buffer error aborts copy-up, never copies a prefix. */
+static NTSTATUS CopyFileEas(HANDLE Source, HANDLE Stage, PVOID Buffer) {
   const ULONG Capacity = 64 * 1024;
   IO_STATUS_BLOCK Io = {0};
   NTSTATUS R = g_QueryEa(Source, &Io, Buffer, Capacity, FALSE, NULL, 0, NULL, TRUE);
-  if (R == STATUS_NO_EAS_ON_FILE)
+  if (R == STATUS_NO_EAS_ON_FILE || R == STATUS_NO_MORE_EAS)
     return STATUS_SUCCESS;
   if (!NT_SUCCESS(R) || !Io.Information)
     return R;
@@ -1640,8 +1635,8 @@ static NTSTATUS CopyFileRaw(PCWSTR Src, DWORD SrcAttr, PCWSTR Dst) {
   }
   PVOID Buf = malloc(COPY_BUF_SIZE);
   R = Buf ? CopyStreamBytes(Sh, Dh, Buf) : STATUS_NO_MEMORY;
-  if (NT_SUCCESS(R) && g_CopyNtfsEas)
-    R = CopyNtfsFileEas(Sh, Dh, Buf);
+  if (NT_SUCCESS(R) && g_LowerHasEas)
+    R = CopyFileEas(Sh, Dh, Buf);
   if (NT_SUCCESS(R))
     R = CopyNamedStreams(Sh, Src, StagePath, Buf);
   free(StagePath);
@@ -3985,13 +3980,13 @@ int wmain(int argc, wchar_t **argv) {
 
   BOOLEAN UpperHasAcls = FALSE;
   if (!QueryVolumeFeatures(g_UpperRoot, &UpperHasAcls, &g_UpperHasStreams, NULL) || !UpperHasAcls ||
-      !QueryVolumeFeatures(g_LowerRoot, &g_LowerHasAcls, &g_LowerHasStreams, &g_CopyNtfsEas)) {
+      !QueryVolumeFeatures(g_LowerRoot, &g_LowerHasAcls, &g_LowerHasStreams, &g_LowerHasEas)) {
     fprintf(stderr, "Unable to determine volume ACL support, or upper lacks ACL support\n");
     return 1;
   }
 
-  if (g_CopyNtfsEas && !LoadEaFunctions()) {
-    fprintf(stderr, "Unable to load native NTFS EA operations\n");
+  if (g_LowerHasEas && !LoadEaFunctions()) {
+    fprintf(stderr, "Unable to load native EA operations\n");
     return 1;
   }
 

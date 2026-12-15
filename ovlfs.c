@@ -238,7 +238,7 @@ static BOOLEAN IsOpaqueTag(DWORD Tag) {
   return Tag == OPAQUE_GUID_TAG || VisibleLinkTag(Tag) != Tag;
 }
 
-static DWORD VisibleGuidTag(HANDLE Handle);
+static DWORD VisibleGuidTag(HANDLE Handle, BOOLEAN Async);
 
 /* 从句柄获取文件信息并填充到 FSP_FSCTL_FILE_INFO 结构 */
 static NTSTATUS GetFileInfoFromHandle(HANDLE h, FSP_FSCTL_FILE_INFO *Fi) {
@@ -253,7 +253,7 @@ static NTSTATUS GetFileInfoFromHandle(HANDLE h, FSP_FSCTL_FILE_INFO *Fi) {
     if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &Tag, sizeof Tag))
       return W32Err(GetLastError());
     Fi->ReparseTag = Tag.ReparseTag == OPAQUE_GUID_TAG
-                        ? VisibleGuidTag(h) : VisibleLinkTag(Tag.ReparseTag);
+                        ? VisibleGuidTag(h, TRUE) : VisibleLinkTag(Tag.ReparseTag);
   }
   Fi->FileSize = Size;
   Fi->AllocationSize = (Size + g_AllocUnit - 1) & ~(g_AllocUnit - 1);
@@ -737,12 +737,11 @@ static NTSTATUS ReadLinkObject(HANDLE Handle, PCWSTR Name, BOOLEAN Async,
   return STATUS_SUCCESS;
 }
 
-static DWORD VisibleGuidTag(HANDLE Handle) {
+static DWORD VisibleGuidTag(HANDLE Handle, BOOLEAN Async) {
   LINK_BUFFER Data;
   SIZE_T Size;
   BOOLEAN Opaque;
-  /* An event is safe for either synchronous or overlapped backing handles. */
-  NTSTATUS R = ReadLinkObject(Handle, L"\\", TRUE, &Data, &Size, &Opaque);
+  NTSTATUS R = ReadLinkObject(Handle, L"\\", Async, &Data, &Size, &Opaque);
   return NT_SUCCESS(R) && IsVendorLinkTag(Data.Data.ReparseTag)
       ? Data.Data.ReparseTag : OPAQUE_GUID_TAG;
 }
@@ -750,9 +749,10 @@ static DWORD VisibleGuidTag(HANDLE Handle) {
 static VOID ResolveDirectoryGuidTag(PCWSTR Path, FSP_FSCTL_FILE_INFO *Info) {
   if (Info->ReparseTag != OPAQUE_GUID_TAG || !Path)
     return;
-  HANDLE H = OpenUnderlying(Path, TRUE, SYNCHRONIZE, FILE_OPEN_REPARSE_POINT);
+  HANDLE H = OpenUnderlying(Path, TRUE, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                            FILE_OPEN_REPARSE_POINT);
   if (H != INVALID_HANDLE_VALUE) {
-    Info->ReparseTag = VisibleGuidTag(H);
+    Info->ReparseTag = VisibleGuidTag(H, FALSE);
     CloseHandle(H);
   }
 }

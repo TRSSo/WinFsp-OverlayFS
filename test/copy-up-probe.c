@@ -1300,10 +1300,14 @@ static int TestGuidIdentity(PCWSTR Path) {
   }
   Data->ReparseGuid = Id;
   Data->ReparseDataLength = 3;
-  WIN32_FIND_DATAW Entry;
+  WIN32_FIND_DATAW Entry = {0};
   HANDLE Find = FindFirstFileW(Path, &Entry);
-  if (Find == INVALID_HANDLE_VALUE || Entry.dwReserved0 != Data->ReparseTag)
+  if (Find == INVALID_HANDLE_VALUE || Entry.dwReserved0 != Data->ReparseTag) {
+    fprintf(stderr, "GUID enumeration returned tag=%08lX attrs=%08lX error=%lu\n",
+            Entry.dwReserved0, Entry.dwFileAttributes,
+            Find == INVALID_HANDLE_VALUE ? GetLastError() : 0);
     return 124;
+  }
   FindClose(Find);
   if (!DeviceIoControl(H, FSCTL_GET_REPARSE_POINT, NULL, 0, &Output,
                         sizeof Output, &Bytes, NULL) ||

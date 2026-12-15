@@ -16,6 +16,7 @@
  *   ovlfs -u C:\upper -l C:\lower -m O: [-i 1000] [-t 0] [-D 1]
  */
 
+#include <limits.h>
 #include <locale.h>
 #include <stdio.h>
 #include <windows.h>
@@ -2575,7 +2576,7 @@ static NTSTATUS CreateWithEas(PCWSTR Path, UINT32 Options, UINT32 Access,
   if (wcsncmp(Path, L"\\\\?\\", 4) && wcsncmp(Path, L"\\\\.\\", 4))
     return STATUS_OBJECT_PATH_SYNTAX_BAD;
   SIZE_T NameChars = wcslen(Path);
-  if (NameChars > (MAXUSHORT / sizeof(WCHAR)) - 1)
+  if (NameChars > (USHRT_MAX / sizeof(WCHAR)) - 1)
     return STATUS_NAME_TOO_LONG;
   if (Size > MAXLONGLONG)
     return STATUS_INVALID_PARAMETER;

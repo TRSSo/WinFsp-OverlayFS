@@ -123,7 +123,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                     & $copyProbe $Lower $Upper 'overwrite-full'
                     if ($LASTEXITCODE -ne 0) { throw "Overwrite at the MemFS file limit failed its checks: $LASTEXITCODE" }
                 }
-                Write-Host "PASS overwrite preserves data on allocation failure / $Label"
+                Write-Host "PASS overwrite preserves data on attribute or allocation failure / $Label"
                 $lookupUpper = Join-Path $Upper 'lookup-check'
                 $null = [IO.Directory]::CreateDirectory($lookupUpper)
                 [IO.File]::WriteAllText((Join-Path $lookupUpper 'shared.txt'), 'upper data')

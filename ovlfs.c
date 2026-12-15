@@ -5,7 +5,8 @@
  *   - 读: upper 优先, 其次 lower
  *   - 写: 首次以写方式打开时 copy-up 到 upper; 之后所有修改都在 upper
  *   - 删除/改名: lower 层条目用 upper 层中的 "<whiteout目录>\<名字>" 隐藏
- *   - 不实现: SACL、安全审计、EA、命名流、重解析点、硬链接
+ *   - 解析已有的卷内相对符号链接；不创建链接或转发其他重解析点
+ *   - 不实现: SACL、安全审计、EA、命名流、硬链接
  *
  * 编译 (VS 开发者命令行):
  *   cl /utf-8 /O2 /W3 /I "%ProgramFiles(x86)%\WinFsp\inc" ovlfs.c /link
@@ -18,6 +19,7 @@
 #include <locale.h>
 #include <stdio.h>
 #include <windows.h>
+#include <winioctl.h>
 #include <winfsp/winfsp.h>
 
 #define OVL_NAME "OverlayFS v0.0.0"
@@ -63,6 +65,7 @@ typedef struct _OVL_DESC {
   BOOLEAN IsDirectory;
   BOOLEAN UpperExists;
   BOOLEAN LowerExists;
+  BOOLEAN IsLink;
   UINT32 GrantedAccess;
 } OVL_DESC;
 
@@ -193,7 +196,13 @@ static NTSTATUS GetFileInfoFromHandle(HANDLE h, FSP_FSCTL_FILE_INFO *Fi) {
   if (!GetFileInformationByHandle(h, &Bh))
     return W32Err(GetLastError());
   UINT64 Size = ((UINT64)Bh.nFileSizeHigh << 32) | Bh.nFileSizeLow;
-  Fi->FileAttributes = Bh.dwFileAttributes & ~FILE_ATTRIBUTE_REPARSE_POINT;
+  Fi->FileAttributes = Bh.dwFileAttributes;
+  if (Bh.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+    FILE_ATTRIBUTE_TAG_INFO Tag;
+    if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &Tag, sizeof Tag))
+      return W32Err(GetLastError());
+    Fi->ReparseTag = Tag.ReparseTag;
+  }
   Fi->FileSize = Size;
   Fi->AllocationSize = (Size + g_AllocUnit - 1) & ~(g_AllocUnit - 1);
   Fi->CreationTime = *(UINT64 *)&Bh.ftCreationTime;
@@ -249,7 +258,9 @@ static VOID GetFileInfoFromFindData(const WIN32_FIND_DATAW *Fd,
                                     FSP_FSCTL_FILE_INFO *Fi) {
   UINT64 Size = ((UINT64)Fd->nFileSizeHigh << 32) | Fd->nFileSizeLow;
   memset(Fi, 0, sizeof *Fi);
-  Fi->FileAttributes = Fd->dwFileAttributes & ~FILE_ATTRIBUTE_REPARSE_POINT;
+  Fi->FileAttributes = Fd->dwFileAttributes;
+  if (Fd->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+    Fi->ReparseTag = Fd->dwReserved0;
   Fi->FileSize = Size;
   Fi->AllocationSize = (Size + g_AllocUnit - 1) & ~(g_AllocUnit - 1);
   Fi->CreationTime = *(UINT64 *)&Fd->ftCreationTime;
@@ -267,6 +278,8 @@ static HANDLE OpenUnderlying(PCWSTR Path, BOOLEAN IsDir, UINT32 Access,
     Flags |= FILE_FLAG_BACKUP_SEMANTICS;
   if (CreateOptions & FILE_WRITE_THROUGH)
     Flags |= FILE_FLAG_WRITE_THROUGH;
+  if (CreateOptions & FILE_OPEN_REPARSE_POINT)
+    Flags |= FILE_FLAG_OPEN_REPARSE_POINT;
   return CreateFileW(Path, Access,
                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
                      OPEN_EXISTING, Flags, 0);
@@ -446,6 +459,181 @@ static NTSTATUS QueryLowerHidden(PCWSTR Rel, BOOLEAN IncludeLeaf, BOOLEAN *Hidde
   return IncludeLeaf ? QueryWhiteout(Rel, Hidden) : STATUS_SUCCESS;
 }
 
+/* Only relative symlinks that stay within this virtual volume are resolved.
+   Do not forward arbitrary reparse data to the kernel. */
+static NTSTATUS ValidateRelativeLink(PCWSTR Name, const REPARSE_DATA_BUFFER *Data,
+                                     DWORD Bytes) {
+  const DWORD Header = REPARSE_DATA_BUFFER_HEADER_SIZE;
+  const DWORD Start = FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer);
+  if (Bytes < Start || Data->ReparseDataLength > Bytes - Header ||
+      Header + Data->ReparseDataLength < Start)
+    return STATUS_IO_REPARSE_DATA_INVALID;
+  if (Data->ReparseTag != IO_REPARSE_TAG_SYMLINK ||
+      Data->SymbolicLinkReparseBuffer.Flags != SYMLINK_FLAG_RELATIVE)
+    return STATUS_IO_REPARSE_TAG_NOT_HANDLED;
+  DWORD Payload = Header + Data->ReparseDataLength - Start;
+  DWORD Offset = Data->SymbolicLinkReparseBuffer.SubstituteNameOffset;
+  DWORD Length = Data->SymbolicLinkReparseBuffer.SubstituteNameLength;
+  DWORD PrintOffset = Data->SymbolicLinkReparseBuffer.PrintNameOffset;
+  DWORD PrintLength = Data->SymbolicLinkReparseBuffer.PrintNameLength;
+  if (!Length || (Offset | Length | PrintOffset | PrintLength) % sizeof(WCHAR) ||
+      Offset + Length > Payload || PrintOffset + PrintLength > Payload)
+    return STATUS_IO_REPARSE_DATA_INVALID;
+  PCWSTR Target = Data->SymbolicLinkReparseBuffer.PathBuffer + Offset / sizeof(WCHAR);
+  PCWSTR End = Target + Length / sizeof(WCHAR);
+  if (*Target == L'\\')
+    return STATUS_IO_REPARSE_TAG_NOT_HANDLED;
+  SIZE_T Depth = 0;
+  for (PCWSTR P = Name; *P; ++P)
+    if (*P == L'\\' && P != Name && P[-1] != L'\\')
+      ++Depth;
+  for (PCWSTR Part = Target; Part < End;) {
+    PCWSTR Next = Part;
+    while (Next < End && *Next != L'\\') {
+      if (!*Next || *Next == L'/' || *Next == L':')
+        return STATUS_IO_REPARSE_TAG_NOT_HANDLED;
+      ++Next;
+    }
+    SIZE_T Count = Next - Part;
+    if (Count == 2 && Part[0] == L'.' && Part[1] == L'.') {
+      if (!Depth)
+        return STATUS_IO_REPARSE_TAG_NOT_HANDLED;
+      --Depth;
+    } else if (Count && !(Count == 1 && Part[0] == L'.')) {
+      if ((Count == ARRAYSIZE(WHITEOUT_DIR) - 1 && !_wcsnicmp(Part, WHITEOUT_DIR, Count)) ||
+          (Count == ARRAYSIZE(COPY_STAGE_DIR) - 1 && !_wcsnicmp(Part, COPY_STAGE_DIR, Count)))
+        return STATUS_IO_REPARSE_TAG_NOT_HANDLED;
+      ++Depth;
+    }
+    Part = Next < End ? Next + 1 : End;
+  }
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS ReadRelativeLink(HANDLE Handle, PCWSTR Name, BOOLEAN Async,
+                                  PVOID Buffer, SIZE_T *Size) {
+  OVERLAPPED Ov = {0};
+  if (Async) {
+    Ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!Ov.hEvent)
+      return W32Err(GetLastError());
+  }
+  DWORD Bytes = 0;
+  DWORD Capacity = (DWORD)(*Size < MAXIMUM_REPARSE_DATA_BUFFER_SIZE ?
+                            *Size : MAXIMUM_REPARSE_DATA_BUFFER_SIZE);
+  BOOL Ok = DeviceIoControl(Handle, FSCTL_GET_REPARSE_POINT,
+                            NULL, 0, Buffer, Capacity, &Bytes, Async ? &Ov : NULL);
+  DWORD Error = Ok ? ERROR_SUCCESS : GetLastError();
+  if (Error == ERROR_IO_PENDING) {
+    Ok = GetOverlappedResult(Handle, &Ov, &Bytes, TRUE);
+    Error = Ok ? ERROR_SUCCESS : GetLastError();
+  }
+  if (Ov.hEvent)
+    CloseHandle(Ov.hEvent);
+  if (Error != ERROR_SUCCESS)
+    return Error == ERROR_MORE_DATA || Error == ERROR_INSUFFICIENT_BUFFER
+               ? STATUS_BUFFER_TOO_SMALL : W32Err(Error);
+  NTSTATUS R = ValidateRelativeLink(Name, Buffer, Bytes);
+  if (NT_SUCCESS(R))
+    *Size = Bytes;
+  return R;
+}
+
+/* Query a single component after its ancestors have been checked. */
+static NTSTATUS GetRelativeLinkByName(FSP_FILE_SYSTEM *Fs, PVOID Context,
+                                      PWSTR Name, BOOLEAN IsDirectory,
+                                      PVOID Buffer, SIZE_T *Size) {
+  (void)Fs;
+  (void)Context;
+  (void)IsDirectory;
+  if (ReservedMetadataPath(Name))
+    return STATUS_OBJECT_NAME_NOT_FOUND;
+  PWSTR Path = StrCat2(g_UpperRoot, Name);
+  if (!Path)
+    return STATUS_NO_MEMORY;
+  DWORD Attr = GetFileAttributesW(Path);
+  DWORD Error = Attr == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+  if (MissingPath(Error)) {
+    free(Path);
+    BOOLEAN Hidden;
+    NTSTATUS R = QueryLowerHidden(Name, TRUE, &Hidden);
+    if (!NT_SUCCESS(R) || Hidden)
+      return Hidden ? STATUS_OBJECT_NAME_NOT_FOUND : R;
+    Path = StrCat2(g_LowerRoot, Name);
+    if (!Path)
+      return STATUS_NO_MEMORY;
+    Attr = GetFileAttributesW(Path);
+    Error = Attr == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+  }
+  if (Error != ERROR_SUCCESS || !(Attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+    free(Path);
+    return Error == ERROR_SUCCESS ? STATUS_NOT_A_REPARSE_POINT : W32Err(Error);
+  }
+
+  HANDLE H = OpenUnderlying(Path, TRUE, SYNCHRONIZE, FILE_OPEN_REPARSE_POINT);
+  Error = H == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+  free(Path);
+  if (Error != ERROR_SUCCESS)
+    return W32Err(Error);
+  union {
+    REPARSE_DATA_BUFFER Data;
+    BYTE Bytes[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+  } Scratch;
+  SIZE_T ScratchSize = sizeof Scratch;
+  NTSTATUS R = ReadRelativeLink(H, Name, FALSE, Buffer ? Buffer : &Scratch,
+                                 Buffer ? Size : &ScratchSize);
+  CloseHandle(H);
+  return R;
+}
+
+static NTSTATUS OvlResolveReparsePoints(FSP_FILE_SYSTEM *Fs, PWSTR Name,
+                                        UINT32 Index, BOOLEAN ResolveLast,
+                                        PIO_STATUS_BLOCK IoStatus, PVOID Buffer, SIZE_T *Size) {
+  return FspFileSystemResolveReparsePoints(Fs, GetRelativeLinkByName, NULL,
+                                           Name, Index, ResolveLast, IoStatus, Buffer, Size);
+}
+
+/* WinFsp checks the final component from its own attributes. Check any
+   interior components before letting a backing open follow them. */
+static NTSTATUS CheckLinkParents(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PUINT32 Index) {
+  PCWSTR First = *Name ? wcschr(Name + 1, L'\\') : NULL;
+  if (!First)
+    return STATUS_SUCCESS;
+  PWSTR Copy = StrDup(Name);
+  if (!Copy)
+    return STATUS_NO_MEMORY;
+  NTSTATUS R = STATUS_SUCCESS;
+  PWSTR Part = Copy + (*Copy == L'\\');
+  for (PWSTR End = Copy + (First - Name); End && End[1];
+       Part = End + 1, End = wcschr(Part, L'\\')) {
+    *End = 0;
+    R = GetRelativeLinkByName(Fs, NULL, Copy, TRUE, NULL, NULL);
+    *End = L'\\';
+    if (R == STATUS_NOT_A_REPARSE_POINT || R == STATUS_OBJECT_NAME_NOT_FOUND ||
+        R == STATUS_OBJECT_PATH_NOT_FOUND) {
+      R = STATUS_SUCCESS;
+      continue;
+    }
+    if (NT_SUCCESS(R)) {
+      if (Index)
+        *Index = (UINT32)(Part - Copy);
+      R = STATUS_REPARSE;
+    }
+    break;
+  }
+  free(Copy);
+  return R;
+}
+
+static NTSTATUS OvlGetReparsePoint(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
+                                   PWSTR Name, PVOID Buffer, SIZE_T *Size) {
+  (void)Fs;
+  OVL_DESC *Desc = FileContext;
+  return Desc->IsLink ? ReadRelativeLink(Desc->Handle, Name,
+                                         !(Desc->GrantedAccess & SYNCHRONIZE), Buffer, Size)
+                      : STATUS_NOT_A_REPARSE_POINT;
+}
+
 /* 在合并视图 (upper 优先，其次 lower) 中查找文件属性 */
 static BOOLEAN MergedLookup(PCWSTR Rel, PUINT32 PAttr) {
   PWSTR Upper = StrCat2(g_UpperRoot, Rel);
@@ -506,9 +694,10 @@ static NTSTATUS EnsureUpperDir(PCWSTR Rel) {
   PWSTR Upper = StrCat2(g_UpperRoot, Rel);
   if (!Upper)
     return STATUS_NO_MEMORY;
-  if (GetFileAttributesW(Upper) != INVALID_FILE_ATTRIBUTES) {
+  DWORD Attr = GetFileAttributesW(Upper);
+  if (Attr != INVALID_FILE_ATTRIBUTES) {
     free(Upper);
-    return STATUS_SUCCESS;
+    return (Attr & FILE_ATTRIBUTE_REPARSE_POINT) ? STATUS_NOT_SUPPORTED : STATUS_SUCCESS;
   }
   BOOLEAN Hidden;
   NTSTATUS R = QueryLowerHidden(Rel, TRUE, &Hidden);
@@ -521,7 +710,10 @@ static NTSTATUS EnsureUpperDir(PCWSTR Rel) {
     free(Upper);
     return STATUS_OBJECT_PATH_NOT_FOUND;
   }
-  R = CopyUpperDirectory(Lower, Upper);
+  DWORD LowerAttr = GetFileAttributesW(Lower);
+  R = LowerAttr == INVALID_FILE_ATTRIBUTES ? W32Err(GetLastError()) :
+      (LowerAttr & FILE_ATTRIBUTE_REPARSE_POINT) ? STATUS_NOT_SUPPORTED :
+      CopyUpperDirectory(Lower, Upper);
   if (NT_SUCCESS(R))
     CopyFileMeta(Lower, Upper);
   free(Upper);
@@ -757,6 +949,8 @@ static NTSTATUS CopyUpOne(PCWSTR Lower, PCWSTR Upper) {
   DWORD LowerAttr = GetFileAttributesW(Lower);
   if (LowerAttr == INVALID_FILE_ATTRIBUTES)
     return W32Err(GetLastError());
+  if (LowerAttr & FILE_ATTRIBUTE_REPARSE_POINT)
+    return STATUS_NOT_SUPPORTED;
   if (LowerAttr & FILE_ATTRIBUTE_DIRECTORY) {
     NTSTATUS R = CopyUpperDirectory(Lower, Upper);
     if (NT_SUCCESS(R))
@@ -831,6 +1025,8 @@ static NTSTATUS CopyUpPath(PCWSTR Lower, PCWSTR Upper) {
 
 /* 确保描述符指向的文件在 upper 层可写 (必要时触发 copy-up 并替换句柄) */
 static NTSTATUS EnsureUpperWritable(OVL_DESC *Desc) {
+  if (Desc->IsLink)
+    return STATUS_NOT_SUPPORTED;
   if (Desc->UpperExists)
     return STATUS_SUCCESS;
   if (!Desc->LowerPath)
@@ -1130,7 +1326,7 @@ static NTSTATUS OvlCanDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   (void)FileName;
   OVL_DESC *Desc = FileContext;
 
-  if (!Desc->IsDirectory)
+  if (!Desc->IsDirectory || Desc->IsLink)
     return STATUS_SUCCESS;
 
   /* 检查 upper 层是否有可见条目（排除 whiteout 文件） */
@@ -1205,7 +1401,8 @@ static NTSTATUS QueryNamedSecurity(PCWSTR Path, BOOLEAN Lower,
                                     PUINT32 Attributes, PSECURITY_DESCRIPTOR Sd,
                                     SIZE_T *Size) {
   BOOLEAN UseUpperPolicy = Lower && !g_LowerHasAcls;
-  HANDLE H = OpenUnderlying(Path, TRUE, Size && !UseUpperPolicy ? READ_CONTROL : 0, 0);
+  HANDLE H = OpenUnderlying(Path, TRUE, Size && !UseUpperPolicy ? READ_CONTROL : 0,
+                            FILE_OPEN_REPARSE_POINT);
   if (H == INVALID_HANDLE_VALUE)
     return W32Err(GetLastError());
   NTSTATUS R = STATUS_SUCCESS;
@@ -1214,7 +1411,7 @@ static NTSTATUS QueryNamedSecurity(PCWSTR Path, BOOLEAN Lower,
     if (!GetFileInformationByHandle(H, &Info))
       R = W32Err(GetLastError());
     else
-      *Attributes = Info.dwFileAttributes & ~FILE_ATTRIBUTE_REPARSE_POINT;
+      *Attributes = Info.dwFileAttributes;
   }
   if (NT_SUCCESS(R) && Size)
     R = UseUpperPolicy ? ReadPathSecurity(g_UpperRoot, Sd, Size)
@@ -1226,9 +1423,11 @@ static NTSTATUS QueryNamedSecurity(PCWSTR Path, BOOLEAN Lower,
 static NTSTATUS OvlGetSecurityByName(FSP_FILE_SYSTEM *Fs, PCWSTR Name,
                                      PUINT32 Attributes, PSECURITY_DESCRIPTOR Sd,
                                      SIZE_T *Size) {
-  (void)Fs;
   if (ReservedMetadataPath(Name))
     return STATUS_OBJECT_NAME_NOT_FOUND;
+  NTSTATUS Prefix = CheckLinkParents(Fs, Name, Attributes);
+  if (Prefix != STATUS_SUCCESS)
+    return Prefix;
   PWSTR Upper = StrCat2(g_UpperRoot, Name);
   if (!Upper)
     return STATUS_NO_MEMORY;
@@ -1399,7 +1598,7 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   if (!Upper)
     return STATUS_NO_MEMORY;
 
-  HANDLE h = OpenUnderlying(Upper, TRUE, GrantedAccess, CreateOptions);
+  HANDLE h = OpenUnderlying(Upper, TRUE, GrantedAccess, CreateOptions | FILE_OPEN_REPARSE_POINT);
   BOOLEAN UpperExists = h != INVALID_HANDLE_VALUE;
   if (!UpperExists) {
     DWORD Error = GetLastError();
@@ -1437,7 +1636,7 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
        On any failed open, retain the existing type check and error path. */
     if (!Writable && (GrantedAccess & FILE_READ_ATTRIBUTES) &&
         (CreateOptions & (FILE_DIRECTORY_FILE | FILE_NON_DIRECTORY_FILE)) == FILE_NON_DIRECTORY_FILE) {
-      h = OpenUnderlying(Lower, FALSE, GrantedAccess, CreateOptions);
+      h = OpenUnderlying(Lower, FALSE, GrantedAccess, CreateOptions | FILE_OPEN_REPARSE_POINT);
       if (h != INVALID_HANDLE_VALUE) {
         LowerExists = TRUE;
         goto Opened;
@@ -1452,8 +1651,14 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
     }
     LowerExists = TRUE;
     BOOLEAN IsDir = (LowerAttr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if ((LowerAttr & FILE_ATTRIBUTE_REPARSE_POINT) &&
+        !(CreateOptions & FILE_OPEN_REPARSE_POINT)) {
+      free(Upper);
+      free(Lower);
+      return STATUS_REPARSE_POINT_NOT_RESOLVED;
+    }
 
-    if (Writable) {
+    if (Writable && !(LowerAttr & FILE_ATTRIBUTE_REPARSE_POINT)) {
       /* 写打开 => 立即 copy-up */
       R = EnsureUpperParents(FileName);
       if (NT_SUCCESS(R))
@@ -1463,7 +1668,7 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
         free(Lower);
         return R;
       }
-      h = OpenUnderlying(Upper, IsDir, GrantedAccess, CreateOptions);
+      h = OpenUnderlying(Upper, IsDir, GrantedAccess, CreateOptions | FILE_OPEN_REPARSE_POINT);
       if (h == INVALID_HANDLE_VALUE) {
         R = W32Err(GetLastError());
         free(Upper);
@@ -1474,7 +1679,7 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
       Copied = TRUE;
     } else {
       /* 只读打开 => 直接透传 lower 层句柄, 零拷贝 */
-      h = OpenUnderlying(Lower, IsDir, GrantedAccess, CreateOptions);
+      h = OpenUnderlying(Lower, IsDir, GrantedAccess, CreateOptions | FILE_OPEN_REPARSE_POINT);
       if (h == INVALID_HANDLE_VALUE) {
         R = W32Err(GetLastError());
         free(Upper);
@@ -1501,8 +1706,24 @@ Opened:
     return STATUS_NO_MEMORY;
   }
 
+  d->IsLink = (FileInfo->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+  if (d->IsLink && (FileInfo->ReparseTag != IO_REPARSE_TAG_SYMLINK ||
+                    !(CreateOptions & FILE_OPEN_REPARSE_POINT))) {
+    FreeDesc(d);
+    return FileInfo->ReparseTag != IO_REPARSE_TAG_SYMLINK ?
+        STATUS_IO_REPARSE_TAG_NOT_HANDLED : STATUS_REPARSE_POINT_NOT_RESOLVED;
+  }
   d->GrantedAccess = GrantedAccess;
-  SetOpenedName(h, FileName, FileInfo);
+  /* FILE_NAME_NORMALIZED can follow the link; keep the link name. */
+  if (d->IsLink) {
+    FSP_FSCTL_OPEN_FILE_INFO *OpenInfo = FspFileSystemGetOpenFileInfo(FileInfo);
+    SIZE_T Bytes = wcslen(FileName) * sizeof(WCHAR);
+    if (Bytes <= OpenInfo->NormalizedNameSize) {
+      memcpy(OpenInfo->NormalizedName, FileName, Bytes);
+      OpenInfo->NormalizedNameSize = (UINT16)Bytes;
+    }
+  } else
+    SetOpenedName(h, FileName, FileInfo);
   *PFileContext = d;
   return STATUS_SUCCESS;
 }
@@ -1561,7 +1782,11 @@ static VOID OvlCleanup(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName,
   if (!(Flags & FspCleanupDelete))
     return; /* 时间/归档位等由底层 NTFS 自行维护 */
 
-  if (Desc->IsDirectory) {
+  if (Desc->IsLink) {
+    if (Desc->UpperExists &&
+        !(Desc->IsDirectory ? RemoveDirectoryW(Desc->UpperPath) : DeleteFileW(Desc->UpperPath)))
+      return;
+  } else if (Desc->IsDirectory) {
     /* DELETE_ON_CLOSE may reach Cleanup without passing through CanDelete. */
     if (!NT_SUCCESS(OvlCanDelete(Fs, FileContext, FileName)))
       return;
@@ -1820,6 +2045,8 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     return STATUS_ACCESS_DENIED;
   if (wcscmp(FileName, NewFileName) == 0)
     return STATUS_SUCCESS;
+  if (Desc->IsLink)
+    return STATUS_NOT_SUPPORTED;
   BOOLEAN CaseOnly = CompareStringOrdinal(FileName, -1, NewFileName, -1,
                                            TRUE) == CSTR_EQUAL;
   UINT32 TAttr;
@@ -1978,6 +2205,8 @@ static NTSTATUS OvlReadDirectory(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   OVL_DESC *Desc = FileContext;
   NTSTATUS R = STATUS_SUCCESS;
   BOOLEAN Reset = (0 == Marker);
+  if (Desc->IsLink)
+    return STATUS_NOT_SUPPORTED;
 
   /* TRUE means populate while locked; FALSE/STATUS_SUCCESS means reuse. */
   if (FspFileSystemAcquireDirectoryBuffer(&Desc->DirBuffer, Reset, &R)) {
@@ -2007,7 +2236,7 @@ static NTSTATUS OvlGetDirInfoByName(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
                                     FSP_FSCTL_DIR_INFO *DirInfo) {
   (void)Fs;
   OVL_DESC *Parent = FileContext;
-  if (ReservedMetadataPath(FileName))
+  if (Parent->IsLink || ReservedMetadataPath(FileName))
     return STATUS_OBJECT_NAME_NOT_FOUND;
   PWSTR ChildRel = StrCat3(Parent->RelName, L"\\", FileName);
   if (!ChildRel)
@@ -2208,7 +2437,7 @@ int wmain(int argc, wchar_t **argv) {
   Vp.CasePreservedNames = 1;
   Vp.UnicodeOnDisk = 1;
   Vp.PersistentAcls = 1;
-  Vp.ReparsePoints = 0;
+  Vp.ReparsePoints = 1;
   Vp.ReparsePointsAccessCheck = 0;
   Vp.NamedStreams = 0;
   Vp.HardLinks = 0;
@@ -2230,6 +2459,8 @@ int wmain(int argc, wchar_t **argv) {
   Iface.GetVolumeInfo = OvlGetVolumeInfo;
   Iface.SetVolumeLabel = OvlSetVolumeLabel;
   Iface.GetSecurityByName = OvlGetSecurityByName;
+  Iface.ResolveReparsePoints = OvlResolveReparsePoints;
+  Iface.GetReparsePoint = OvlGetReparsePoint;
   Iface.GetSecurity = OvlGetSecurity;
   Iface.SetSecurity = OvlSetSecurity;
   Iface.Create = OvlCreate;

@@ -344,3 +344,68 @@ function Test-CopyStageRecovered([string] $Upper, [string] $Label) {
     }
     Write-Host "PASS $Label / clean interrupted staging on remount"
 }
+
+
+function New-RelativeLinkFixture([string] $Path) {
+    $target = Join-Path $Path 'link-target'
+    $nested = Join-Path $Path 'links'
+    $null = [IO.Directory]::CreateDirectory($target)
+    $null = [IO.Directory]::CreateDirectory($nested)
+    [IO.File]::WriteAllText((Join-Path $target 'value.txt'), 'lower')
+    $null = [IO.File]::CreateSymbolicLink((Join-Path $Path 'alias-file'), 'link-target\value.txt')
+    $null = [IO.File]::CreateSymbolicLink((Join-Path $nested 'parent-file'), '..\link-target\value.txt')
+    $null = [IO.Directory]::CreateSymbolicLink((Join-Path $Path 'alias-dir'), 'link-target')
+    $null = [IO.File]::CreateSymbolicLink((Join-Path $Path 'alias-loop'), 'alias-loop')
+}
+
+function Test-RelativeLinks([string] $Mount, [string] $Upper, [string] $Lower, [string] $Phase) {
+    $file = Join-Path $Mount 'alias-file'
+    $target = Join-Path $Mount 'link-target\value.txt'
+    $aliases = @('alias-file', 'links\parent-file', 'alias-dir\value.txt')
+    if ($Phase -eq 'write') {
+        foreach ($alias in $aliases) { Assert-Content $Mount $alias 'lower' }
+        if ((Get-Item -LiteralPath $file -Force).LinkTarget -ne 'link-target\value.txt') {
+            throw 'File link metadata did not expose the relative target'
+        }
+        if ((Get-Item -LiteralPath (Join-Path $Mount 'alias-dir') -Force).LinkTarget -ne 'link-target') {
+            throw 'Directory link metadata did not expose the relative target'
+        }
+        $loopOpened = $false
+        try { $null = [IO.File]::ReadAllText((Join-Path $Mount 'alias-loop')); $loopOpened = $true }
+        catch { if ($_.Exception.GetBaseException() -isnot [IO.IOException]) { throw } }
+        if ($loopOpened) { throw 'Symlink loop unexpectedly opened' }
+
+        [IO.File]::WriteAllText($target, 'upper')
+        foreach ($alias in $aliases) { Assert-Content $Mount $alias 'upper' }
+        [IO.File]::WriteAllText($file, 'via link')
+        Assert-Content $Mount 'link-target\value.txt' 'via link'
+        if ([IO.File]::Exists((Join-Path $Upper 'alias-file'))) {
+            throw 'Writing through a link created a separate upper file'
+        }
+
+        [IO.File]::Delete($target)
+        foreach ($alias in $aliases) {
+            $missing = $false
+            try { $null = [IO.File]::ReadAllText((Join-Path $Mount $alias)) }
+            catch {
+                if ($_.Exception.GetBaseException() -isnot [IO.FileNotFoundException]) { throw }
+                $missing = $true
+            }
+            if (!$missing) { throw "Link exposed a hidden target: $alias" }
+        }
+
+        [IO.File]::WriteAllText($target, 'recreated')
+        [IO.File]::Delete($file)
+        [IO.Directory]::Delete((Join-Path $Mount 'alias-dir'))
+    }
+
+    Assert-Content $Mount 'link-target\value.txt' 'recreated'
+    Assert-Content $Mount 'links\parent-file' 'recreated'
+    Assert-Content $Lower 'alias-file' 'lower'
+    Assert-Content $Lower 'alias-dir\value.txt' 'lower'
+    if ([IO.File]::Exists($file) -or
+        [IO.Directory]::Exists((Join-Path $Mount 'alias-dir'))) {
+        throw 'Deleting a symlink did not remove just its name in the merged view'
+    }
+    Write-Host "PASS relative links / $Phase / merged target, copy-up, whiteout"
+}

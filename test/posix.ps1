@@ -2,6 +2,9 @@
 
 function New-PosixSeed($Seed) {
     foreach ($phase in @('write', 'remount')) {
+        $retry = Join-Path $seed "posix-lower-dir-retry-$Phase-left\source"
+        $null = [IO.Directory]::CreateDirectory($retry)
+        [IO.File]::WriteAllText((Join-Path $retry 'lower-child'), 'l')
         $merged = Join-Path $seed "posix-dir-anchor-$Phase-merged-left\source"
         $null = [IO.Directory]::CreateDirectory($merged)
         [IO.File]::WriteAllText((Join-Path $merged 'lower-child'), 'l')
@@ -473,6 +476,22 @@ function Test-PosixLowerFileShadow($Mount, $Upper, $Lower, $Label, $Phase) {
     if ($failed.Count) { throw "POSIX lower file shadow failed: $Label / $Phase / $failed" }
 }
 
+function Test-PosixLowerDirectoryRetry($Mount, $Upper, $Lower, $Label, $Phase) {
+    $left = "posix-lower-dir-retry-$Phase-left"
+    $right = "posix-lower-dir-retry-$Phase-right"
+    $src = "$left\source"
+    $dst = "$right\dest"
+    $whiteout = ([string][char]0xF03A) + 'whiteout' + [char]0xF02E
+    $null = [IO.Directory]::CreateDirectory((Join-Path $Upper $left))
+    $null = [IO.Directory]::CreateDirectory((Join-Path $Upper $right))
+    & $copyProbe '--posix-lower-dir-retry' ([IO.Path]::Combine($Mount, $src)) ([IO.Path]::Combine($Mount, $dst)) (Join-Path $Upper "$left\$whiteout") (Join-Path $Upper "$src\lower-child") (Join-Path $Upper $dst)
+    if ($LASTEXITCODE -ne 0) { throw "POSIX lower directory retry failed: $Label / $Phase" }
+    Assert-Content $Mount "$dst\lower-child" 'l'
+    Assert-Content $Lower "$src\lower-child" 'l'
+    if ([IO.Directory]::Exists((Join-Path $Mount $src))) { throw "POSIX retry exposed old lower directory: $src" }
+    Write-Host "PASS POSIX lower directory retry / $Label / $Phase"
+}
+
 function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase) {
     $cases = @('upper', 'shadow', 'lower')
     foreach ($kind in $cases) {
@@ -525,6 +544,7 @@ function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase
         Test-PosixDirectoryRenameAnchor $Mount $Upper $Lower $Label $Phase
         Test-PosixLowerDirectoryShadow $Mount $Upper $Lower $Label $Phase
         Test-PosixLowerFileShadow $Mount $Upper $Lower $Label $Phase
+        Test-PosixLowerDirectoryRetry $Mount $Upper $Lower $Label $Phase
         Test-ReadonlyRenameCases $Mount $Upper $Lower $Label $Phase
         Test-PosixDirectoryCases $Mount $Upper $Lower $Label $Phase
         Test-PosixLinkCases $Mount $Upper $Lower $Label $Phase

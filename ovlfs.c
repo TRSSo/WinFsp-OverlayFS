@@ -4272,13 +4272,12 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   /* 先把 Lower 中混合的文件全部递归 Copy-Up 到 Upper，避免 Rename 时丢失 */
   if (!Link && Source.LowerAttributes != INVALID_FILE_ATTRIBUTES &&
       (!Desc->UpperExists || (!CaseOnly && Desc->IsDirectory && HasLowerDirectory(&Source)))) {
-    /* Keep the file handle on the copy we published even if the later native
-       move fails. A retry must not mistake our own copy for an unrelated entry. */
-    if (CaseOnly || ((ExtendedFlags & 2u) && !Desc->IsDirectory))
+    /* Bind a lower POSIX handle to its own copy before copying children.
+       A failed copy or move can then retry without adopting a new upper entry. */
+    if (CaseOnly || ((ExtendedFlags & 2u) && !Desc->UpperExists))
       R = EnsureUpperWritable(Desc);
-    else {
-      /* Copy-up publishes at the old name before moving to the new directory.
-         Preparing the destination's parents does not prepare the source's. */
+    if (!CaseOnly && NT_SUCCESS(R) && (!Desc->UpperExists || Desc->IsDirectory)) {
+      /* The destination's prepared parents do not include the source's. */
       if (!Desc->UpperExists)
         R = EnsureUpperParents(Desc->RelName);
       if (NT_SUCCESS(R))

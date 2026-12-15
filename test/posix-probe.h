@@ -1213,7 +1213,57 @@ End:
   return Step ? 196 : 0;
 }
 
+static int TestPosixLowerDirectoryRetry(PCWSTR Src, PCWSTR Dst, PCWSTR Storage,
+                                        PCWSTR CopiedChild, PCWSTR BackingDst) {
+  HANDLE Source = OpenUnderlying(Src, TRUE, DELETE | SYNCHRONIZE, 0);
+  HANDLE Acl = INVALID_HANDLE_VALUE;
+  PACL Original = NULL;
+  PSECURITY_DESCRIPTOR Saved = NULL;
+  BOOL Denied = FALSE;
+  PWSTR Marker = StrCat2(Storage, L"\\source");
+  NTSTATUS R = STATUS_UNSUCCESSFUL;
+  int Step = 1;
+  if (Source == INVALID_HANDLE_VALUE || !Marker ||
+      GetFileAttributesW(CopiedChild) != INVALID_FILE_ATTRIBUTES ||
+      !CreateDirectoryW(Storage, NULL))
+    goto End;
+
+  Acl = OpenUnderlying(Storage, TRUE, READ_CONTROL | WRITE_DAC | SYNCHRONIZE, 0);
+  if (Acl == INVALID_HANDLE_VALUE || DenyMarkerCreate(Acl, &Original, &Saved) != ERROR_SUCCESS)
+    goto End;
+  Denied = TRUE;
+
+  Step = 2;
+  R = ProbeRenamePathEx(Source, Src, Dst, 2);
+  /* The child existing in upper proves this failed after copy-up. */
+  if (R != STATUS_ACCESS_DENIED || !PosixPathIs(CopiedChild, 'l') || !PosixPathIs(Marker, 0) ||
+      GetFileAttributesW(BackingDst) != INVALID_FILE_ATTRIBUTES)
+    goto End;
+
+  Step = 3;
+  if (SetSecurityInfo(Acl, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                      NULL, NULL, Original, NULL) != ERROR_SUCCESS)
+    goto End;
+  Denied = FALSE;
+  R = ProbeRenamePathEx(Source, Src, Dst, 2);
+  if (NT_SUCCESS(R) && GetFileAttributesW(Marker) != INVALID_FILE_ATTRIBUTES)
+    Step = 0;
+
+End:
+  if (Denied)
+    SetSecurityInfo(Acl, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, Original, NULL);
+  if (Step) fprintf(stderr, "POSIX lower directory retry: %ls step=%d status=0x%08lX last=%lu\n",
+                    Src, Step, (ULONG)R, GetLastError());
+  if (Acl != INVALID_HANDLE_VALUE) CloseHandle(Acl);
+  if (Source != INVALID_HANDLE_VALUE) CloseHandle(Source);
+  if (Saved) LocalFree(Saved);
+  free(Marker);
+  return Step ? 197 : 0;
+}
+
 static int RunPosixProbe(int argc, wchar_t **argv) {
+  if (argc == 7 && !wcscmp(argv[1], L"--posix-lower-dir-retry"))
+    return TestPosixLowerDirectoryRetry(argv[2], argv[3], argv[4], argv[5], argv[6]);
   if (argc == 9 && !wcscmp(argv[1], L"--posix-lower-shadow"))
     return TestPosixLowerShadow(argv[2], argv[3], argv[4], argv[5],
                                 !wcscmp(argv[6], L"directory"), !wcscmp(argv[7], L"directory"),

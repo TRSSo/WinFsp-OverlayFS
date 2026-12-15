@@ -4160,6 +4160,25 @@ static NTSTATUS RenameUpperPosix(HANDLE Source, PCWSTR To, ULONG Flags) {
   return R;
 }
 
+static NTSTATUS CheckUpperDirectoryIdentity(const OVL_DESC *Desc) {
+  HANDLE Current = OpenUnderlying(Desc->UpperPath, TRUE, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                   FILE_OPEN_REPARSE_POINT);
+  if (Current == INVALID_HANDLE_VALUE) {
+    DWORD Error = GetLastError();
+    return MissingPath(Error) ? STATUS_FILE_DELETED : W32Err(Error);
+  }
+  BY_HANDLE_FILE_INFORMATION Before, Now;
+  NTSTATUS R = STATUS_SUCCESS;
+  if (!GetFileInformationByHandle(Desc->Handle, &Before) || !GetFileInformationByHandle(Current, &Now))
+    R = W32Err(GetLastError());
+  else if (!(Before.nFileIndexHigh || Before.nFileIndexLow) ||
+           Before.dwVolumeSerialNumber != Now.dwVolumeSerialNumber ||
+           Before.nFileIndexHigh != Now.nFileIndexHigh || Before.nFileIndexLow != Now.nFileIndexLow)
+    R = STATUS_FILE_DELETED;
+  CloseHandle(Current);
+  return R;
+}
+
 /* 重命名文件或目录 (处理跨层移动及 whiteout 更新) */
 static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
                           PCWSTR FileName, PCWSTR NewFileName,
@@ -4214,6 +4233,14 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   R = CaseOnly ? STATUS_SUCCESS : ResolveMutationLower(&Source, NULL);
   if (!NT_SUCCESS(R))
     return R;
+  ULONG ExtendedFlags = CaseOnly || Link ? 0 : NativeRenameFlags(Fs, ReplaceIfExists);
+  if (ExtendedFlags == 2 && Desc->IsDirectory && Desc->UpperExists && HasLowerDirectory(&Source)) {
+    /* Copy-up walks the old pathname. Refuse it if that name no longer
+       denotes the opened upper directory, before modifying either name. */
+    R = CheckUpperDirectoryIdentity(Desc);
+    if (!NT_SUCCESS(R))
+      return R;
+  }
   /* An upper destination can hide a lower entry from the collision check.
      Resolve the metadata that the renamed handle will need before moving. */
   BOOLEAN LowerHidden;
@@ -4279,8 +4306,7 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     /* Merged directories still require pathname-based copy-up and marker handling. */
     BOOLEAN NativeSource = !Desc->IsDirectory ||
         (!ReplaceIfExists && Desc->UpperExists && Source.LowerAttributes == INVALID_FILE_ATTRIBUTES);
-    ULONG NativeFlags = NativeSource && !CaseOnly && !Link ?
-        NativeRenameFlags(Fs, ReplaceIfExists) : 0;
+    ULONG NativeFlags = NativeSource ? ExtendedFlags : 0;
     if (CaseOnly || Link) {
       R = RenameUpperHandle(StagedLink ? UpperHandle : Desc->Handle, NewUpper);
     } else if (NativeFlags) {
@@ -4425,21 +4451,7 @@ static NTSTATUS CheckDirectoryGeneration(OVL_DESC *Desc) {
     if (Attr != INVALID_FILE_ATTRIBUTES && !(Attr & FILE_ATTRIBUTE_DIRECTORY))
       return STATUS_FILE_DELETED;
   } else {
-    HANDLE Current = OpenUnderlying(Desc->UpperPath, TRUE, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                                     FILE_OPEN_REPARSE_POINT);
-    if (Current == INVALID_HANDLE_VALUE) {
-      DWORD Error = GetLastError();
-      return MissingPath(Error) ? STATUS_FILE_DELETED : W32Err(Error);
-    }
-    BY_HANDLE_FILE_INFORMATION Before, Now;
-    NTSTATUS R = STATUS_SUCCESS;
-    if (!GetFileInformationByHandle(Desc->Handle, &Before) || !GetFileInformationByHandle(Current, &Now))
-      R = W32Err(GetLastError());
-    else if (!(Before.nFileIndexHigh || Before.nFileIndexLow) ||
-             Before.dwVolumeSerialNumber != Now.dwVolumeSerialNumber ||
-             Before.nFileIndexHigh != Now.nFileIndexHigh || Before.nFileIndexLow != Now.nFileIndexLow)
-      R = STATUS_FILE_DELETED;
-    CloseHandle(Current);
+    NTSTATUS R = CheckUpperDirectoryIdentity(Desc);
     if (!NT_SUCCESS(R))
       return R;
   }

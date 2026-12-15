@@ -2,6 +2,9 @@
 
 function New-PosixSeed($Seed) {
     foreach ($phase in @('write', 'remount')) {
+        $merged = Join-Path $seed "posix-dir-anchor-$Phase-merged-left\source"
+        $null = [IO.Directory]::CreateDirectory($merged)
+        [IO.File]::WriteAllText((Join-Path $merged 'lower-child'), 'l')
         [IO.File]::WriteAllText((Join-Path $seed "legacy-readonly-delete-$Phase-shadow"), 'l')
         foreach ($layer in @('upper', 'lower')) {
             foreach ($layout in @('same', 'cross')) {
@@ -400,19 +403,26 @@ function Test-PosixRenameAnchor($Mount, $Upper, $Label, $Phase) {
     Write-Host "PASS POSIX rename destination anchor / $Label / $Phase"
 }
 
-function Test-PosixDirectoryRenameAnchor($Mount, $Upper, $Label, $Phase) {
-    $left = "posix-dir-anchor-$Phase-left"
-    $right = "posix-dir-anchor-$Phase-right"
-    $src = "$left\source"
-    $dst = "$left\dest"
-    $backingSrc = Join-Path $Upper $src
-    $null = [IO.Directory]::CreateDirectory($backingSrc)
-    $null = [IO.Directory]::CreateDirectory((Join-Path $Upper $right))
-    [IO.File]::WriteAllText((Join-Path $backingSrc 'child'), 'a')
-    & $copyProbe '--posix-directory-rename-anchor' ([IO.Path]::Combine($Mount, $src)) ([IO.Path]::Combine($Mount, $dst)) $backingSrc (Join-Path $Upper "$right\relocated") (Join-Path $Upper $dst) (Join-Path $Upper "$right\dest")
-    if ($LASTEXITCODE -ne 0) { throw "POSIX directory rename destination anchor failed: $Label / $Phase" }
-    Assert-Content $Mount "$dst\child" 'a'
-    Write-Host "PASS POSIX directory rename destination anchor / $Label / $Phase"
+function Test-PosixDirectoryRenameAnchor($Mount, $Upper, $Lower, $Label, $Phase) {
+    foreach ($kind in @('upper', 'merged')) {
+        $left = "posix-dir-anchor-$Phase-$kind-left"
+        $right = "posix-dir-anchor-$Phase-$kind-right"
+        $src = "$left\source"
+        $dst = "$left\dest"
+        $backingSrc = Join-Path $Upper $src
+        $null = [IO.Directory]::CreateDirectory($backingSrc)
+        $null = [IO.Directory]::CreateDirectory((Join-Path $Upper $right))
+        [IO.File]::WriteAllText((Join-Path $backingSrc 'child'), 'a')
+        & $copyProbe '--posix-directory-rename-anchor' ([IO.Path]::Combine($Mount, $src)) ([IO.Path]::Combine($Mount, $dst)) $backingSrc (Join-Path $Upper "$right\relocated") (Join-Path $Upper $dst) (Join-Path $Upper "$right\dest") $kind
+        if ($LASTEXITCODE -ne 0) { throw "POSIX directory rename destination anchor failed: $Label / $Phase / $kind" }
+        Assert-Content $Mount "$dst\child" 'a'
+        if ($kind -eq 'merged') {
+            Assert-Content $Mount "$dst\lower-child" 'l'
+            Assert-Content $Lower "$src\lower-child" 'l'
+            if ([IO.Directory]::Exists((Join-Path $Mount $src))) { throw "Merged rename exposed old source: $src" }
+        }
+        Write-Host "PASS POSIX directory rename destination anchor / $Label / $Phase / $kind"
+    }
 }
 
 function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase) {
@@ -464,7 +474,7 @@ function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase
         Test-PosixRenameRollback $Mount $Upper $Lower $Label $Phase
         Test-PosixNoReplace $Mount $Upper $Lower $Label $Phase
         Test-PosixRenameAnchor $Mount $Upper $Label $Phase
-        Test-PosixDirectoryRenameAnchor $Mount $Upper $Label $Phase
+        Test-PosixDirectoryRenameAnchor $Mount $Upper $Lower $Label $Phase
         Test-ReadonlyRenameCases $Mount $Upper $Lower $Label $Phase
         Test-PosixDirectoryCases $Mount $Upper $Lower $Label $Phase
         Test-PosixLinkCases $Mount $Upper $Lower $Label $Phase

@@ -70,7 +70,11 @@ $known = @{
   # and MemFS pass; backing MoveFileExW rejects the retained mapped handles.
   # https://github.com/TRSSo/WinFsp-OverlayFS/actions/runs/49551756755/job/152567596325
   stream_rename_flipflop_test = 'stream-tests.c:1563:stream_rename_flipflop_dotest'
-  # The v2.2 WSL stat query on these mounts fails the upstream fallback assertion.
+  # WslFeatures is disabled on OverlayFS and stock passthrough. WinFsp v2.2
+  # returns STATUS_INVALID_PARAMETER for stat classes 68/70; the upstream
+  # fallback assertion only accepts INVALID_INFO_CLASS or NOT_IMPLEMENTED.
+  # Native NTFS, MemFS, and an OverlayFS diagnostic build with WslFeatures pass:
+  # https://github.com/TRSSo/WinFsp-OverlayFS/actions/runs/49673533463/job/153003725089
   wsl_stat_test = 'wsl-test.c:161:wsl_stat_dotest'
 }
 $failures = @()
@@ -116,7 +120,7 @@ foreach ($name in $expectedWarnings) {
     } elseif ($name -eq 'stream_rename_flipflop_test') {
       'OverlayFS mapped ADS directory rename'
     } elseif ($name -eq 'wsl_stat_test') {
-      'WSL stat compatibility'
+      'WinFsp passthrough without WslFeatures'
     } else { 'WinFsp passthrough' }
     Write-Host "::warning::Known ${control} assertion: $name at $($known[$name])"
     continue

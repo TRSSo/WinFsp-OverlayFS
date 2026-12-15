@@ -444,14 +444,19 @@ static NTSTATUS GetCopySecurity(PCWSTR Lower, SECURITY_DESCRIPTOR *Sd, PVOID *Ba
   return R;
 }
 
-static BOOLEAN QueryVolumeFeatures(PCWSTR Path, BOOLEAN *HasAcls, PBOOLEAN HasStreams,
-                                   PBOOLEAN HasEas) {
+static BOOL QueryVolumeFlags(PCWSTR Path, PDWORD Flags) {
   HANDLE H = OpenUnderlying(Path, TRUE, FILE_READ_ATTRIBUTES, 0);
   if (H == INVALID_HANDLE_VALUE)
     return FALSE;
-  DWORD Flags = 0;
-  BOOL Ok = GetVolumeInformationByHandleW(H, 0, 0, 0, 0, &Flags, NULL, 0);
+  BOOL Ok = GetVolumeInformationByHandleW(H, 0, 0, 0, 0, Flags, NULL, 0);
   CloseHandle(H);
+  return Ok;
+}
+
+static BOOLEAN QueryVolumeFeatures(PCWSTR Path, BOOLEAN *HasAcls, PBOOLEAN HasStreams,
+                                   PBOOLEAN HasEas) {
+  DWORD Flags = 0;
+  BOOL Ok = QueryVolumeFlags(Path, &Flags);
   if (Ok) {
     *HasAcls = !!(Flags & FILE_PERSISTENT_ACLS);
     if (HasStreams)
@@ -4541,6 +4546,7 @@ static VOID Usage(void) {
                   "选项:\n"
                   "  -m <挂载点>   盘符或目录 (默认为自动选择)\n"
                   "  -i <毫秒>     内核元数据缓存超时 (默认值 1000)\n"
+                  "  --posix       启用受支持的 POSIX 删除/替换 (默认关闭)\n"
                   "  -t <线程数>   分发线程数 (默认值 0)\n"
                   "  -d <级别>     调试日志级别\n"
                   "  -D <文件>     调试日志文件 (标准错误用 -)\n");
@@ -4554,9 +4560,12 @@ int wmain(int argc, wchar_t **argv) {
 
   PWSTR UpperArg = 0, LowerArg = 0, MountPoint = 0, DebugLogFile = 0;
   ULONG InfoTimeout = 1000, Threads = 0, DebugLog = 0;
+  BOOLEAN EnablePosix = FALSE;
 
   for (int i = 1; i < argc; i++) {
-    if (wcscmp(argv[i], L"-h") == 0) {
+    if (wcscmp(argv[i], L"--posix") == 0) {
+      EnablePosix = TRUE;
+    } else if (wcscmp(argv[i], L"-h") == 0) {
       Usage();
       return 0;
     } else if (i + 1 >= argc) {
@@ -4640,11 +4649,20 @@ int wmain(int argc, wchar_t **argv) {
     return 1;
   }
 
+  if (EnablePosix) {
+    DWORD Flags = 0;
+    if (!QueryVolumeFlags(g_UpperRoot, &Flags) || !(Flags & 0x400u)) {
+      /* FILE_SUPPORTS_POSIX_UNLINK_RENAME */
+      fprintf(stderr, "--posix requires POSIX unlink/rename support on the upper volume\n");
+      return 1;
+    }
+  }
+
   CleanCopyStages();
   InitializeCriticalSection(&g_CopyUpCs);
   g_StopEvent = CreateEventW(0, TRUE, FALSE, 0);
 
-  /* 卷参数: 面向性能, 关闭一切安全/高级特性 */
+  /* WinFsp 卷参数 */
   FSP_FSCTL_VOLUME_PARAMS Vp;
   memset(&Vp, 0, sizeof Vp);
   Vp.Version = sizeof Vp;
@@ -4672,7 +4690,9 @@ int wmain(int argc, wchar_t **argv) {
   Vp.DeviceControl = 0;
   Vp.UmFileContextIsUserContext2 = 1; /* 每打开实例一个描述符 */
   Vp.AllowOpenInKernelMode = 0;
-  Vp.PostDispositionWhenNecessaryOnly = 1;
+  Vp.SupportsPosixUnlinkRename = EnablePosix;
+  /* SetDelete must observe both extended requests and their cancellation. */
+  Vp.PostDispositionWhenNecessaryOnly = !EnablePosix;
   wcscpy_s(Vp.FileSystemName,
            sizeof Vp.FileSystemName / sizeof Vp.FileSystemName[0], g_Label);
 

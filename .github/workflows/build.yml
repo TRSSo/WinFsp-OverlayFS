@@ -94,10 +94,7 @@ jobs:
         $probe = Join-Path $env:RUNNER_TEMP 'copy-up-probe.exe'
         cl /utf-8 /O2 /W3 /I "${env:ProgramFiles(x86)}\WinFsp\inc" test/copy-up-probe.c "/Fo:$env:RUNNER_TEMP\copy-up-probe.obj" /link /LIBPATH:"${env:ProgramFiles(x86)}\WinFsp\lib" winfsp-x64.lib advapi32.lib "/OUT:$probe"
         if ($LASTEXITCODE -ne 0) { throw "Copy-up test helper build failed: $LASTEXITCODE" }
-        $posixProbe = Join-Path $env:RUNNER_TEMP 'posix-unlink-overlay.exe'
-        cl /utf-8 /O2 /W3 /I "${env:ProgramFiles(x86)}\WinFsp\inc" test/posix-unlink-overlay.c "/Fo:$env:RUNNER_TEMP\posix-unlink-overlay.obj" /link /LIBPATH:"${env:ProgramFiles(x86)}\WinFsp\lib" winfsp-x64.lib advapi32.lib "/OUT:$posixProbe"
-        if ($LASTEXITCODE -ne 0) { throw "POSIX test mount build failed: $LASTEXITCODE" }
-        ./test/mount-matrix.ps1 -OverlayPath $env:OUTPUT_NAME -CopyProbePath $probe -PosixMountPath $posixProbe -Benchmark:($env:RUN_MOUNT_BENCHMARK -eq 'true')
+        ./test/mount-matrix.ps1 -OverlayPath $env:OUTPUT_NAME -CopyProbePath $probe -Posix -Benchmark:($env:RUN_MOUNT_BENCHMARK -eq 'true')
 
     - name: Upload benchmark samples
       if: ${{ inputs.benchmark || startsWith(github.head_ref, 'perf/windows-') }}

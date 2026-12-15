@@ -530,6 +530,10 @@ function New-RelativeLinkFixture([string] $Path) {
     $null = [IO.Directory]::CreateSymbolicLink((Join-Path $Path 'alias-dir'), 'link-target')
     $null = [IO.File]::CreateSymbolicLink((Join-Path $Path 'lower-move-file'), 'link-target\value.txt')
     $null = [IO.Directory]::CreateSymbolicLink((Join-Path $Path 'lower-move-dir'), 'link-target')
+    foreach ($phase in @('write', 'remount')) {
+        $null = [IO.File]::CreateSymbolicLink((Join-Path $Path "posix-link-$Phase-lower-file"), 'link-target\value.txt')
+        $null = [IO.Directory]::CreateSymbolicLink((Join-Path $Path "posix-link-$Phase-lower-dir"), 'link-target')
+    }
     $null = [IO.File]::CreateSymbolicLink((Join-Path $Path 'alias-loop'), 'alias-loop')
     $null = [IO.File]::CreateSymbolicLink((Join-Path $Path 'alias-outside'), '..\outside-probe.txt')
     $shadow = Join-Path $Path 'shadow-dir'

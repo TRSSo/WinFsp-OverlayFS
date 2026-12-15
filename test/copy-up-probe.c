@@ -2505,7 +2505,63 @@ End:
 }
 
 
+
+static int TestPosixLinkUnlink(PCWSTR Path, BOOL Directory) {
+  DWORD Options = FILE_FLAG_OPEN_REPARSE_POINT |
+                  (Directory ? FILE_FLAG_BACKUP_SEMANTICS : 0);
+  HANDLE Old = INVALID_HANDLE_VALUE, Del = INVALID_HANDLE_VALUE, New = INVALID_HANDLE_VALUE;
+  BYTE Before[MAXIMUM_REPARSE_DATA_BUFFER_SIZE], After[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+  DWORD B, A, Attr;
+  ULONG Disposition = 3;
+  int Step = 1;
+  Old = CreateFileW(Path, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, Options, NULL);
+  Del = CreateFileW(Path, DELETE, OVL_SHARE, NULL, OPEN_EXISTING, Options, NULL);
+  if (Old == INVALID_HANDLE_VALUE || Del == INVALID_HANDLE_VALUE ||
+      !DeviceIoControl(Old, FSCTL_GET_REPARSE_POINT, NULL, 0, Before, sizeof Before, &B, NULL))
+    goto End;
+  Step = 2;
+  if (!SetFileInformationByHandle(Del, FileDispositionInfoEx, &Disposition, sizeof Disposition))
+    goto End;
+  CloseHandle(Del);
+  Del = INVALID_HANDLE_VALUE;
+  Step = 3;
+  if (GetFileAttributesW(Path) != INVALID_FILE_ATTRIBUTES || GetLastError() != ERROR_FILE_NOT_FOUND)
+    goto End;
+  if (Directory) {
+    if (!CreateDirectoryW(Path, NULL))
+      goto End;
+  } else {
+    New = OpenPosixProbeFile(Path, GENERIC_WRITE, CREATE_NEW);
+    if (!WritePosixProbeByte(New, 'n'))
+      goto End;
+    CloseHandle(New);
+    New = INVALID_HANDLE_VALUE;
+  }
+  Step = 4;
+  Attr = GetFileAttributesW(Path);
+  if (Attr == INVALID_FILE_ATTRIBUTES || (Attr & FILE_ATTRIBUTE_REPARSE_POINT) ||
+      !DeviceIoControl(Old, FSCTL_GET_REPARSE_POINT, NULL, 0, After, sizeof After, &A, NULL) ||
+      A != B || memcmp(Before, After, B))
+    goto End;
+  CloseHandle(Old);
+  Old = INVALID_HANDLE_VALUE;
+  if ((Directory ? RemoveDirectoryW(Path) : DeleteFileW(Path)) &&
+      GetFileAttributesW(Path) == INVALID_FILE_ATTRIBUTES &&
+      GetLastError() == ERROR_FILE_NOT_FOUND)
+    Step = 0;
+
+End:
+  if (Step) fprintf(stderr, "POSIX reparse unlink: %ls step=%d last=%lu\n", Path, Step, GetLastError());
+  if (New != INVALID_HANDLE_VALUE) CloseHandle(New);
+  if (Del != INVALID_HANDLE_VALUE) CloseHandle(Del);
+  if (Old != INVALID_HANDLE_VALUE) CloseHandle(Old);
+  return Step ? 187 : 0;
+}
+
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 4 && !wcscmp(argv[1], L"--posix-link"))
+    return TestPosixLinkUnlink(argv[3], !wcscmp(argv[2], L"dir"));
   if (argc == 5 && !wcscmp(argv[1], L"--posix-ads"))
     return TestPosixAds(argv[4], !wcscmp(argv[3], L"directory"), !wcscmp(argv[2], L"overlay"));
   if ((argc == 4 || argc == 5) && !wcscmp(argv[1], L"--posix-directory"))

@@ -175,6 +175,50 @@ function Test-PosixDirectoryCases($Mount, $Upper, $Lower, $Label, $Phase) {
     }
 }
 
+function Test-PosixLinkCases($Mount, $Upper, $Lower, $Label, $Phase) {
+    $targetName = "posix-link-target-$Phase"
+    $target = Join-Path $Mount $targetName
+    $outside = Join-Path $root "posix-link-outside-$Label-$Phase"
+    $null = [IO.Directory]::CreateDirectory($target)
+    $null = [IO.Directory]::CreateDirectory($outside)
+    [IO.File]::WriteAllText((Join-Path $target 'value.txt'), 'relative target')
+    [IO.File]::WriteAllText((Join-Path $outside 'value.txt'), 'junction target')
+    foreach ($kind in @('shadow', 'dir', 'junction', 'lower-file', 'lower-dir')) {
+        $name = "posix-link-$Phase-$kind"
+        $path = Join-Path $Mount $name
+        $isDir = $kind -in @('dir', 'junction', 'lower-dir')
+        $type = if ($isDir) { 'dir' } else { 'file' }
+        if ($kind -eq 'shadow') {
+            [IO.File]::WriteAllBytes((Join-Path $Upper $name), [byte[]]::new(0))
+            & $copyProbe '--link-control' 'create' $path "$targetName\value.txt" 'file'
+        } elseif ($kind -eq 'dir') {
+            $null = [IO.Directory]::CreateDirectory($path)
+            & $copyProbe '--link-control' 'create' $path $targetName 'dir'
+        } elseif ($kind -eq 'junction') {
+            $null = [IO.Directory]::CreateDirectory($path)
+            & $copyProbe '--link-control' 'raw-set' $path $outside 'dir'
+        }
+        if ($kind -notlike 'lower-*' -and $LASTEXITCODE -ne 0) { throw "POSIX link setup failed: $kind" }
+        $expected = switch ($kind) {
+            'junction' { 'junction target' }
+            { $_ -like 'lower-*' } { Assert-Content $Lower 'link-target\value.txt' 'lower'; [IO.File]::ReadAllText((Join-Path $Mount 'link-target\value.txt')) }
+            default { 'relative target' }
+        }
+        $livePath = if ($isDir) { Join-Path $path 'value.txt' } else { $path }
+        Assert-Content ([IO.Path]::GetDirectoryName($livePath)) ([IO.Path]::GetFileName($livePath)) $expected
+        & $copyProbe '--posix-link' $type $path
+        if ($LASTEXITCODE -ne 0) { throw "POSIX reparse unlink failed: $Label / $Phase / $kind" }
+        Assert-Content $target 'value.txt' 'relative target'
+        Assert-Content $outside 'value.txt' 'junction target'
+        Assert-Content $Lower 'link-target\value.txt' 'lower'
+        if ($kind -eq 'shadow') { Assert-Content $Lower $name 'covered' }
+        if ($kind -like 'lower-*' -and !(Get-Item -LiteralPath (Join-Path $Lower $name) -Force).LinkTarget) {
+            throw "POSIX unlink removed the lower link itself: $name"
+        }
+        Write-Host "PASS POSIX reparse unlink / $Label / $Phase / $kind"
+    }
+}
+
 function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase) {
     $cases = @('upper', 'shadow', 'lower')
     foreach ($kind in $cases) {
@@ -219,6 +263,7 @@ function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase
             }
         }
         Test-PosixDirectoryCases $Mount $Upper $Lower $Label $Phase
+        Test-PosixLinkCases $Mount $Upper $Lower $Label $Phase
         foreach ($mode in @('native', 'overlay')) {
             $parent = if ($mode -eq 'native') { $Upper } else { $Mount }
             foreach ($hostKind in @('file', 'directory')) {
@@ -546,6 +591,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $seed 'ordinary-cross-left\move.txt'), 'moved')
     [IO.File]::WriteAllText((Join-Path $seed 'ordinary-cross-right\anchor.txt'), 'anchor')
     foreach ($phase in @('write', 'remount')) {
+        [IO.File]::WriteAllText((Join-Path $seed "posix-link-$Phase-shadow"), 'covered')
         foreach ($kind in @('shadow', 'lower', 'lower-child', 'markers')) {
             $dir = Join-Path $seed "posix-directory-$Phase-$kind"
             $null = [IO.Directory]::CreateDirectory($dir)

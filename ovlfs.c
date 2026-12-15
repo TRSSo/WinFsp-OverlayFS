@@ -2283,25 +2283,34 @@ static NTSTATUS CheckPosixDirectoryDelete(const OVL_DESC *View, BOOLEAN *Staged)
 /* ReOpenFile can reject an open directory even when pathname open works.
    Do not use that fallback unless both handles identify the very same
    object, with a real file ID. The new handle pins it after verification. */
-static HANDLE ReopenPosixDelete(const OVL_DESC *Desc) {
+static BOOL SamePosixDeleteObject(const OVL_DESC *Desc, HANDLE H, BOOLEAN Link) {
+  BY_HANDLE_FILE_INFORMATION Old, New;
+  DWORD Type = (Desc->IsDirectory ? FILE_ATTRIBUTE_DIRECTORY : 0) |
+               (Link ? FILE_ATTRIBUTE_REPARSE_POINT : 0);
+  return GetFileInformationByHandle(Desc->Handle, &Old) &&
+         GetFileInformationByHandle(H, &New) &&
+         (Old.nFileIndexHigh || Old.nFileIndexLow) &&
+         Old.dwVolumeSerialNumber == New.dwVolumeSerialNumber &&
+         Old.nFileIndexHigh == New.nFileIndexHigh && Old.nFileIndexLow == New.nFileIndexLow &&
+         (New.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == Type;
+}
+
+static HANDLE ReopenPosixDelete(const OVL_DESC *Desc, BOOLEAN Link) {
   DWORD Options = FILE_FLAG_OPEN_REPARSE_POINT |
       (Desc->IsDirectory ? FILE_FLAG_BACKUP_SEMANTICS : 0);
   HANDLE H = ReOpenFile(Desc->Handle, DELETE | SYNCHRONIZE, OVL_SHARE, Options);
-  if (H != INVALID_HANDLE_VALUE || !Desc->IsDirectory)
+  if (H != INVALID_HANDLE_VALUE) {
+    if (!Link || SamePosixDeleteObject(Desc, H, TRUE))
+      return H;
+    CloseHandle(H);
+  } else if (!Desc->IsDirectory && !Link)
     return H;
 
   H = CreateFileW(Desc->UpperPath, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                   OVL_SHARE, NULL, OPEN_EXISTING, Options, NULL);
   if (H == INVALID_HANDLE_VALUE)
     return H;
-  BY_HANDLE_FILE_INFORMATION Old, New;
-  if (GetFileInformationByHandle(Desc->Handle, &Old) &&
-      GetFileInformationByHandle(H, &New) &&
-      (Old.nFileIndexHigh || Old.nFileIndexLow) &&
-      Old.dwVolumeSerialNumber == New.dwVolumeSerialNumber &&
-      Old.nFileIndexHigh == New.nFileIndexHigh && Old.nFileIndexLow == New.nFileIndexLow &&
-      (New.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ==
-          FILE_ATTRIBUTE_DIRECTORY)
+  if (SamePosixDeleteObject(Desc, H, Link))
     return H;
   CloseHandle(H);
   SetLastError(ERROR_ACCESS_DENIED);
@@ -2334,12 +2343,14 @@ static NTSTATUS OvlSetDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR File
   FILE_ATTRIBUTE_TAG_INFO Info;
   if (!GetFileInformationByHandleEx(Desc->Handle, FileAttributeTagInfo, &Info, sizeof Info))
     return W32Err(GetLastError());
-  if (Info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+  BOOLEAN Link = !!(Info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
+  if (Link && Info.ReparseTag != IO_REPARSE_TAG_SYMLINK &&
+      Info.ReparseTag != IO_REPARSE_TAG_MOUNT_POINT && Info.ReparseTag != OPAQUE_GUID_TAG)
     return STATUS_NOT_SUPPORTED;
   if ((Info.FileAttributes & FILE_ATTRIBUTE_READONLY) && !(Flags & 0x10))
     return STATUS_CANNOT_DELETE;
 
-  if (Desc->IsDirectory) {
+  if (Desc->IsDirectory && !Link) {
     OVL_DESC View = *Desc;
     PWSTR Temporary;
     NTSTATUS R = ResolveMutationLower(&View, &Temporary);
@@ -2354,7 +2365,7 @@ static NTSTATUS OvlSetDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR File
     /* Acquire the handle while failures can still be returned. Never close
        the descriptor's data handle during Cleanup; paging may outlive it. */
     if (!Desc->PosixDeleteHandle) {
-      HANDLE H = ReopenPosixDelete(Desc);
+      HANDLE H = ReopenPosixDelete(Desc, Link);
       if (H == INVALID_HANDLE_VALUE)
         return W32Err(GetLastError());
       Desc->PosixDeleteHandle = H;
@@ -3441,8 +3452,13 @@ static VOID DeletePosixEntry(OVL_DESC *Desc) {
   HANDLE Marker = NULL;
   BOOLEAN Stage = FALSE;
   NTSTATUS R = ResolveMutationLower(&View, &Temporary);
-  if (NT_SUCCESS(R) && View.IsDirectory)
-    R = CheckPosixDirectoryDelete(&View, &Stage);
+  if (NT_SUCCESS(R) && View.IsDirectory) {
+    FILE_ATTRIBUTE_TAG_INFO Info;
+    if (!GetFileInformationByHandleEx(Desc->Handle, FileAttributeTagInfo, &Info, sizeof Info))
+      R = W32Err(GetLastError());
+    else if (!(Info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+      R = CheckPosixDirectoryDelete(&View, &Stage);
+  }
   if (NT_SUCCESS(R) && View.LowerAttributes != INVALID_FILE_ATTRIBUTES)
     R = PrepareWhiteout(View.RelName, &Marker);
   if (NT_SUCCESS(R) && View.UpperExists) {

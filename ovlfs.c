@@ -1006,7 +1006,7 @@ static NTSTATUS MergedLookup(PCWSTR Rel, PDWORD Attr) {
 /* ------------------------------------------------------------------ */
 
 /* Read the lower directory before creating its upper counterpart. */
-static NTSTATUS StageDirectoryStreams(HANDLE Source, PCWSTR Lower, PCWSTR Upper,
+static NTSTATUS StageDirectoryMetadata(HANDLE Source, PCWSTR Lower, PCWSTR Upper,
                                       SECURITY_ATTRIBUTES *Sa, FILE_BASIC_INFO *Basic,
                                       PBOOLEAN Handled);
 
@@ -1020,7 +1020,8 @@ static NTSTATUS CheckUpperDirectoryCollision(PCWSTR Upper) {
 }
 
 static NTSTATUS CopyUpperDirectory(PCWSTR Lower, DWORD LowerAttr, PCWSTR Upper) {
-  HANDLE Sh = CreateFileW(Lower, FILE_READ_ATTRIBUTES, OVL_SHARE, NULL, OPEN_EXISTING,
+  HANDLE Sh = CreateFileW(Lower, FILE_READ_ATTRIBUTES | (g_LowerHasEas ? FILE_READ_EA : 0),
+                          OVL_SHARE, NULL, OPEN_EXISTING,
                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
   if (Sh == INVALID_HANDLE_VALUE)
     return W32Err(GetLastError());
@@ -1048,8 +1049,8 @@ static NTSTATUS CopyUpperDirectory(PCWSTR Lower, DWORD LowerAttr, PCWSTR Upper) 
   }
   SECURITY_ATTRIBUTES Sa = {sizeof Sa, &Sd, FALSE};
   BOOLEAN Handled = FALSE;
-  if (g_LowerHasStreams)
-    R = StageDirectoryStreams(Sh, Lower, Upper, &Sa, &Basic, &Handled);
+  if (g_LowerHasStreams || g_LowerHasEas)
+    R = StageDirectoryMetadata(Sh, Lower, Upper, &Sa, &Basic, &Handled);
   CloseHandle(Sh);
   if (Handled || !NT_SUCCESS(R)) {
     free(Backing);
@@ -1523,21 +1524,55 @@ static NTSTATUS CopyNamedStreams(HANDLE Source, PCWSTR Src, PCWSTR Stage, PVOID 
   return R;
 }
 
-/* A directory with streams must be populated off-name, like a file.
-   Ordinary directories still use the direct, ACL-preserving create path. */
-static NTSTATUS StageDirectoryStreams(HANDLE Source, PCWSTR Lower, PCWSTR Upper,
-                                      SECURITY_ATTRIBUTES *Sa, FILE_BASIC_INFO *Basic,
-                                      PBOOLEAN Handled) {
-  PVOID List;
-  DWORD Capacity;
-  NTSTATUS R = QueryBackingStreams(Source, &List, &Capacity);
-  if (!NT_SUCCESS(R) || !List)
+/* A short or failing EA query never publishes a partial attribute list. */
+#define OVL_EA_CAPACITY (64 * 1024)
+
+static NTSTATUS QueryBackingEas(HANDLE Source, PVOID Buffer, PULONG Length) {
+  *Length = 0;
+  IO_STATUS_BLOCK Io = {0};
+  NTSTATUS R = g_QueryEa(Source, &Io, Buffer, OVL_EA_CAPACITY, FALSE, NULL, 0, NULL, TRUE);
+  if (R == STATUS_NO_EAS_ON_FILE || R == STATUS_NO_MORE_EAS)
+    return STATUS_SUCCESS;
+  if (!NT_SUCCESS(R))
     return R;
+  if (Io.Information > OVL_EA_CAPACITY)
+    return STATUS_EA_CORRUPT_ERROR;
+  *Length = (ULONG)Io.Information;
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS SetBackingEas(HANDLE Stage, PVOID Buffer, ULONG Length) {
+  IO_STATUS_BLOCK Io = {0};
+  return g_SetEa(Stage, &Io, Buffer, Length);
+}
+
+static NTSTATUS CopyFileEas(HANDLE Source, HANDLE Stage, PVOID Buffer) {
+  ULONG Length;
+  NTSTATUS R = QueryBackingEas(Source, Buffer, &Length);
+  return NT_SUCCESS(R) && Length ? SetBackingEas(Stage, Buffer, Length) : R;
+}
+
+/* Populate streams and EAs off-name. Keep the direct create path for
+   lower directories that have neither. */
+static NTSTATUS StageDirectoryMetadata(HANDLE Source, PCWSTR Lower, PCWSTR Upper,
+                                        SECURITY_ATTRIBUTES *Sa, FILE_BASIC_INFO *Basic,
+                                        PBOOLEAN Handled) {
+  PVOID List = NULL, Eas = NULL, Buffer = NULL;
+  DWORD Capacity = 0;
+  ULONG EaLength = 0;
+  PWSTR Dir = NULL, Stage = NULL;
+  NTSTATUS R = STATUS_SUCCESS;
+  if (g_LowerHasStreams)
+    R = QueryBackingStreams(Source, &List, &Capacity);
+  if (NT_SUCCESS(R) && g_LowerHasEas) {
+    Eas = malloc(OVL_EA_CAPACITY);
+    R = Eas ? QueryBackingEas(Source, Eas, &EaLength) : STATUS_NO_MEMORY;
+  }
+  if (!NT_SUCCESS(R) || (!List && !EaLength))
+    goto done;
 
   *Handled = TRUE;
-  PVOID Buffer = malloc(COPY_BUF_SIZE);
-  PWSTR Dir = NULL, Stage = NULL;
-  if (!Buffer)
+  if (List && !(Buffer = malloc(COPY_BUF_SIZE)))
     R = STATUS_NO_MEMORY;
   else
     R = EnsureStageDirectory(&Dir);
@@ -1558,14 +1593,17 @@ static NTSTATUS StageDirectoryStreams(HANDLE Source, PCWSTR Lower, PCWSTR Upper,
         break;
     }
     if (Stage) {
-      HANDLE H = CreateFileW(Stage, DELETE | FILE_WRITE_ATTRIBUTES,
+      DWORD Access = DELETE | FILE_WRITE_ATTRIBUTES | (EaLength ? FILE_WRITE_EA : 0);
+      HANDLE H = CreateFileW(Stage, Access,
                              FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
                              FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
       if (H == INVALID_HANDLE_VALUE) {
         R = W32Err(GetLastError());
         RemoveDirectoryW(Stage);
       } else {
-        R = CopyStreamList(Source, Lower, Stage, Buffer, List, Capacity);
+        R = EaLength ? SetBackingEas(H, Eas, EaLength) : STATUS_SUCCESS;
+        if (NT_SUCCESS(R) && List)
+          R = CopyStreamList(Source, Lower, Stage, Buffer, List, Capacity);
         if (NT_SUCCESS(R) &&
             !SetFileInformationByHandle(H, FileBasicInfo, Basic, sizeof *Basic))
           R = W32Err(GetLastError());
@@ -1581,26 +1619,13 @@ static NTSTATUS StageDirectoryStreams(HANDLE Source, PCWSTR Lower, PCWSTR Upper,
       }
     }
   }
+done:
   free(Stage);
   free(Dir);
   free(Buffer);
   free(List);
+  free(Eas);
   return R;
-}
-
-/* Pass the complete Windows EA list verbatim. Both handles are synchronous
-   with generic EA access. A buffer error aborts copy-up, never copies a prefix. */
-static NTSTATUS CopyFileEas(HANDLE Source, HANDLE Stage, PVOID Buffer) {
-  const ULONG Capacity = 64 * 1024;
-  IO_STATUS_BLOCK Io = {0};
-  NTSTATUS R = g_QueryEa(Source, &Io, Buffer, Capacity, FALSE, NULL, 0, NULL, TRUE);
-  if (R == STATUS_NO_EAS_ON_FILE || R == STATUS_NO_MORE_EAS)
-    return STATUS_SUCCESS;
-  if (!NT_SUCCESS(R) || !Io.Information)
-    return R;
-  if (Io.Information > Capacity)
-    return STATUS_EA_CORRUPT_ERROR;
-  return g_SetEa(Stage, &Io, Buffer, (ULONG)Io.Information);
 }
 
 /* 底层文件数据流复制 (用于 copy-up) */

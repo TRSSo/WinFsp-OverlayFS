@@ -83,6 +83,15 @@ static BOOL FailLinkPublication;
 
 static BOOL WINAPI TestSetFileInfo(HANDLE File, FILE_INFO_BY_HANDLE_CLASS Class,
                                    LPVOID Info, DWORD Size) {
+  if (Class == FileRenameInfo && DirectoryCollisionPath &&
+      Size >= FIELD_OFFSET(FILE_RENAME_INFO, FileName)) {
+    FILE_RENAME_INFO *Rename = Info;
+    SIZE_T Bytes = wcslen(DirectoryCollisionPath) * sizeof(WCHAR);
+    if (Rename->FileNameLength == Bytes &&
+        Bytes <= Size - FIELD_OFFSET(FILE_RENAME_INFO, FileName) &&
+        !memcmp(Rename->FileName, DirectoryCollisionPath, Bytes))
+      TestCreateDirectory(DirectoryCollisionPath, NULL);
+  }
   if (Class == FileRenameInfo && FailLinkPublication) {
     SetLastError(ERROR_SHARING_VIOLATION);
     return FALSE;
@@ -1442,8 +1451,10 @@ static int NativeEaProbe(PCWSTR Mode, PCWSTR Path) {
 /* The DwarFS fixture has one or more real entries. Match the full list
    length and bytes, using zeroed buffers for backing alignment padding. */
 static int MatchBackingEas(PCWSTR Source, PCWSTR Copy) {
-  HANDLE L = CreateFileW(Source, FILE_READ_EA, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
-  HANDLE U = CreateFileW(Copy, FILE_READ_EA, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  HANDLE L = CreateFileW(Source, FILE_READ_EA, OVL_SHARE, NULL, OPEN_EXISTING,
+                          FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  HANDLE U = CreateFileW(Copy, FILE_READ_EA, OVL_SHARE, NULL, OPEN_EXISTING,
+                          FILE_FLAG_BACKUP_SEMANTICS, NULL);
   BOOL Same = FALSE;
   if (L != INVALID_HANDLE_VALUE && U != INVALID_HANDLE_VALUE) {
     IO_STATUS_BLOCK A = {0}, B = {0};
@@ -1477,23 +1488,25 @@ static NTSTATUS NTAPI DenyEaWrite(HANDLE H, PIO_STATUS_BLOCK Io, PVOID B, ULONG 
   return STATUS_ACCESS_DENIED;
 }
 
-static int TestEaCopy(void) {
-  PWSTR Src = StrCat2(g_LowerRoot, L"\\ea-copy-probe.bin");
-  PWSTR Dst = StrCat2(g_UpperRoot, L"\\ea-copy-probe.bin");
+static int TestEaCopy(BOOLEAN Directory) {
+  PCWSTR Name = Directory ? L"\\ea-copy-dir-probe" : L"\\ea-copy-probe.bin";
+  PWSTR Src = StrCat2(g_LowerRoot, Name);
+  PWSTR Dst = StrCat2(g_UpperRoot, Name);
+  NTSTATUS (*Copy)(PCWSTR, DWORD, PCWSTR) = Directory ? CopyUpperDirectory : CopyFileRaw;
   if (!g_LowerHasEas || !Src || !Dst)
     return 153;
   const DWORD Attr = GetFileAttributesW(Src);
   OVL_QUERY_EA Query = g_QueryEa;
   OVL_SET_EA Set = g_SetEa;
   g_QueryEa = DenyEaRead;
-  NTSTATUS R = CopyFileRaw(Src, Attr, Dst);
+  NTSTATUS R = Copy(Src, Attr, Dst);
   g_QueryEa = Query;
   BOOL Good = R == STATUS_ACCESS_DENIED && GetFileAttributesW(Dst) == INVALID_FILE_ATTRIBUTES;
   g_SetEa = DenyEaWrite;
-  R = CopyFileRaw(Src, Attr, Dst);
+  R = Copy(Src, Attr, Dst);
   g_SetEa = Set;
   Good = Good && R == STATUS_ACCESS_DENIED && GetFileAttributesW(Dst) == INVALID_FILE_ATTRIBUTES;
-  R = CopyFileRaw(Src, Attr, Dst);
+  R = Copy(Src, Attr, Dst);
   Good = Good && NT_SUCCESS(R) && !NativeEaProbe(L"check", Src) && !NativeEaProbe(L"check", Dst);
   free(Dst);
   free(Src);
@@ -1544,7 +1557,9 @@ int wmain(int argc, wchar_t **argv) {
     } else if (!wcscmp(argv[3], L"copy-stream-success")) {
       Result = TestStreamCopy(TRUE);
     } else if (!wcscmp(argv[3], L"copy-ea-failure-retry")) {
-      Result = TestEaCopy();
+      Result = TestEaCopy(FALSE);
+      if (!Result)
+        Result = TestEaCopy(TRUE);
     } else if (!wcscmp(argv[3], L"copy-source-time")) {
       Result = TestCopySourceTimeError();
     } else if (!wcscmp(argv[3], L"lower-link-rollback")) {

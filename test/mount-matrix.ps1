@@ -94,13 +94,14 @@ function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase
         $name = "posix-probe-$Phase-$kind"
         if ($kind -ne 'lower') { [IO.File]::WriteAllText((Join-Path $Upper $name), 'u') }
     }
+    # O: is not visible to the PowerShell provider until the mount is ready.
+    $ready = [IO.Path]::Combine($Mount, 'config.txt')
     $server = Start-Filesystem $posixExe @('-l', $Lower, '-u', $Upper, '-m', $MountPoint)
-    $ready = Join-Path $Mount 'config.txt'
     try {
         Wait-Path $ready $server
         foreach ($kind in $cases) {
             $name = "posix-probe-$Phase-$kind"
-            & $copyProbe '--posix-mounted-unlink' $kind (Join-Path $Mount $name)
+            & $copyProbe '--posix-mounted-unlink' $kind ([IO.Path]::Combine($Mount, $name))
             if ($LASTEXITCODE -ne 0) { throw "Mounted POSIX unlink failed: $Label / $Phase / $kind" }
             Assert-Content $Upper $name 'n'
             if ($kind -ne 'upper') { Assert-Content $Lower $name 'l' }

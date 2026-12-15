@@ -5,6 +5,9 @@ function New-PosixSeed($Seed) {
         $retry = Join-Path $seed "posix-lower-dir-retry-$Phase-left\source"
         $null = [IO.Directory]::CreateDirectory($retry)
         [IO.File]::WriteAllText((Join-Path $retry 'lower-child'), 'l')
+        $partial = Join-Path $seed "posix-dir-copy-retry-$Phase-left\source\nested"
+        $null = [IO.Directory]::CreateDirectory($partial)
+        [IO.File]::WriteAllText((Join-Path $partial 'blocked'), 'l')
         $merged = Join-Path $seed "posix-dir-anchor-$Phase-merged-left\source"
         $null = [IO.Directory]::CreateDirectory($merged)
         [IO.File]::WriteAllText((Join-Path $merged 'lower-child'), 'l')
@@ -492,6 +495,23 @@ function Test-PosixLowerDirectoryRetry($Mount, $Upper, $Lower, $Label, $Phase) {
     Write-Host "PASS POSIX lower directory retry / $Label / $Phase"
 }
 
+function Test-PosixLowerDirectoryCopyRetry($Mount, $Upper, $Lower, $Label, $Phase) {
+    $left = "posix-dir-copy-retry-$Phase-left"
+    $right = "posix-dir-copy-retry-$Phase-right"
+    $src = "$left\source"
+    $dst = "$right\dest"
+    $whiteout = ([string][char]0xF03A) + 'whiteout' + [char]0xF02E
+    $lowerFile = "$src\nested\blocked"
+    $null = [IO.Directory]::CreateDirectory((Join-Path $Upper $left))
+    $null = [IO.Directory]::CreateDirectory((Join-Path $Upper $right))
+    & $copyProbe '--posix-lower-dir-copy-retry' ([IO.Path]::Combine($Mount, $src)) ([IO.Path]::Combine($Mount, $dst)) (Join-Path $Lower $lowerFile) (Join-Path $Upper "$src\nested") (Join-Path $Upper $dst) (Join-Path $Upper "$left\$whiteout\source")
+    if ($LASTEXITCODE -ne 0) { throw "POSIX partial directory copy retry failed: $Label / $Phase" }
+    Assert-Content $Mount "$dst\nested\blocked" 'l'
+    Assert-Content $Lower $lowerFile 'l'
+    if ([IO.Directory]::Exists((Join-Path $Mount $src))) { throw "POSIX copy retry exposed old lower directory: $src" }
+    Write-Host "PASS POSIX partial directory copy retry / $Label / $Phase"
+}
+
 function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase) {
     $cases = @('upper', 'shadow', 'lower')
     foreach ($kind in $cases) {
@@ -545,6 +565,7 @@ function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase
         Test-PosixLowerDirectoryShadow $Mount $Upper $Lower $Label $Phase
         Test-PosixLowerFileShadow $Mount $Upper $Lower $Label $Phase
         Test-PosixLowerDirectoryRetry $Mount $Upper $Lower $Label $Phase
+        Test-PosixLowerDirectoryCopyRetry $Mount $Upper $Lower $Label $Phase
         Test-ReadonlyRenameCases $Mount $Upper $Lower $Label $Phase
         Test-PosixDirectoryCases $Mount $Upper $Lower $Label $Phase
         Test-PosixLinkCases $Mount $Upper $Lower $Label $Phase

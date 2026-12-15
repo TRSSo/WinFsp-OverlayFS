@@ -3492,11 +3492,15 @@ static NTSTATUS EnsureUpperRecursive(PCWSTR Rel) {
     }
   }
 
-  R = CopyUpPath(Lower, Upper);
-  if (!NT_SUCCESS(R)) {
-    free(Upper);
-    free(Lower);
-    return R;
+  /* An existing upper directory already owns the directory metadata.
+     Only copy its lower children; do not publish a stage over an open dir. */
+  if (UpperAttr == INVALID_FILE_ATTRIBUTES) {
+    R = CopyUpPath(Lower, Upper);
+    if (!NT_SUCCESS(R)) {
+      free(Upper);
+      free(Lower);
+      return R;
+    }
   }
 
   PWSTR Pat = StrCat2(Lower, L"\\*");

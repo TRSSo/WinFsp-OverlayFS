@@ -38,6 +38,7 @@
 
 static PWSTR g_UpperRoot;
 static PWSTR g_LowerRoot;
+static PWSTR g_MountRoot;
 static WCHAR g_Label[32] = L"OverlayFS";
 static UINT64 g_AllocUnit = ALLOC_UNIT;
 static HANDLE g_StopEvent;
@@ -154,6 +155,22 @@ static PWSTR NormalizeRootDir(PCWSTR In) {
       ? StrCat2(L"\\\\?\\UNC\\", Full + 2)
       : StrCat2(L"\\\\?\\", Full);
   free(Full);
+  return Root;
+}
+
+/* Canonicalize the configured DOS mount name, not any caller-supplied path. */
+static PWSTR NormalizeMountRoot(PCWSTR Mount) {
+  WCHAR Drive[] = L"A:\\";
+  if (Mount && Mount[0] && Mount[1] == L':' && !Mount[2]) {
+    Drive[0] = Mount[0];
+    Mount = Drive;
+  }
+  PWSTR Root = Mount ? NormalizeRootDir(Mount) : NULL;
+  if (Root) {
+    SIZE_T Length = wcslen(Root);
+    while (Length > 4 && Root[Length - 1] == L'\\')
+      Root[--Length] = L'\0';
+  }
   return Root;
 }
 
@@ -2249,22 +2266,21 @@ static NTSTATUS OvlSetReparsePoint(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   if (Flags == SYMLINK_FLAG_RELATIVE) {
     R = ValidateLinkPath(Target, Characters, LinkParentDepth(Name), FALSE);
   } else if (Flags == 0) {
-    /* The FSD obtains this byte offset by checking the target device.
-       Do not infer membership from a DOS path prefix. */
-    FSP_FILE_SYSTEM_OPERATION_CONTEXT *Context = FspFileSystemGetOperationContext();
-    const FSP_FSCTL_TRANSACT_REQ *Request = Context ? Context->Request : NULL;
-    UINT16 Offset = Request && Request->Kind == FspFsctlTransactFileSystemControlKind &&
-        Request->Req.FileSystemControl.FsControlCode == FSCTL_SET_REPARSE_POINT
-        ? Request->Req.FileSystemControl.TargetOnFileSystem : 0;
-    if (!Offset || Offset % sizeof(WCHAR) || Offset / sizeof(WCHAR) >= Characters ||
-        *Target != L'\\')
+    /* On directory mounts WinFsp's device hint can be absent. Match only
+       the configured mount name and translate it without opening the
+       supplied host path. A sibling with the same prefix does not match. */
+    if (!g_MountRoot || Characters < 5 ||
+        (wcsncmp(Target, L"\\??\\", 4) && wcsncmp(Target, L"\\\\?\\", 4)))
       return STATUS_IO_REPARSE_TAG_NOT_HANDLED;
-    Target += Offset / sizeof(WCHAR);
-    Characters -= Offset / sizeof(WCHAR);
-    if (*Target != L'\\')
+    PCWSTR Mounted = g_MountRoot + 4; /* NormalizeMountRoot uses \\?\ syntax. */
+    SIZE_T Prefix = wcslen(Mounted);
+    if (Characters <= 4 + Prefix + 1 ||
+        CompareStringOrdinal(Target + 4, (int)Prefix, Mounted, (int)Prefix,
+                             TRUE) != CSTR_EQUAL ||
+        Target[4 + Prefix] != L'\\')
       return STATUS_IO_REPARSE_TAG_NOT_HANDLED;
-    ++Target;
-    --Characters;
+    Target += 4 + Prefix + 1;
+    Characters -= 4 + Prefix + 1;
     R = ValidateLinkPath(Target, Characters, 0, TRUE);
     if (NT_SUCCESS(R)) {
       Size = sizeof Stored;
@@ -3180,6 +3196,7 @@ int wmain(int argc, wchar_t **argv) {
     fprintf(stderr, "挂载失败: %08lX\n", R);
     return 1;
   }
+  g_MountRoot = NormalizeMountRoot(FspFileSystemMountPoint(FileSystem));
   R = FspFileSystemStartDispatcher(FileSystem, Threads);
   if (!NT_SUCCESS(R)) {
     fprintf(stderr, "启动分发器失败: %08lX\n", R);
@@ -3194,6 +3211,7 @@ int wmain(int argc, wchar_t **argv) {
   WaitForSingleObject(g_StopEvent, INFINITE);
 
   FspFileSystemStopDispatcher(FileSystem);
+  free(g_MountRoot);
   FspFileSystemRemoveMountPoint(FileSystem);
   FspFileSystemDelete(FileSystem);
   printf(OVL_NAME " 已卸载\n");

@@ -480,6 +480,10 @@ function Test-VolumeAbsoluteLinks([string] $Mount, [string] $Lower,
     Assert-Content $Mount 'rooted-links\moved' 'rooted upper target'
     Assert-Content $Lower 'rooted-target.txt' 'rooted lower target'
     if ($Phase -eq 'remount') {
+        & $Probe '--link-control' 'create' $alias $target 'file'
+        if ($LASTEXITCODE -ne 0) { throw "Could not create an absolute link on the drive mount: $LASTEXITCODE" }
+        Assert-Content $Mount 'rooted-link' 'rooted upper target'
+        [IO.File]::Delete($alias)
         [IO.File]::Delete($moved)
         Assert-Content $Mount 'rooted-target.txt' 'rooted upper target'
     }

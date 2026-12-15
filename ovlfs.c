@@ -3838,11 +3838,85 @@ static NTSTATUS EnsureUpperRecursive(PCWSTR Rel) {
   return R;
 }
 
+
+/* WinFsp's Rename callback exposes only ReplaceIfExists. The operation
+   request retains the original flags; never turn an ordinary rename into POSIX. */
+static ULONG PosixReplacementFlags(FSP_FILE_SYSTEM *Fs) {
+  if (!Fs)
+    return 0;
+  FSP_FILE_SYSTEM_OPERATION_CONTEXT *Context = FspFileSystemGetOperationContext();
+  if (!Context || !Context->Request ||
+      Context->Request->Kind != FspFsctlTransactSetInformationKind ||
+      Context->Request->Req.SetInformation.FileInformationClass != 65 /* FileRenameInformationEx */)
+    return 0;
+  ULONG Flags = Context->Request->Req.SetInformation.Info.RenameEx.Flags;
+  return (Flags & 3) == 3 ? Flags & 0x43u : 0; /* REPLACE | POSIX | optional IGNORE_READONLY */
+}
+
+/* Rename the already-open source, not another object reopened by pathname. */
+static NTSTATUS ReplaceUpperPosix(HANDLE Source, PCWSTR From, PCWSTR To, ULONG Flags) {
+  typedef NTSTATUS (NTAPI *SET_INFO)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG,
+                                     FILE_INFORMATION_CLASS);
+  typedef struct {
+    ULONG Flags;
+    HANDLE RootDirectory;
+    ULONG FileNameLength;
+    WCHAR FileName[1];
+  } OVL_RENAME_EX;
+  PCWSTR Src = wcsrchr(From, L'\\'), Dst = wcsrchr(To, L'\\');
+  if (!Src || !Dst || !Dst[1])
+    return STATUS_INVALID_PARAMETER;
+  SET_INFO SetInfo = (SET_INFO)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
+                                             "NtSetInformationFile");
+  if (!SetInfo)
+    return STATUS_NOT_SUPPORTED;
+  SIZE_T Bytes = wcslen(Dst + 1) * sizeof(WCHAR);
+  if (Bytes > OVL_MAX_COMPONENT * sizeof(WCHAR))
+    return STATUS_NAME_TOO_LONG;
+  ULONG Size = FIELD_OFFSET(OVL_RENAME_EX, FileName) + (ULONG)Bytes;
+  OVL_RENAME_EX *Info = calloc(1, Size);
+  if (!Info)
+    return STATUS_NO_MEMORY;
+  Info->Flags = Flags;
+  Info->FileNameLength = (ULONG)Bytes;
+  memcpy(Info->FileName, Dst + 1, Bytes);
+
+  NTSTATUS R = STATUS_SUCCESS;
+  if (Src - From != Dst - To || wcsncmp(From, To, (SIZE_T)(Src - From))) {
+    PWSTR Parent = StrDup(To);
+    if (!Parent)
+      R = STATUS_NO_MEMORY;
+    else {
+      Parent[Dst - To] = 0;
+      HANDLE H = OpenUnderlying(Parent, TRUE, FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                FILE_OPEN_REPARSE_POINT);
+      free(Parent);
+      if (H == INVALID_HANDLE_VALUE)
+        R = W32Err(GetLastError());
+      else {
+        Info->RootDirectory = H;
+        FILE_ATTRIBUTE_TAG_INFO Attr;
+        if (!GetFileInformationByHandleEx(H, FileAttributeTagInfo, &Attr, sizeof Attr))
+          R = W32Err(GetLastError());
+        else if (Attr.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+          R = STATUS_REPARSE_POINT_NOT_RESOLVED;
+      }
+    }
+  }
+  if (NT_SUCCESS(R)) {
+    IO_STATUS_BLOCK Io = {0};
+    R = SetInfo(Source, &Io, Info, Size, (FILE_INFORMATION_CLASS)65);
+  }
+  if (Info->RootDirectory)
+    CloseHandle(Info->RootDirectory);
+  free(Info);
+  return R;
+}
+
 /* 重命名文件或目录 (处理跨层移动及 whiteout 更新) */
 static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
                           PCWSTR FileName, PCWSTR NewFileName,
                           BOOLEAN ReplaceIfExists) {
-  (void)Fs;
   OVL_DESC *Desc = FileContext;
 
   if (Desc->IsStream || StreamSuffix(NewFileName))
@@ -3955,8 +4029,13 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   if (NT_SUCCESS(R) && HideSource)
     R = PrepareWhiteout(Desc->RelName, &SourceMarker);
   if (NT_SUCCESS(R)) {
+    ULONG PosixFlags = ReplaceIfExists && !Desc->IsDirectory && !CaseOnly && !Link ?
+        PosixReplacementFlags(Fs) : 0;
     if (CaseOnly || Link) {
       R = RenameUpperHandle(StagedLink ? UpperHandle : Desc->Handle, NewUpper);
+    } else if (PosixFlags) {
+      R = ReplaceUpperPosix(UpperHandle != INVALID_HANDLE_VALUE ? UpperHandle : Desc->Handle,
+                            Desc->UpperPath, NewUpper, PosixFlags);
     } else if (!MoveFileExW(Desc->UpperPath, NewUpper,
                             (ReplaceIfExists ? MOVEFILE_REPLACE_EXISTING : 0) |
                                 MOVEFILE_WRITE_THROUGH)) {

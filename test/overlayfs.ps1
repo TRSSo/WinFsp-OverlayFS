@@ -449,6 +449,22 @@ function Test-MountedStreams([string] $Mount, [string] $Lower, [string] $Upper,
     Write-Host "PASS mounted file ADS / $Label / $Phase"
 }
 
+function Test-PosixWhiteout($Mount, $Upper, $Lower, $Probe, $Label, $Phase) {
+    if ($Phase -eq 'write') {
+        & $Probe $Lower $Upper 'posix-whiteout' $Mount
+        if ($LASTEXITCODE -ne 0) { throw "POSIX unlink whiteout probe failed: $LASTEXITCODE" }
+    }
+    $markers = Join-Path $Upper (([string][char]0xF03A) + 'whiteout' + [char]0xF02E)
+    foreach ($name in @('posix-unlink-shadow', 'posix-unlink-lower')) {
+        if ([IO.File]::Exists((Join-Path $Mount $name)) -or
+            ![IO.File]::Exists((Join-Path $markers $name))) {
+            throw "POSIX unlink whiteout did not hide $name"
+        }
+        Assert-Content $Lower $name 'l'
+        Write-Host "PASS POSIX unlink whiteout / $Label / $Phase / $name"
+    }
+}
+
 function Test-PosixBoundary($Mount, $Upper, $Probe, $Label, $Phase) {
     foreach ($mode in @('overlay', 'native')) {
         $parent = if ($mode -eq 'native') { $Upper } else { $Mount }

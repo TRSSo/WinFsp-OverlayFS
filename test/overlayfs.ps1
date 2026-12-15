@@ -492,3 +492,51 @@ function Test-DirectoryOverLowerFile([string] $Mount, [string] $Upper, [string] 
     Assert-Content $Lower $name 'unchanged lower file'
     Write-Host "PASS directory over lower file / $Phase / enumerate, delete, retain whiteout"
 }
+
+
+function Test-TypeReplacement([string] $Mount, [string] $Upper, [string] $Lower, [string] $Phase) {
+    $formerDir = Join-Path $Mount 'swap-dir'
+    $formerFile = Join-Path $Mount 'swap-file'
+    $oldChild = Join-Path $formerDir 'old.txt'
+    $newChild = Join-Path $formerFile 'new.txt'
+    if ($Phase -eq 'write') {
+        Assert-Content $Mount 'swap-dir\old.txt' 'old child'
+        Assert-Content $Mount 'swap-file' 'old file'
+        [IO.File]::Delete($oldChild)
+        [IO.Directory]::Delete($formerDir)
+        [IO.File]::Delete($formerFile)
+        [IO.File]::WriteAllText($formerDir, 'new file')
+        $null = [IO.Directory]::CreateDirectory($formerFile)
+        [IO.File]::WriteAllText($newChild, 'new child')
+
+        $moved = Join-Path $Mount 'swap-moved'
+        [IO.File]::Move($formerDir, $moved)
+        if ([IO.Directory]::Exists($formerDir)) { throw 'Moving the replacement file exposed the lower directory' }
+        [IO.File]::Move($moved, $formerDir)
+    }
+
+    Assert-Content $Mount 'swap-dir' 'new file'
+    Assert-Content $Mount 'swap-file\new.txt' 'new child'
+    $blocked = $false
+    try { $null = [IO.File]::ReadAllText($oldChild) }
+    catch {
+        if ($_.Exception.GetBaseException() -isnot [IO.DirectoryNotFoundException]) { throw }
+        $blocked = $true
+    }
+    if (!$blocked) { throw 'Reading through the replacement file exposed a lower child' }
+
+    if ($Phase -eq 'remount') {
+        [IO.File]::Delete($formerDir)
+        [IO.File]::Delete($newChild)
+        [IO.Directory]::Delete($formerFile)
+        $markerDir = Join-Path $Upper (([string][char]0xF03A) + 'whiteout' + [char]0xF02E)
+        if ([IO.Directory]::Exists($formerDir) -or [IO.File]::Exists($formerFile) -or
+            ![IO.File]::Exists((Join-Path $markerDir 'swap-dir')) -or
+            ![IO.File]::Exists((Join-Path $markerDir 'swap-file'))) {
+            throw 'Deleting a type replacement exposed its lower name'
+        }
+    }
+    Assert-Content $Lower 'swap-dir\old.txt' 'old child'
+    Assert-Content $Lower 'swap-file' 'old file'
+    Write-Host "PASS type replacement / $Phase / file and directory swaps stay isolated"
+}

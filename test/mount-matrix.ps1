@@ -64,7 +64,8 @@ function Stop-Filesystem($Process) {
 function Invoke-Memfs([string] $Name, [scriptblock] $Body) {
     $upper = Join-Path $root $Name
     $ready = Join-Path $upper '.ready'
-    $server = Start-Filesystem (Join-Path $bin 'memfs-x64.exe') @('-i', '-m', $Name)
+    # Match WinAppImg's --write-memory launcher settings.
+    $server = Start-Filesystem (Join-Path $bin 'memfs-x64.exe') @('-i', '-n', '65536', '-s', '268435456', '-m', $Name)
     try {
         $deadline = (Get-Date).AddSeconds(15)
         while (![IO.Directory]::Exists($upper)) {
@@ -107,6 +108,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-RelativeLinks $mount $Upper $Lower $phase
                 Test-ShadowedDirectory $mount $Upper $Lower $phase
                 Test-DirectoryOverLowerFile $mount $Upper $Lower $phase
+                Test-TypeReplacement $mount $Upper $Lower $phase
                 $mode = if ($drive) { 'Drive' } else { 'Directory' }
                 Write-Host "=== Official WinFsp suite: $Label / $mode ==="
                 $work = Join-Path $root "$Label-$mode"
@@ -134,6 +136,9 @@ try {
     [IO.File]::WriteAllText((Join-Path $seed 'reset-dir\child\old.txt'), 'old nested data')
     [IO.File]::WriteAllText((Join-Path $root 'outside-probe.txt'), 'outside fixture')
     [IO.File]::WriteAllText((Join-Path $seed 'lower-file-shadowed-by-dir'), 'unchanged lower file')
+    $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'swap-dir'))
+    [IO.File]::WriteAllText((Join-Path $seed 'swap-dir\old.txt'), 'old child')
+    [IO.File]::WriteAllText((Join-Path $seed 'swap-file'), 'old file')
     $data = [byte[]]::new(1MB + 17)
     $data[0] = 37
     $data[$data.Length - 1] = 99

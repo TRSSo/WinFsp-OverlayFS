@@ -1124,6 +1124,19 @@ static NTSTATUS PrepareWhiteout(PCWSTR Rel, HANDLE *Created) {
   return W32Err(Error);
 }
 
+/* Roll back only the marker created by this operation. */
+static NTSTATUS FinishWhiteout(HANDLE Marker, NTSTATUS Status) {
+  if (Marker) {
+    if (!NT_SUCCESS(Status)) {
+      FILE_DISPOSITION_INFO Disposition = {TRUE};
+      if (!SetFileInformationByHandle(Marker, FileDispositionInfo, &Disposition, sizeof Disposition))
+        Status = W32Err(GetLastError());
+    }
+    CloseHandle(Marker);
+  }
+  return Status;
+}
+
 static NTSTATUS MakeWhiteout(PCWSTR Rel) {
   return PrepareWhiteout(Rel, NULL);
 }
@@ -1895,9 +1908,14 @@ static VOID OvlCleanup(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName,
     if (Desc->UpperExists && !RemoveEmptyUpperDirectory(Desc->UpperPath))
       return;
   } else if (Desc->UpperExists) {
-    SetFileAttributesW(Desc->UpperPath, FILE_ATTRIBUTE_NORMAL);
-    if (!DeleteFileW(Desc->UpperPath))
+    HANDLE Marker = NULL;
+    if (Desc->LowerAttributes != INVALID_FILE_ATTRIBUTES &&
+        !NT_SUCCESS(PrepareWhiteout(Desc->RelName, &Marker)))
       return;
+    SetFileAttributesW(Desc->UpperPath, FILE_ATTRIBUTE_NORMAL);
+    NTSTATUS R = DeleteFileW(Desc->UpperPath) ? STATUS_SUCCESS : W32Err(GetLastError());
+    FinishWhiteout(Marker, R);
+    return;
   }
   if (Desc->LowerAttributes != INVALID_FILE_ATTRIBUTES)
     MakeWhiteout(Desc->RelName);
@@ -2224,14 +2242,7 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
       R = W32Err(GetLastError());
     }
   }
-  if (SourceMarker) {
-    if (!NT_SUCCESS(R)) {
-      FILE_DISPOSITION_INFO Disposition = {TRUE};
-      if (!SetFileInformationByHandle(SourceMarker, FileDispositionInfo, &Disposition, sizeof Disposition))
-        R = W32Err(GetLastError());
-    }
-    CloseHandle(SourceMarker);
-  }
+  R = FinishWhiteout(SourceMarker, R);
   if (!NT_SUCCESS(R)) {
     if (UpperHandle != INVALID_HANDLE_VALUE)
       CloseHandle(UpperHandle);

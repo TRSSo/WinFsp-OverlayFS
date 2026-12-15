@@ -143,6 +143,10 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 [IO.File]::WriteAllText((Join-Path $mount 'open-lookup\new.txt'), 'new upper child')
                 Assert-Content $Upper 'open-lookup\new.txt' 'new upper child'
                 Write-Host "PASS open and parent copy-up preserve backing errors / $Label"
+                [IO.File]::WriteAllText((Join-Path $Upper 'delete-publication.txt'), 'upper content')
+                & $copyProbe $Lower $Upper 'delete-publication'
+                if ($LASTEXITCODE -ne 0) { throw "Delete publication failed its checks: $LASTEXITCODE" }
+                Write-Host "PASS delete safeguards upper file and marker / $Label"
             }
             if ($phase -eq 'remount') { Test-CopyStageRecovered $Upper $Label }
             if ($phase -in @('write', 'remount')) {
@@ -153,6 +157,10 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-TypeReplacement $mount $Upper $Lower $phase
                 Test-MergedDirectoryMove $mount $Upper $Lower $phase
                 Test-RenamePublication $mount $Upper $Lower $copyProbe $phase
+                if ([IO.File]::Exists((Join-Path $mount 'delete-publication.txt'))) {
+                    throw 'Deleting the upper file revealed its lower counterpart'
+                }
+                Assert-Content $Lower 'delete-publication.txt' 'lower content'
                 $mode = if ($drive) { 'Drive' } else { 'Directory' }
                 Write-Host "=== Official WinFsp suite: $Label / $mode ==="
                 $work = Join-Path $root "$Label-$mode"
@@ -199,6 +207,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $seed 'lookup-check\shared.txt'), 'lower')
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'open-lookup'))
     [IO.File]::WriteAllText((Join-Path $seed 'open-lookup\seed.txt'), 'lower parent')
+    [IO.File]::WriteAllText((Join-Path $seed 'delete-publication.txt'), 'lower content')
     $data = [byte[]]::new(1MB + 17)
     $data[0] = 37
     $data[$data.Length - 1] = 99

@@ -13,6 +13,17 @@ static const DWORD ProbeAccess = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 static BOOL FailFindNext, ProbeDelete;
 static PCWSTR UnreadableAttributes, LookupPath;
 static DWORD LookupError;
+static PCWSTR BlockedMarker, BlockedDelete, ExpectedDeleteMarker;
+static BOOL SawDeleteMarker;
+
+static BOOL WINAPI TestDeleteFile(PCWSTR Path) {
+  if (BlockedDelete && !wcscmp(Path, BlockedDelete)) {
+    SawDeleteMarker = GetFileAttributesW(ExpectedDeleteMarker) != INVALID_FILE_ATTRIBUTES;
+    SetLastError(ERROR_SHARING_VIOLATION);
+    return FALSE;
+  }
+  return DeleteFileW(Path);
+}
 
 static HANDLE WINAPI TestFindFirstFileEx(PCWSTR Path, FINDEX_INFO_LEVELS Level, LPVOID Data,
                                         FINDEX_SEARCH_OPS Search, LPVOID Filter, DWORD Flags) {
@@ -50,6 +61,10 @@ static BOOL WINAPI TestFindNextFile(HANDLE Find, LPWIN32_FIND_DATAW Data) {
 static HANDLE WINAPI TestCreateFile(PCWSTR Path, DWORD Access, DWORD Share,
                                     LPSECURITY_ATTRIBUTES Security, DWORD Disposition,
                                     DWORD Flags, HANDLE Template) {
+  if (Disposition == CREATE_NEW && BlockedMarker && !wcscmp(Path, BlockedMarker)) {
+    SetLastError(ERROR_ACCESS_DENIED);
+    return INVALID_HANDLE_VALUE;
+  }
   if (Disposition == OPEN_EXISTING && Access == ProbeAccess &&
       ((DenySourceOpen && SourceOpenPath && !wcscmp(Path, SourceOpenPath)) ||
        (DestinationOpenPath && !wcscmp(Path, DestinationOpenPath)))) {
@@ -90,6 +105,7 @@ static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
 #define WriteFile TestWriteFile
 #define MoveFileExW TestMoveFileEx
 #define CreateFileW TestCreateFile
+#define DeleteFileW TestDeleteFile
 #define FindNextFileW TestFindNextFile
 #define FindFirstFileExW TestFindFirstFileEx
 #define GetFileAttributesW TestGetFileAttributes
@@ -97,6 +113,7 @@ static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
 #undef GetFileAttributesW
 #undef FindFirstFileExW
 #undef FindNextFileW
+#undef DeleteFileW
 #undef CreateFileW
 #undef MoveFileExW
 #undef WriteFile
@@ -445,6 +462,55 @@ static int TestOpenLookupError(void) {
   return 0;
 }
 
+static int TestDeletePublication(void) {
+  static WCHAR Name[] = L"\\delete-publication.txt";
+  OVL_DESC Desc = {0};
+  Desc.RelName = Name;
+  Desc.UpperPath = StrCat2(g_UpperRoot, Name);
+  Desc.LowerAttributes = GetLowerAttributes(Name, &Desc.LowerPath);
+  Desc.UpperExists = TRUE;
+  PWSTR Marker = WhiteoutPathOf(Name);
+  if (!Desc.UpperPath || !Desc.LowerPath || !Marker)
+    return 42;
+
+  BlockedMarker = Marker;
+  OvlCleanup(NULL, &Desc, Name, FspCleanupDelete);
+  BlockedMarker = NULL;
+  if (GetFileAttributesW(Desc.UpperPath) == INVALID_FILE_ATTRIBUTES ||
+      GetFileAttributesW(Marker) != INVALID_FILE_ATTRIBUTES) {
+    fprintf(stderr, "Marker creation failure removed the upper file\n");
+    return 43;
+  }
+
+  BlockedDelete = Desc.UpperPath;
+  ExpectedDeleteMarker = Marker;
+  for (int Existing = 0; Existing <= 1; ++Existing) {
+    if (Existing && !NT_SUCCESS(MakeWhiteout(Name)))
+      return 44;
+    SawDeleteMarker = FALSE;
+    OvlCleanup(NULL, &Desc, Name, FspCleanupDelete);
+    if (!SawDeleteMarker || GetFileAttributesW(Desc.UpperPath) == INVALID_FILE_ATTRIBUTES ||
+        (GetFileAttributesW(Marker) != INVALID_FILE_ATTRIBUTES) != Existing) {
+      fprintf(stderr, "Unexpected marker after a failed backing delete: existing=%d\n", Existing);
+      return 45;
+    }
+  }
+  BlockedDelete = NULL;
+  ExpectedDeleteMarker = NULL;
+  if (!DeleteFileW(Marker))
+    return 46;
+  OvlCleanup(NULL, &Desc, Name, FspCleanupDelete);
+  if (GetFileAttributesW(Desc.UpperPath) != INVALID_FILE_ATTRIBUTES ||
+      GetFileAttributesW(Desc.LowerPath) == INVALID_FILE_ATTRIBUTES ||
+      GetFileAttributesW(Marker) == INVALID_FILE_ATTRIBUTES)
+    return 47;
+
+  free(Marker);
+  free(Desc.UpperPath);
+  free(Desc.LowerPath);
+  return 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
   if (argc != 7 && argc != 5 && argc != 4 && argc != 3)
     return 2;
@@ -471,6 +537,8 @@ int wmain(int argc, wchar_t **argv) {
       Result = TestCreateLookupError();
     } else if (!wcscmp(argv[3], L"open-lookup")) {
       Result = TestOpenLookupError();
+    } else if (!wcscmp(argv[3], L"delete-publication")) {
+      Result = TestDeletePublication();
     } else {
       Result = !wcscmp(argv[3], L"delete") ? TestDeleteScan() : 2;
     }

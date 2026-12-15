@@ -1167,7 +1167,53 @@ End:
   return Step ? 195 : 0;
 }
 
+static int TestPosixLowerDirectoryShadow(PCWSTR Src, PCWSTR Dst, PCWSTR BackingSrc,
+                                        PCWSTR BackingDst, BOOL Directory) {
+  HANDLE Source = OpenUnderlying(Src, TRUE, DELETE | SYNCHRONIZE, 0);
+  NTSTATUS R = STATUS_UNSUCCESSFUL;
+  int Step = 1;
+  PWSTR Replacement = Directory ? StrCat2(BackingSrc, L"\\sentinel") : StrDup(BackingSrc);
+  PWSTR CopiedChild = Directory ? StrCat2(BackingSrc, L"\\lower-child") : NULL;
+  if (Source == INVALID_HANDLE_VALUE || !Replacement || (Directory && !CopiedChild) ||
+      GetFileAttributesW(BackingSrc) != INVALID_FILE_ATTRIBUTES)
+    goto End;
+
+  Step = 2;
+  if (Directory && !CreateDirectoryW(BackingSrc, NULL))
+    goto End;
+  HANDLE New = OpenPosixProbeFile(Replacement, GENERIC_WRITE, CREATE_NEW);
+  BOOL Wrote = WritePosixProbeByte(New, 'u');
+  if (New != INVALID_HANDLE_VALUE) CloseHandle(New);
+  if (!Wrote)
+    goto End;
+
+  Step = 3;
+  R = ProbeRenamePathEx(Source, Src, Dst, 2);
+  if (R != STATUS_FILE_DELETED || !PosixPathIs(Replacement, 'u') ||
+      (Directory && !PosixPathIs(CopiedChild, 0)) ||
+      GetFileAttributesW(BackingDst) != INVALID_FILE_ATTRIBUTES)
+    goto End;
+
+  Step = 4;
+  if (!DeleteFileW(Replacement) || (Directory && !RemoveDirectoryW(BackingSrc)))
+    goto End;
+  R = ProbeRenamePathEx(Source, Src, Dst, 2);
+  if (NT_SUCCESS(R) && GetFileAttributesW(BackingDst) != INVALID_FILE_ATTRIBUTES)
+    Step = 0;
+
+End:
+  if (Step) fprintf(stderr, "POSIX lower directory shadow: %ls step=%d status=0x%08lX last=%lu\n",
+                    Src, Step, (ULONG)R, GetLastError());
+  if (Source != INVALID_HANDLE_VALUE) CloseHandle(Source);
+  free(CopiedChild);
+  free(Replacement);
+  return Step ? 196 : 0;
+}
+
 static int RunPosixProbe(int argc, wchar_t **argv) {
+  if (argc == 7 && !wcscmp(argv[1], L"--posix-lower-directory-shadow"))
+    return TestPosixLowerDirectoryShadow(argv[2], argv[3], argv[4], argv[5],
+                                        !wcscmp(argv[6], L"directory"));
   if (argc == 9 && !wcscmp(argv[1], L"--posix-directory-rename-anchor"))
     return TestPosixDirectoryRenameAnchor(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7],
                                           !wcscmp(argv[8], L"merged"));

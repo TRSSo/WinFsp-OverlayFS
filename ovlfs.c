@@ -4234,10 +4234,16 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   if (!NT_SUCCESS(R))
     return R;
   ULONG ExtendedFlags = CaseOnly || Link ? 0 : NativeRenameFlags(Fs, ReplaceIfExists);
-  if (ExtendedFlags == 2 && Desc->IsDirectory && Desc->UpperExists && HasLowerDirectory(&Source)) {
-    /* Copy-up walks the old pathname. Refuse it if that name no longer
-       denotes the opened upper directory, before modifying either name. */
-    R = CheckUpperDirectoryIdentity(Desc);
+  if (ExtendedFlags == 2 && Desc->IsDirectory && HasLowerDirectory(&Source)) {
+    /* Path-based copy-up must not adopt an upper entry the handle never opened. */
+    if (Desc->UpperExists) {
+      R = CheckUpperDirectoryIdentity(Desc);
+    } else {
+      DWORD Attr;
+      R = QueryPathAttributes(Desc->UpperPath, &Attr);
+      if (NT_SUCCESS(R) && Attr != INVALID_FILE_ATTRIBUTES)
+        R = STATUS_FILE_DELETED;
+    }
     if (!NT_SUCCESS(R))
       return R;
   }

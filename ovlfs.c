@@ -2338,18 +2338,20 @@ typedef struct _OVL_IGNORE_READONLY {
 } OVL_IGNORE_READONLY;
 
 static OVL_IGNORE_READONLY *g_IgnoreReadonly;
+static SRWLOCK g_IgnoreReadonlyLock = SRWLOCK_INIT;
 
 static BOOLEAN TakeIgnoreReadonly(PCWSTR Name) {
-  EnterCriticalSection(&g_CopyUpCs);
+  AcquireSRWLockExclusive(&g_IgnoreReadonlyLock);
   OVL_IGNORE_READONLY **Slot = &g_IgnoreReadonly;
   while (*Slot && _wcsicmp((*Slot)->Name, Name))
     Slot = &(*Slot)->Next;
   OVL_IGNORE_READONLY *Entry = *Slot;
   if (Entry)
     *Slot = Entry->Next;
-  LeaveCriticalSection(&g_CopyUpCs);
+  ReleaseSRWLockExclusive(&g_IgnoreReadonlyLock);
+  BOOLEAN Found = Entry != NULL;
   free(Entry);
-  return Entry != NULL;
+  return Found;
 }
 
 static NTSTATUS RememberIgnoreReadonly(PCWSTR Name) {
@@ -2360,10 +2362,10 @@ static NTSTATUS RememberIgnoreReadonly(PCWSTR Name) {
     return STATUS_NO_MEMORY;
   memcpy(Entry->Name, Name, Chars * sizeof(WCHAR));
   TakeIgnoreReadonly(Name);
-  EnterCriticalSection(&g_CopyUpCs);
+  AcquireSRWLockExclusive(&g_IgnoreReadonlyLock);
   Entry->Next = g_IgnoreReadonly;
   g_IgnoreReadonly = Entry;
-  LeaveCriticalSection(&g_CopyUpCs);
+  ReleaseSRWLockExclusive(&g_IgnoreReadonlyLock);
   return STATUS_SUCCESS;
 }
 

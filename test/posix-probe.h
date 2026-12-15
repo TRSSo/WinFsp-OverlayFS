@@ -1104,7 +1104,48 @@ End:
   return Step ? 194 : 0;
 }
 
+static int TestPosixDirectoryRenameAnchor(PCWSTR Src, PCWSTR Dst, PCWSTR BackingSrc,
+                                          PCWSTR Moved, PCWSTR BackingDst, PCWSTR WrongDst) {
+  HANDLE Source = OpenUnderlying(Src, TRUE, DELETE | SYNCHRONIZE, 0);
+  NTSTATUS R = STATUS_UNSUCCESSFUL;
+  int Step = 1;
+  PWSTR Child = StrCat2(BackingDst, L"\\child");
+  PWSTR ReplacementChild = StrCat2(BackingSrc, L"\\child");
+  if (Source == INVALID_HANDLE_VALUE || !Child || !ReplacementChild)
+    goto End;
+
+  Step = 2;
+  HANDLE Physical = OpenUnderlying(BackingSrc, TRUE, DELETE | SYNCHRONIZE, 0);
+  if (Physical == INVALID_HANDLE_VALUE)
+    goto End;
+  R = ProbeRenamePathEx(Physical, BackingSrc, Moved, 2);
+  CloseHandle(Physical);
+  if (!NT_SUCCESS(R) || !CreateDirectoryW(BackingSrc, NULL))
+    goto End;
+
+  Step = 3;
+  R = ProbeRenamePathEx(Source, Src, Dst, 2);
+  if (!NT_SUCCESS(R))
+    goto End;
+
+  Step = 4;
+  if (PosixPathIs(Child, 'a') && GetFileAttributesW(BackingSrc) != INVALID_FILE_ATTRIBUTES &&
+      PosixPathIs(ReplacementChild, 0) && GetFileAttributesW(Moved) == INVALID_FILE_ATTRIBUTES &&
+      GetFileAttributesW(WrongDst) == INVALID_FILE_ATTRIBUTES)
+    Step = 0;
+
+End:
+  if (Step) fprintf(stderr, "POSIX directory rename anchor: %ls step=%d status=0x%08lX last=%lu\n",
+                    Src, Step, (ULONG)R, GetLastError());
+  if (Source != INVALID_HANDLE_VALUE) CloseHandle(Source);
+  free(Child);
+  free(ReplacementChild);
+  return Step ? 195 : 0;
+}
+
 static int RunPosixProbe(int argc, wchar_t **argv) {
+  if (argc == 8 && !wcscmp(argv[1], L"--posix-directory-rename-anchor"))
+    return TestPosixDirectoryRenameAnchor(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
   if (argc == 8 && !wcscmp(argv[1], L"--posix-rename-anchor"))
     return TestPosixRenameAnchor(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
   if (argc == 7 && !wcscmp(argv[1], L"--posix-no-replace"))

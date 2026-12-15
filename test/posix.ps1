@@ -400,6 +400,21 @@ function Test-PosixRenameAnchor($Mount, $Upper, $Label, $Phase) {
     Write-Host "PASS POSIX rename destination anchor / $Label / $Phase"
 }
 
+function Test-PosixDirectoryRenameAnchor($Mount, $Upper, $Label, $Phase) {
+    $left = "posix-dir-anchor-$Phase-left"
+    $right = "posix-dir-anchor-$Phase-right"
+    $src = "$left\source"
+    $dst = "$left\dest"
+    $backingSrc = Join-Path $Upper $src
+    $null = [IO.Directory]::CreateDirectory($backingSrc)
+    $null = [IO.Directory]::CreateDirectory((Join-Path $Upper $right))
+    [IO.File]::WriteAllText((Join-Path $backingSrc 'child'), 'a')
+    & $copyProbe '--posix-directory-rename-anchor' ([IO.Path]::Combine($Mount, $src)) ([IO.Path]::Combine($Mount, $dst)) $backingSrc (Join-Path $Upper "$right\relocated") (Join-Path $Upper $dst) (Join-Path $Upper "$right\dest")
+    if ($LASTEXITCODE -ne 0) { throw "POSIX directory rename destination anchor failed: $Label / $Phase" }
+    Assert-Content $Mount "$dst\child" 'a'
+    Write-Host "PASS POSIX directory rename destination anchor / $Label / $Phase"
+}
+
 function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase) {
     $cases = @('upper', 'shadow', 'lower')
     foreach ($kind in $cases) {
@@ -449,6 +464,7 @@ function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase
         Test-PosixRenameRollback $Mount $Upper $Lower $Label $Phase
         Test-PosixNoReplace $Mount $Upper $Lower $Label $Phase
         Test-PosixRenameAnchor $Mount $Upper $Label $Phase
+        Test-PosixDirectoryRenameAnchor $Mount $Upper $Label $Phase
         Test-ReadonlyRenameCases $Mount $Upper $Lower $Label $Phase
         Test-PosixDirectoryCases $Mount $Upper $Lower $Label $Phase
         Test-PosixLinkCases $Mount $Upper $Lower $Label $Phase

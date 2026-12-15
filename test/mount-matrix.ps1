@@ -144,6 +144,12 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                     throw 'CreateNew did not publish an upper file after the backing error cleared'
                 }
                 Write-Host "PASS create stops on backing lookup errors and can retry / $Label"
+                & $copyProbe $Lower $Upper 'create-rollback'
+                if ($LASTEXITCODE -ne 0) { throw "Create rollback failed its checks: $LASTEXITCODE" }
+                [IO.File]::Open((Join-Path $mount 'create-rollback.txt'), [IO.FileMode]::CreateNew).Dispose()
+                $createdDir = [IO.Directory]::CreateDirectory((Join-Path $mount 'create-rollback-dir'))
+                if (@($createdDir.GetFileSystemInfos()).Count) { throw 'Created directory exposed a lower child' }
+                Write-Host "PASS failed creates preserve the original whiteout / $Label"
                 & $copyProbe $Lower $Upper 'open-lookup'
                 if ($LASTEXITCODE -ne 0) { throw "Open and parent lookup failed their checks: $LASTEXITCODE" }
                 Assert-Content $mount 'open-lookup\seed.txt' 'lower parent'
@@ -292,6 +298,9 @@ try {
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'delete-uncertain-dir'))
     [IO.File]::WriteAllText((Join-Path $seed 'delete-uncertain-dir\child.txt'), 'lower child')
     [IO.File]::WriteAllText((Join-Path $seed 'rename-uncertain.txt'), 'lower content')
+    [IO.File]::WriteAllText((Join-Path $seed 'create-rollback.txt'), 'lower file')
+    $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'create-rollback-dir'))
+    [IO.File]::WriteAllText((Join-Path $seed 'create-rollback-dir\child.txt'), 'hidden lower child')
     [IO.File]::WriteAllText((Join-Path $seed 'replace-check-dst.txt'), 'lower target')
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'rename-uncertain-dir'))
     [IO.File]::WriteAllText((Join-Path $seed 'rename-uncertain-dir\child.txt'), 'lower child')

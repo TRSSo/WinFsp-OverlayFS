@@ -1616,6 +1616,39 @@ static NTSTATUS OvlSetSecurity(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
              ? STATUS_SUCCESS : W32Err(GetLastError());
 }
 
+/* Undo an unsuccessful create without removing a different entry.
+   Some backing filesystems cannot reopen a directory by handle. */
+static VOID RollbackCreate(OVL_DESC *Desc) {
+  HANDLE H = Desc->Handle;
+  DWORD Flags = FILE_FLAG_OVERLAPPED | FILE_FLAG_OPEN_REPARSE_POINT |
+                (Desc->IsDirectory ? FILE_FLAG_BACKUP_SEMANTICS : 0);
+  if (!(Desc->GrantedAccess & DELETE))
+    H = ReOpenFile(H, DELETE, OVL_SHARE, Flags);
+  FILE_DISPOSITION_INFO Disposition = {TRUE};
+  if (H != INVALID_HANDLE_VALUE) {
+    BOOL Done = SetFileInformationByHandle(H, FileDispositionInfo, &Disposition, sizeof Disposition);
+    if (H != Desc->Handle)
+      CloseHandle(H);
+    if (Done)
+      return;
+  }
+
+  /* A pathname fallback must identify the same object, and must not follow a link. */
+  H = CreateFileW(Desc->UpperPath, DELETE | FILE_READ_ATTRIBUTES, OVL_SHARE, NULL,
+                  OPEN_EXISTING, Flags, NULL);
+  if (H == INVALID_HANDLE_VALUE)
+    return;
+  BY_HANDLE_FILE_INFORMATION Original, Candidate;
+  if (GetFileInformationByHandle(Desc->Handle, &Original) &&
+      GetFileInformationByHandle(H, &Candidate) &&
+      (Original.nFileIndexHigh || Original.nFileIndexLow) &&
+      Original.dwVolumeSerialNumber == Candidate.dwVolumeSerialNumber &&
+      Original.nFileIndexHigh == Candidate.nFileIndexHigh &&
+      Original.nFileIndexLow == Candidate.nFileIndexLow)
+    SetFileInformationByHandle(H, FileDispositionInfo, &Disposition, sizeof Disposition);
+  CloseHandle(H);
+}
+
 /* 创建新文件或目录 */
 static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
                           UINT32 CreateOptions, UINT32 GrantedAccess,
@@ -1672,6 +1705,11 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
     LowerAttr = INVALID_FILE_ATTRIBUTES;
   }
 
+  OVL_DESC *d = AllocDesc(FileName, Upper, Lower, INVALID_HANDLE_VALUE, IsDir, TRUE, LowerAttr);
+  if (!d)
+    return STATUS_NO_MEMORY;
+  d->GrantedAccess = GrantedAccess;
+
   SECURITY_ATTRIBUTES Sa = {sizeof Sa, SecurityDescriptor, FALSE};
   DWORD Flags = FileAttributes ? FileAttributes : FILE_ATTRIBUTE_NORMAL;
   if (IsDir)
@@ -1684,39 +1722,26 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   HANDLE h = CreateFileW(Upper, GrantedAccess, OVL_SHARE, &Sa, CREATE_NEW, Flags, 0);
   if (h == INVALID_HANDLE_VALUE) {
     R = W32Err(GetLastError());
-    free(Upper);
-    free(Lower);
+    FreeDesc(d);
     return R;
   }
+  d->Handle = h;
 
   if (!IsDir && AllocationSize) {
     FILE_ALLOCATION_INFO Info;
     Info.AllocationSize.QuadPart = (LONGLONG)AllocationSize;
-    if (!SetFileInformationByHandle(h, FileAllocationInfo, &Info, sizeof Info)) {
+    if (!SetFileInformationByHandle(h, FileAllocationInfo, &Info, sizeof Info))
       R = W32Err(GetLastError());
-      CloseHandle(h);
-      DeleteFileW(Upper);
-      free(Upper);
-      free(Lower);
-      return R;
-    }
   }
-  if (!IsDir)
-    RemoveWhiteout(FileName);
-
-  OVL_DESC *d = AllocDesc(FileName, Upper, Lower, h, IsDir, TRUE, LowerAttr);
-  if (!d) {
-    CloseHandle(h);
-    return STATUS_NO_MEMORY;
-  }
-
-  R = GetFileInfoFromHandle(h, FileInfo);
+  if (NT_SUCCESS(R))
+    R = GetFileInfoFromHandle(h, FileInfo);
   if (!NT_SUCCESS(R)) {
+    RollbackCreate(d);
     FreeDesc(d);
     return R;
   }
-
-  d->GrantedAccess = GrantedAccess;
+  if (!IsDir)
+    RemoveWhiteout(FileName);
   SetOpenedName(h, FileName, FileInfo);
   *PFileContext = d;
   return STATUS_SUCCESS;

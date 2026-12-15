@@ -356,20 +356,6 @@ static NTSTATUS GetCopySecurity(PCWSTR Lower, SECURITY_DESCRIPTOR *Sd, PVOID *Ba
   return R;
 }
 
-static NTSTATUS CopyUpperDirectory(PCWSTR Lower, PCWSTR Upper) {
-  SECURITY_DESCRIPTOR Sd;
-  PVOID Backing;
-  NTSTATUS R = GetCopySecurity(Lower, &Sd, &Backing);
-  if (!NT_SUCCESS(R))
-    return R;
-  SECURITY_ATTRIBUTES Sa = {sizeof Sa, &Sd, FALSE};
-  BOOL Ok = CreateDirectoryW(Upper, &Sa);
-  DWORD Error = Ok ? ERROR_SUCCESS : GetLastError();
-  free(Backing);
-  return Error == ERROR_SUCCESS || Error == ERROR_ALREADY_EXISTS
-             ? STATUS_SUCCESS : W32Err(Error);
-}
-
 static BOOLEAN QueryPersistentAcls(PCWSTR Path, BOOLEAN *HasAcls) {
   HANDLE H = OpenUnderlying(Path, TRUE, FILE_READ_ATTRIBUTES, 0);
   if (H == INVALID_HANDLE_VALUE)
@@ -690,29 +676,55 @@ static NTSTATUS MergedLookup(PCWSTR Rel, PDWORD Attr) {
 /* upper 父目录惰性 copy-up                                           */
 /* ------------------------------------------------------------------ */
 
-/* 复制文件的元数据 (如属性、时间戳) 从源路径到目标路径 */
-static VOID CopyFileMeta(PCWSTR Src, PCWSTR Dst) {
-  DWORD A = GetFileAttributesW(Src);
-  if (A != INVALID_FILE_ATTRIBUTES)
-    SetFileAttributesW(
-        Dst, A & ~(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_REPARSE_POINT));
-  HANDLE Sh =
-      CreateFileW(Src, FILE_READ_ATTRIBUTES,
-                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
-                  OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);
-  HANDLE Dh =
-      CreateFileW(Dst, FILE_WRITE_ATTRIBUTES,
-                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
-                  OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);
-  if (Sh != INVALID_HANDLE_VALUE && Dh != INVALID_HANDLE_VALUE) {
-    FILETIME C, A2, W2;
-    if (GetFileTime(Sh, &C, &A2, &W2))
-      SetFileTime(Dh, &C, &A2, &W2);
+/* Read the lower directory before creating its upper counterpart. */
+static NTSTATUS CopyUpperDirectory(PCWSTR Lower, DWORD LowerAttr, PCWSTR Upper) {
+  HANDLE Sh = CreateFileW(Lower, FILE_READ_ATTRIBUTES, OVL_SHARE, NULL, OPEN_EXISTING,
+                          FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  if (Sh == INVALID_HANDLE_VALUE)
+    return W32Err(GetLastError());
+  FILETIME C, A, W;
+  BOOL Ok = GetFileTime(Sh, &C, &A, &W);
+  DWORD Error = Ok ? ERROR_SUCCESS : GetLastError();
+  CloseHandle(Sh);
+  if (!Ok)
+    return W32Err(Error);
+
+  SECURITY_DESCRIPTOR Sd;
+  PVOID Backing;
+  NTSTATUS R = GetCopySecurity(Lower, &Sd, &Backing);
+  if (!NT_SUCCESS(R))
+    return R;
+  SECURITY_ATTRIBUTES Sa = {sizeof Sa, &Sd, FALSE};
+  Ok = CreateDirectoryW(Upper, &Sa);
+  Error = Ok ? ERROR_SUCCESS : GetLastError();
+  free(Backing);
+  if (!Ok) {
+    if (Error != ERROR_ALREADY_EXISTS && Error != ERROR_FILE_EXISTS)
+      return W32Err(Error);
+    DWORD Attr = GetFileAttributesW(Upper);
+    if (Attr == INVALID_FILE_ATTRIBUTES)
+      return W32Err(GetLastError());
+    if (Attr & FILE_ATTRIBUTE_REPARSE_POINT)
+      return STATUS_NOT_SUPPORTED;
+    return (Attr & FILE_ATTRIBUTE_DIRECTORY) ? STATUS_SUCCESS : STATUS_OBJECT_PATH_NOT_FOUND;
   }
-  if (Sh != INVALID_HANDLE_VALUE)
-    CloseHandle(Sh);
-  if (Dh != INVALID_HANDLE_VALUE)
+
+  /* Keep metadata writes best effort for restrictive backing directory ACLs. */
+  HANDLE Dh = CreateFileW(Upper, FILE_WRITE_ATTRIBUTES, OVL_SHARE, NULL, OPEN_EXISTING,
+                          FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  if (Dh != INVALID_HANDLE_VALUE) {
+    FILE_BASIC_INFO Info = {0};
+    Info.FileAttributes = LowerAttr & (FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN |
+        FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_ATTRIBUTE_OFFLINE);
+    if (!Info.FileAttributes)
+      Info.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+    Info.CreationTime.QuadPart = ((UINT64)C.dwHighDateTime << 32) | C.dwLowDateTime;
+    Info.LastAccessTime.QuadPart = ((UINT64)A.dwHighDateTime << 32) | A.dwLowDateTime;
+    Info.LastWriteTime.QuadPart = ((UINT64)W.dwHighDateTime << 32) | W.dwLowDateTime;
+    SetFileInformationByHandle(Dh, FileBasicInfo, &Info, sizeof Info);
     CloseHandle(Dh);
+  }
+  return STATUS_SUCCESS;
 }
 
 /* 确保 upper 层存在指定的目录，若不存在则从 lower 层 copy-up */
@@ -746,9 +758,7 @@ static NTSTATUS EnsureUpperDir(PCWSTR Rel) {
   }
   R = (LowerAttr & FILE_ATTRIBUTE_REPARSE_POINT) ? STATUS_NOT_SUPPORTED :
       !(LowerAttr & FILE_ATTRIBUTE_DIRECTORY) ? STATUS_OBJECT_PATH_NOT_FOUND :
-      CopyUpperDirectory(Lower, Upper);
-  if (NT_SUCCESS(R))
-    CopyFileMeta(Lower, Upper);
+      CopyUpperDirectory(Lower, LowerAttr, Upper);
   free(Upper);
   free(Lower);
   return R;
@@ -1007,12 +1017,8 @@ static NTSTATUS CopyUpOne(PCWSTR Lower, PCWSTR Upper) {
     return W32Err(GetLastError());
   if (LowerAttr & FILE_ATTRIBUTE_REPARSE_POINT)
     return STATUS_NOT_SUPPORTED;
-  if (LowerAttr & FILE_ATTRIBUTE_DIRECTORY) {
-    NTSTATUS R = CopyUpperDirectory(Lower, Upper);
-    if (NT_SUCCESS(R))
-      CopyFileMeta(Lower, Upper);
-    return R;
-  }
+  if (LowerAttr & FILE_ATTRIBUTE_DIRECTORY)
+    return CopyUpperDirectory(Lower, LowerAttr, Upper);
   return CopyFileRaw(Lower, LowerAttr, Upper);
 }
 

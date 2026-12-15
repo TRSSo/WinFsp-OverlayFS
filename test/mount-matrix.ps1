@@ -93,6 +93,10 @@ function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase
     foreach ($kind in $cases) {
         $name = "posix-probe-$Phase-$kind"
         if ($kind -ne 'lower') { [IO.File]::WriteAllText((Join-Path $Upper $name), 'u') }
+        [IO.File]::WriteAllText((Join-Path $Upper "posix-rename-$Phase-$kind-src"), 'a')
+        if ($kind -ne 'lower') {
+            [IO.File]::WriteAllText((Join-Path $Upper "posix-rename-$Phase-$kind-dst"), 't')
+        }
     }
     # O: is not visible to the PowerShell provider until the mount is ready.
     $ready = [IO.Path]::Combine($Mount, 'config.txt')
@@ -106,6 +110,14 @@ function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase
             Assert-Content $Upper $name 'n'
             if ($kind -ne 'upper') { Assert-Content $Lower $name 'l' }
             Write-Host "PASS live mounted POSIX unlink / $Label / $Phase / $kind"
+
+            $src = "posix-rename-$Phase-$kind-src"
+            $dst = "posix-rename-$Phase-$kind-dst"
+            & $copyProbe '--posix-mounted-rename' $kind ([IO.Path]::Combine($Mount, $src)) ([IO.Path]::Combine($Mount, $dst))
+            if ($LASTEXITCODE -ne 0) { throw "Mounted POSIX replace failed: $Label / $Phase / $kind" }
+            Assert-Content $Lower $src 's'
+            if ($kind -ne 'upper') { Assert-Content $Lower $dst 'l' }
+            Write-Host "PASS live mounted POSIX replace / $Label / $Phase / $kind"
         }
     } finally {
         Stop-Filesystem $server
@@ -408,8 +420,12 @@ try {
     [IO.File]::WriteAllText((Join-Path $seed 'config.txt'), 'seed')
     [IO.File]::WriteAllText((Join-Path $seed 'ads-live.txt'), 'ADS host main data')
     foreach ($phase in @('write', 'remount')) {
-        foreach ($kind in @('shadow', 'lower')) {
-            [IO.File]::WriteAllText((Join-Path $seed "posix-probe-$Phase-$kind"), 'l')
+        foreach ($kind in @('upper', 'shadow', 'lower')) {
+            [IO.File]::WriteAllText((Join-Path $seed "posix-rename-$Phase-$kind-src"), 's')
+            if ($kind -ne 'upper') {
+                [IO.File]::WriteAllText((Join-Path $seed "posix-probe-$Phase-$kind"), 'l')
+                [IO.File]::WriteAllText((Join-Path $seed "posix-rename-$Phase-$kind-dst"), 'l')
+            }
         }
     }
     foreach ($name in @('posix-unlink-shadow', 'posix-unlink-lower')) {

@@ -240,6 +240,9 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-LowerLinkMove $mount $Lower $Upper $copyProbe $phase
                 Test-VolumeAbsoluteLinks $mount $Lower $copyProbe $phase
                 Test-OpaqueReparseData $mount (Join-Path $root "$Label-host-targets") $Upper $copyProbe $phase
+                if ($Label -eq 'ntfs-ntfs') {
+                    Test-StreamCopyUp $mount $Lower $Upper $copyProbe $phase
+                }
                 if ($Label -in @('ntfs-ntfs', 'dwarfs-ntfs')) {
                     if ([IO.File]::Exists((Join-Path $mount 'delete-upper-file-link')) -or
                         [IO.Directory]::Exists((Join-Path $mount 'delete-upper-dir-link'))) {
@@ -380,6 +383,10 @@ try {
     $ntfsLower = Join-Path $root 'ntfs-lower'
     Copy-Item -LiteralPath $seed -Destination $ntfsLower -Recurse
     New-RelativeLinkFixture $ntfsLower
+    $streamFixture = Join-Path $ntfsLower 'stream-copy-probe.bin'
+    [IO.File]::WriteAllText($streamFixture, 'base before copy')
+    Set-Content -LiteralPath $streamFixture -Stream Zone.Identifier -NoNewline -Value '[ZoneTransfer] ZoneId=3'
+    Set-Content -LiteralPath $streamFixture -Stream ExtraData -NoNewline -Value 'user stream'
     $failures = [Collections.Generic.List[string]]::new()
     try { Invoke-LayerCase $ntfsLower $ntfsUpper 'ntfs-ntfs' -NtfsFixtures }
     catch { $failures.Add("NTFS / NTFS: $($_.Exception.GetBaseException().Message)") }
@@ -461,6 +468,12 @@ public static class MatrixWinFsp {
                 Invoke-Memfs 'memfs-upper' -Body {
                     param($Upper)
                     Invoke-LayerCase $dwarfsMount $Upper "dwarfs-memfs-$session" -FreshOnly:($session -eq 'restarted')
+                    if ($session -eq 'live') {
+                        & $copyProbe $ntfsLower $Upper 'copy-stream-success'
+                        if ($LASTEXITCODE -ne 0) { throw "Could not preserve NTFS streams on MemFS upper: $LASTEXITCODE" }
+                        Assert-BackingStreams $Upper
+                        Write-Host 'PASS NTFS named streams copied into MemFS backing upper'
+                    }
                 }
             } catch {
                 $failures.Add(('DwarFS / MemFS ({0}): {1}' -f $session, $_.Exception.GetBaseException().Message))

@@ -371,6 +371,31 @@ function Test-CopyStageRecovered([string] $Upper, [string] $Label) {
 }
 
 
+function Assert-BackingStreams([string] $Root) {
+    $path = Join-Path $Root 'stream-copy-probe.bin'
+    $mark = Get-Content -LiteralPath $path -Stream Zone.Identifier -Raw
+    $text = Get-Content -LiteralPath $path -Stream ExtraData -Raw
+    if ($mark -ne '[ZoneTransfer] ZoneId=3' -or $text -ne 'user stream') {
+        throw 'Backing copy did not preserve named streams'
+    }
+}
+
+function Test-StreamCopyUp([string] $Mount, [string] $Lower, [string] $Upper,
+                           [string] $Probe, [string] $Phase) {
+    $name = 'stream-copy-probe.bin'
+    if ($Phase -eq 'write') {
+        & $Probe $Lower $Upper 'copy-stream-failure'
+        if ($LASTEXITCODE -ne 0) { throw "Stream copy rollback failed: $LASTEXITCODE" }
+        Assert-Content $Mount $name 'base before copy'
+        [IO.File]::WriteAllText((Join-Path $Mount $name), 'base after copy')
+    }
+    Assert-Content $Mount $name 'base after copy'
+    Assert-Content $Lower $name 'base before copy'
+    Assert-BackingStreams $Lower
+    Assert-BackingStreams $Upper
+    Write-Host "PASS copy-up preserves named streams / $Phase"
+}
+
 function New-RelativeLinkFixture([string] $Path) {
     $target = Join-Path $Path 'link-target'
     $nested = Join-Path $Path 'links'

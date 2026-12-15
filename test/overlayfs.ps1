@@ -1030,3 +1030,25 @@ function Test-LegacyUpperDirectoryRename($Mount, $Upper, $Probe, $Label, $Phase)
     }
     if ($failed.Count) { throw "Legacy upper directory rename moved the wrong object or failed: $Label / $Phase / $failed" }
 }
+
+function Test-LegacyMergedDirectoryRename($Mount, $Upper, $Lower, $Probe, $Label, $Phase) {
+    $failed = @()
+    foreach ($layout in @('same', 'cross')) {
+        $left = "legacy-merged-dir-$Phase-$layout-left"
+        $right = if ($layout -eq 'cross') { "legacy-merged-dir-$Phase-$layout-right" } else { $left }
+        $src = "$left\source"
+        $dst = "$right\dest"
+        $upperSrc = Join-Path $Upper $src
+        $null = [IO.Directory]::CreateDirectory($upperSrc)
+        $null = [IO.Directory]::CreateDirectory((Join-Path $Upper $right))
+        [IO.File]::WriteAllText((Join-Path $upperSrc 'upper-child'), 'u')
+        & $Probe '--legacy-merged-rename' ([IO.Path]::Combine($Mount, $src)) ([IO.Path]::Combine($Mount, $dst)) $upperSrc (Join-Path $Upper "$left\moved") (Join-Path $Upper $dst)
+        if ($LASTEXITCODE -ne 0) { $failed += $layout; continue }
+        Assert-Content $Mount "$dst\upper-child" 'u'
+        Assert-Content $Mount "$dst\lower-child" 'l'
+        Assert-Content $Lower "$src\lower-child" 'l'
+        if ([IO.Directory]::Exists((Join-Path $Mount $src))) { throw "Legacy merged rename exposed old source: $src" }
+        Write-Host "PASS legacy merged directory rename identity / $Label / $Phase / $layout"
+    }
+    if ($failed.Count) { throw "Legacy merged directory rename failed: $Label / $Phase / $failed" }
+}

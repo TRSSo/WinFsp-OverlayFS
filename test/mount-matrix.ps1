@@ -311,6 +311,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-LowerOnlyCrossParentRename $mount $Upper $Lower $Label $phase
                 Test-LegacyFileRenameIdentity $mount $Upper $copyProbe $Label $phase
                 Test-LegacyUpperDirectoryRename $mount $Upper $copyProbe $Label $phase
+                Test-LegacyMergedDirectoryRename $mount $Upper $Lower $copyProbe $Label $phase
                 Test-LegacyLowerFileRename $mount $Upper $Lower $copyProbe $Label $phase
                 Test-PosixWhiteout $mount $Upper $Lower $copyProbe $Label $phase
                 Test-PosixBoundary $mount $Upper $copyProbe $Label $phase
@@ -393,6 +394,11 @@ try {
     [IO.File]::WriteAllText((Join-Path $seed 'ordinary-cross-left\move.txt'), 'moved')
     [IO.File]::WriteAllText((Join-Path $seed 'ordinary-cross-right\anchor.txt'), 'anchor')
     foreach ($phase in @('write', 'remount')) {
+        foreach ($layout in @('same', 'cross')) {
+            $dir = Join-Path $seed "legacy-merged-dir-$Phase-$layout-left\source"
+            $null = [IO.Directory]::CreateDirectory($dir)
+            [IO.File]::WriteAllText((Join-Path $dir 'lower-child'), 'l')
+        }
         foreach ($mode in @('no-replace', 'replace')) {
             $dir = Join-Path $seed "legacy-lower-rename-$Phase-$mode"
             $null = [IO.Directory]::CreateDirectory($dir)

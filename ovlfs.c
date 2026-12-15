@@ -865,15 +865,20 @@ static VOID CleanCopyStages(VOID) {
       if (Find != INVALID_HANDLE_VALUE) {
         do {
           BOOLEAN Directory = (Data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-          if ((Data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
-              !IsStageName(Data.cFileName, Directory ? L".dir" : L".tmp"))
+          BOOLEAN LinkStage = IsStageName(Data.cFileName, L".lnk");
+          if (LinkStage ? ((Data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+                           Data.dwReserved0 != IO_REPARSE_TAG_SYMLINK)
+                        : ((Data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+                           !IsStageName(Data.cFileName, Directory ? L".dir" : L".tmp")))
             continue;
           PWSTR Path = StrCat3(Dir, L"\\", Data.cFileName);
           if (Path) {
-            if (Directory)
-              RemoveEmptyUpperDirectory(Path);
-            else
+            if (!Directory)
               DeleteFileW(Path);
+            else if (LinkStage)
+              RemoveDirectoryW(Path);
+            else
+              RemoveEmptyUpperDirectory(Path);
             free(Path);
           }
         } while (FindNextFileW(Find, &Data));
@@ -947,6 +952,87 @@ static NTSTATUS CreateCopyStage(SECURITY_ATTRIBUTES *Sa, HANDLE *PHandle) {
   }
   free(Dir);
   return W32Err(Error);
+}
+
+static VOID DiscardLinkStage(HANDLE Stage) {
+  FILE_DISPOSITION_INFO Disposition = {TRUE};
+  SetFileInformationByHandle(Stage, FileDispositionInfo, &Disposition, sizeof Disposition);
+  CloseHandle(Stage);
+}
+
+static NTSTATUS StageLowerLink(const OVL_DESC *Desc, PVOID Data, DWORD Size,
+                                HANDLE *Stage) {
+  FILE_BASIC_INFO Basic;
+  if (!GetFileInformationByHandleEx(Desc->Handle, FileBasicInfo, &Basic, sizeof Basic))
+    return W32Err(GetLastError());
+  Basic.ChangeTime.QuadPart = 0;
+  Basic.FileAttributes &= FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN |
+      FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_ATTRIBUTE_OFFLINE;
+  if (!Basic.FileAttributes)
+    Basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+
+  SECURITY_DESCRIPTOR Sd;
+  PVOID Backing;
+  NTSTATUS R = GetCopySecurity(Desc->LowerPath, &Sd, &Backing);
+  if (!NT_SUCCESS(R))
+    return R;
+  SECURITY_ATTRIBUTES Sa = {sizeof Sa, &Sd, FALSE};
+  PWSTR Dir;
+  R = EnsureStageDirectory(&Dir);
+  if (!NT_SUCCESS(R)) {
+    free(Backing);
+    return R;
+  }
+
+  HANDLE H = INVALID_HANDLE_VALUE;
+  DWORD Flags = FILE_FLAG_OPEN_REPARSE_POINT |
+      ((Desc->GrantedAccess & SYNCHRONIZE) ? 0 : FILE_FLAG_OVERLAPPED);
+  DWORD Access = Desc->GrantedAccess | FILE_WRITE_ATTRIBUTES | DELETE;
+  for (int i = 0; i < 16; ++i) {
+    PWSTR Path = NewStagePath(Dir, L".lnk");
+    if (!Path) {
+      R = STATUS_NO_MEMORY;
+      break;
+    }
+    DWORD Error;
+    if (Desc->IsDirectory) {
+      if (CreateDirectoryW(Path, &Sa)) {
+        H = CreateFileW(Path, Access, OVL_SHARE, NULL, OPEN_EXISTING,
+                        Flags | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        Error = H == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+        if (H == INVALID_HANDLE_VALUE) {
+          RemoveDirectoryW(Path);
+          free(Path);
+          R = W32Err(Error);
+          break;
+        }
+      } else
+        Error = GetLastError();
+    } else {
+      H = CreateFileW(Path, Access, OVL_SHARE, &Sa, CREATE_NEW, Flags, NULL);
+      Error = H == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    }
+    free(Path);
+    R = W32Err(Error);
+    if (Error != ERROR_ALREADY_EXISTS && Error != ERROR_FILE_EXISTS)
+      break;
+  }
+  free(Dir);
+  free(Backing);
+  if (!NT_SUCCESS(R))
+    return R;
+
+  DWORD Bytes = 0;
+  R = ReparseControl(H, !(Desc->GrantedAccess & SYNCHRONIZE), FSCTL_SET_REPARSE_POINT,
+                     Data, Size, NULL, 0, &Bytes);
+  if (NT_SUCCESS(R) &&
+      !SetFileInformationByHandle(H, FileBasicInfo, &Basic, sizeof Basic))
+    R = W32Err(GetLastError());
+  if (NT_SUCCESS(R))
+    *Stage = H;
+  else
+    DiscardLinkStage(H);
+  return R;
 }
 
 /* 底层文件数据流复制 (用于 copy-up) */
@@ -1299,7 +1385,8 @@ static NTSTATUS CreateWhiteoutsRecursive(PCWSTR Rel, PCWSTR Upper,
   DWORD UpperAttr = GetFileAttributesW(Upper);
   if (UpperAttr == INVALID_FILE_ATTRIBUTES) {
     return MakeWhiteout(Rel);
-  } else if (!(UpperAttr & FILE_ATTRIBUTE_DIRECTORY))
+  } else if ((UpperAttr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != FILE_ATTRIBUTE_DIRECTORY ||
+             (LowerAttr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != FILE_ATTRIBUTE_DIRECTORY)
     return STATUS_SUCCESS;
 
   PWSTR Pat = StrCat2(Lower, L"\\*");
@@ -2449,16 +2536,17 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   NTSTATUS R = QueryLinkState(Desc, &Link);
   if (!NT_SUCCESS(R))
     return R;
+  union {
+    REPARSE_DATA_BUFFER Data;
+    BYTE Bytes[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+  } LinkData;
+  SIZE_T LinkSize = sizeof LinkData;
+  BOOLEAN StagedLink = Link && !Desc->UpperExists;
   if (Link) {
-    if (!Desc->UpperExists)
-      return STATUS_NOT_SUPPORTED;
-    union {
-      REPARSE_DATA_BUFFER Data;
-      BYTE Bytes[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
-    } Scratch;
-    SIZE_T Size = sizeof Scratch;
-    R = ReadRelativeLink(Desc->Handle, NewFileName, !(Desc->GrantedAccess & SYNCHRONIZE),
-                         &Scratch, &Size);
+    R = ReadRelativeLink(Desc->Handle, FileName, !(Desc->GrantedAccess & SYNCHRONIZE),
+                         &LinkData, &LinkSize);
+    if (NT_SUCCESS(R))
+      R = ValidateRelativeLink(NewFileName, &LinkData.Data, (DWORD)LinkSize);
     if (!NT_SUCCESS(R))
       return R;
   }
@@ -2519,7 +2607,9 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
 
   /* Acquire the replacement handle before the name or whiteout is published. */
   HANDLE UpperHandle = INVALID_HANDLE_VALUE;
-  if (!Desc->UpperExists) {
+  if (StagedLink) {
+    R = StageLowerLink(Desc, &LinkData, (DWORD)LinkSize, &UpperHandle);
+  } else if (!Desc->UpperExists) {
     UpperHandle = OpenUnderlying(Desc->UpperPath, Desc->IsDirectory, Desc->GrantedAccess, 0);
     if (UpperHandle == INVALID_HANDLE_VALUE)
       R = W32Err(GetLastError());
@@ -2528,12 +2618,12 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   /* The fully prepared upper source still wins while its marker is created.
      A failed native move must discard only the marker created by this move. */
   HANDLE SourceMarker = NULL;
-  BOOLEAN HideSource = Source.LowerAttributes != INVALID_FILE_ATTRIBUTES && !CaseOnly;
+  BOOLEAN HideSource = StagedLink || (Source.LowerAttributes != INVALID_FILE_ATTRIBUTES && !CaseOnly);
   if (NT_SUCCESS(R) && HideSource)
     R = PrepareWhiteout(Desc->RelName, &SourceMarker);
   if (NT_SUCCESS(R)) {
     if (CaseOnly || Link) {
-      R = RenameUpperHandle(Desc->Handle, NewUpper);
+      R = RenameUpperHandle(StagedLink ? UpperHandle : Desc->Handle, NewUpper);
     } else if (!MoveFileExW(Desc->UpperPath, NewUpper,
                             (ReplaceIfExists ? MOVEFILE_REPLACE_EXISTING : 0) |
                                 MOVEFILE_WRITE_THROUGH)) {
@@ -2542,8 +2632,12 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   }
   R = FinishWhiteout(SourceMarker, R);
   if (!NT_SUCCESS(R)) {
-    if (UpperHandle != INVALID_HANDLE_VALUE)
-      CloseHandle(UpperHandle);
+    if (UpperHandle != INVALID_HANDLE_VALUE) {
+      if (StagedLink)
+        DiscardLinkStage(UpperHandle);
+      else
+        CloseHandle(UpperHandle);
+    }
     free(NewLower);
     free(NewUpper);
     free(RelName);
@@ -2558,7 +2652,7 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
 
   if (HideSource && !Link)
     PurgeWhiteoutsRecursive(NewUpper);
-  if (!Desc->IsDirectory)
+  if (!Desc->IsDirectory && !(StagedLink && CaseOnly))
     RemoveWhiteout(NewFileName);
 
   free(Desc->UpperPath);

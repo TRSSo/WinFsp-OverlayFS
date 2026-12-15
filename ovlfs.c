@@ -662,24 +662,28 @@ static NTSTATUS QueryPathAttributes(PCWSTR Path, PDWORD Attr) {
   return MissingPath(Error) ? STATUS_SUCCESS : W32Err(Error);
 }
 
-static NTSTATUS GetBackingAttributes(PCWSTR Root, PCWSTR Rel, PDWORD Attr) {
+static NTSTATUS GetBackingAttributes(PCWSTR Root, PCWSTR Rel,
+                                         PDWORD Attr, PWSTR *FoundPath) {
   PWSTR Path = StrCat2(Root, Rel);
   if (!Path)
     return STATUS_NO_MEMORY;
   NTSTATUS R = QueryPathAttributes(Path, Attr);
-  free(Path);
+  if (NT_SUCCESS(R) && *Attr != INVALID_FILE_ATTRIBUTES && FoundPath)
+    *FoundPath = Path;
+  else
+    free(Path);
   return R;
 }
 
 /* An absent or hidden name has INVALID_FILE_ATTRIBUTES, not an error. */
 static NTSTATUS MergedLookup(PCWSTR Rel, PDWORD Attr) {
-  NTSTATUS R = GetBackingAttributes(g_UpperRoot, Rel, Attr);
+  NTSTATUS R = GetBackingAttributes(g_UpperRoot, Rel, Attr, NULL);
   if (!NT_SUCCESS(R) || *Attr != INVALID_FILE_ATTRIBUTES)
     return R;
 
   BOOLEAN Hidden;
   R = QueryLowerHidden(Rel, TRUE, &Hidden);
-  return !NT_SUCCESS(R) || Hidden ? R : GetBackingAttributes(g_LowerRoot, Rel, Attr);
+  return !NT_SUCCESS(R) || Hidden ? R : GetBackingAttributes(g_LowerRoot, Rel, Attr, NULL);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2296,16 +2300,25 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   NTSTATUS R = CaseOnly ? STATUS_SUCCESS : ResolveMutationLower(&Source, NULL);
   if (!NT_SUCCESS(R))
     return R;
+  /* An upper destination can hide a lower entry from the collision check.
+     Resolve the metadata that the renamed handle will need before moving. */
   BOOLEAN LowerHidden;
+  PWSTR NewLower = NULL;
+  DWORD NewLowerAttr = INVALID_FILE_ATTRIBUTES;
   R = QueryLowerHidden(NewFileName, Desc->IsDirectory, &LowerHidden);
+  if (NT_SUCCESS(R) && !LowerHidden)
+    R = GetBackingAttributes(g_LowerRoot, NewFileName, &NewLowerAttr, &NewLower);
   if (NT_SUCCESS(R))
     R = EnsureUpperParents(NewFileName);
-  if (!NT_SUCCESS(R))
+  if (!NT_SUCCESS(R)) {
+    free(NewLower);
     return R;
+  }
 
   PWSTR NewUpper = StrCat2(g_UpperRoot, NewFileName);
   PWSTR RelName = StrDup(NewFileName);
   if (!NewUpper || !RelName) {
+    free(NewLower);
     free(NewUpper);
     free(RelName);
     return STATUS_NO_MEMORY;
@@ -2316,6 +2329,7 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
       (!Desc->UpperExists || (!CaseOnly && Desc->IsDirectory && HasLowerDirectory(&Source)))) {
     R = CaseOnly ? EnsureUpperWritable(Desc) : EnsureUpperRecursive(Desc->RelName);
     if (!NT_SUCCESS(R)) {
+      free(NewLower);
       free(NewUpper);
       free(RelName);
       return R;
@@ -2349,6 +2363,7 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   if (!NT_SUCCESS(R)) {
     if (UpperHandle != INVALID_HANDLE_VALUE)
       CloseHandle(UpperHandle);
+    free(NewLower);
     free(NewUpper);
     free(RelName);
     return R;
@@ -2372,9 +2387,8 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   Desc->RelName = RelName;
 
   free(Desc->LowerPath);
-  Desc->LowerPath = NULL;
-  Desc->LowerAttributes = LowerHidden ? INVALID_FILE_ATTRIBUTES :
-      GetLowerAttributes(Desc->RelName, &Desc->LowerPath);
+  Desc->LowerPath = NewLower;
+  Desc->LowerAttributes = NewLowerAttr;
   if (Desc->IsDirectory && !CaseOnly && HasLowerDirectory(Desc))
     CreateWhiteoutsRecursive(Desc->RelName, Desc->UpperPath, Desc->LowerPath);
 

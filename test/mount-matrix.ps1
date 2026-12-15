@@ -162,6 +162,12 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 [IO.File]::WriteAllText((Join-Path $Upper 'rename-uncertain-dir\upper.txt'), 'upper child')
                 & $copyProbe $Lower $Upper 'rename-unknown'
                 if ($LASTEXITCODE -ne 0) { throw "Indeterminate lower rename failed its checks: $LASTEXITCODE" }
+                [IO.File]::WriteAllText((Join-Path $Upper 'replace-check-src.txt'), 'replacement content')
+                [IO.File]::WriteAllText((Join-Path $Upper 'replace-check-dst.txt'), 'old upper target')
+                & $copyProbe $Lower $Upper 'replace-lookup'
+                if ($LASTEXITCODE -ne 0) { throw "Rename replacement lookup failed its checks: $LASTEXITCODE" }
+                Assert-Content $mount 'replace-check-dst.txt' 'replacement content'
+                [IO.File]::Delete((Join-Path $mount 'replace-check-dst.txt'))
                 if ($Label -in @('ntfs-ntfs', 'dwarfs-ntfs')) {
                     $linkTarget = Join-Path $Upper 'link-delete-target'
                     $null = [IO.Directory]::CreateDirectory($linkTarget)
@@ -215,6 +221,11 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Assert-Content $mount 'rename-checked-dir\child.txt' 'lower child'
                 Assert-Content $Lower 'rename-uncertain-dir\child.txt' 'lower child'
                 Write-Host "PASS rename resolves an unknown lower source / $Label / $phase"
+                if ([IO.File]::Exists((Join-Path $mount 'replace-check-dst.txt'))) {
+                    throw 'Deleting the replacement revealed the lower target'
+                }
+                Assert-Content $Lower 'replace-check-dst.txt' 'lower target'
+                Write-Host "PASS replacement resolves lower destination before moving / $Label / $phase"
                 if ([IO.File]::Exists((Join-Path $mount 'delete-publication.txt'))) {
                     throw 'Deleting the upper file revealed its lower counterpart'
                 }
@@ -274,6 +285,7 @@ try {
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'delete-uncertain-dir'))
     [IO.File]::WriteAllText((Join-Path $seed 'delete-uncertain-dir\child.txt'), 'lower child')
     [IO.File]::WriteAllText((Join-Path $seed 'rename-uncertain.txt'), 'lower content')
+    [IO.File]::WriteAllText((Join-Path $seed 'replace-check-dst.txt'), 'lower target')
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'rename-uncertain-dir'))
     [IO.File]::WriteAllText((Join-Path $seed 'rename-uncertain-dir\child.txt'), 'lower child')
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'delete-publication-dir'))

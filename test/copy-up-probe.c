@@ -1415,7 +1415,96 @@ static int DirectoryStreamProbe(PCWSTR Mode, PCWSTR Directory, PCWSTR Stream,
   return 0;
 }
 
+static int NativeEaProbe(PCWSTR Mode, PCWSTR Path) {
+  static BYTE Entry[] = {
+    0,0,0,0, 0,8,4,0, 'A','P','P','.','T','E','S','T',0, 0,0x13,0x37,0xff
+  };
+  HANDLE H = CreateFileW(Path, FILE_READ_EA | (!wcscmp(Mode, L"set") ? FILE_WRITE_EA : 0),
+                         OVL_SHARE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (H == INVALID_HANDLE_VALUE)
+    return 151;
+  IO_STATUS_BLOCK Io = {0};
+  BYTE Buffer[256] = {0};
+  NTSTATUS R = !wcscmp(Mode, L"set") ? g_SetEa(H, &Io, Entry, sizeof Entry) : STATUS_SUCCESS;
+  if (NT_SUCCESS(R))
+    R = g_QueryEa(H, &Io, Buffer, sizeof Buffer, FALSE, NULL, 0, NULL, TRUE);
+  CloseHandle(H);
+  BOOL Good = !wcscmp(Mode, L"empty") ?
+      R == STATUS_NO_EAS_ON_FILE || (NT_SUCCESS(R) && !Io.Information) :
+      NT_SUCCESS(R) && Io.Information >= sizeof Entry &&
+      !memcmp(Buffer, Entry, sizeof Entry);
+  if (!Good)
+    fprintf(stderr, "EA %ls %ls: status=%08lX bytes=%llu\n",
+            Mode, Path, (ULONG)R, (unsigned long long)Io.Information);
+  return Good ? 0 : 152;
+}
+
+/* The DwarFS fixture has one or more real entries. Match the full list
+   length and bytes, using zeroed buffers for backing alignment padding. */
+static int MatchBackingEas(PCWSTR Source, PCWSTR Copy) {
+  HANDLE L = CreateFileW(Source, FILE_READ_EA, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  HANDLE U = CreateFileW(Copy, FILE_READ_EA, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  BOOL Same = FALSE;
+  if (L != INVALID_HANDLE_VALUE && U != INVALID_HANDLE_VALUE) {
+    IO_STATUS_BLOCK A = {0}, B = {0};
+    ULONG Left[1024] = {0}, Right[1024] = {0};
+    NTSTATUS La = g_QueryEa(L, &A, Left, sizeof Left, FALSE, NULL, 0, NULL, TRUE);
+    NTSTATUS Ra = g_QueryEa(U, &B, Right, sizeof Right, FALSE, NULL, 0, NULL, TRUE);
+    Same = NT_SUCCESS(La) && NT_SUCCESS(Ra) && A.Information && A.Information <= sizeof Left &&
+           A.Information == B.Information && !memcmp(Left, Right, A.Information);
+    if (!Same)
+      fprintf(stderr, "EA match failed: %08lX/%llu -> %08lX/%llu\n",
+              (ULONG)La, (unsigned long long)A.Information,
+              (ULONG)Ra, (unsigned long long)B.Information);
+  }
+  if (U != INVALID_HANDLE_VALUE)
+    CloseHandle(U);
+  if (L != INVALID_HANDLE_VALUE)
+    CloseHandle(L);
+  return Same ? 0 : 155;
+}
+
+static NTSTATUS NTAPI DenyEaRead(HANDLE H, PIO_STATUS_BLOCK Io, PVOID B, ULONG L,
+                                BOOLEAN Single, PVOID Names, ULONG NamesLength,
+                                PULONG Index, BOOLEAN Restart) {
+  (void)H; (void)Io; (void)B; (void)L; (void)Single; (void)Names;
+  (void)NamesLength; (void)Index; (void)Restart;
+  return STATUS_ACCESS_DENIED;
+}
+
+static NTSTATUS NTAPI DenyEaWrite(HANDLE H, PIO_STATUS_BLOCK Io, PVOID B, ULONG L) {
+  (void)H; (void)Io; (void)B; (void)L;
+  return STATUS_ACCESS_DENIED;
+}
+
+static int TestEaCopy(void) {
+  PWSTR Src = StrCat2(g_LowerRoot, L"\\ea-copy-probe.bin");
+  PWSTR Dst = StrCat2(g_UpperRoot, L"\\ea-copy-probe.bin");
+  if (!g_LowerHasEas || !Src || !Dst)
+    return 153;
+  const DWORD Attr = GetFileAttributesW(Src);
+  OVL_QUERY_EA Query = g_QueryEa;
+  OVL_SET_EA Set = g_SetEa;
+  g_QueryEa = DenyEaRead;
+  NTSTATUS R = CopyFileRaw(Src, Attr, Dst);
+  g_QueryEa = Query;
+  BOOL Good = R == STATUS_ACCESS_DENIED && GetFileAttributesW(Dst) == INVALID_FILE_ATTRIBUTES;
+  g_SetEa = DenyEaWrite;
+  R = CopyFileRaw(Src, Attr, Dst);
+  g_SetEa = Set;
+  Good = Good && R == STATUS_ACCESS_DENIED && GetFileAttributesW(Dst) == INVALID_FILE_ATTRIBUTES;
+  R = CopyFileRaw(Src, Attr, Dst);
+  Good = Good && NT_SUCCESS(R) && !NativeEaProbe(L"check", Src) && !NativeEaProbe(L"check", Dst);
+  free(Dst);
+  free(Src);
+  return Good ? 0 : 154;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 4 && !wcscmp(argv[1], L"--native-ea"))
+    return LoadEaFunctions() ? NativeEaProbe(argv[2], argv[3]) : 150;
+  if (argc == 4 && !wcscmp(argv[1], L"--match-eas"))
+    return LoadEaFunctions() ? MatchBackingEas(argv[2], argv[3]) : 150;
   if (argc == 6 && !wcscmp(argv[1], L"--directory-stream"))
     return DirectoryStreamProbe(argv[2], argv[3], argv[4], argv[5]);
   if (argc == 3 && !wcscmp(argv[1], L"--guid-identity"))
@@ -1427,7 +1516,8 @@ int wmain(int argc, wchar_t **argv) {
   g_LowerRoot = NormalizeRootDir(argv[1]);
   g_UpperRoot = NormalizeRootDir(argv[2]);
   if (!g_LowerRoot || !g_UpperRoot ||
-      !QueryVolumeFeatures(g_LowerRoot, &g_LowerHasAcls, &g_LowerHasStreams))
+      !QueryVolumeFeatures(g_LowerRoot, &g_LowerHasAcls, &g_LowerHasStreams, &g_LowerHasEas) ||
+      (g_LowerHasEas && !LoadEaFunctions()))
     return 3;
   if (argc == 4) {
     int Result;
@@ -1453,6 +1543,8 @@ int wmain(int argc, wchar_t **argv) {
       Result = TestStreamCopy(FALSE);
     } else if (!wcscmp(argv[3], L"copy-stream-success")) {
       Result = TestStreamCopy(TRUE);
+    } else if (!wcscmp(argv[3], L"copy-ea-failure-retry")) {
+      Result = TestEaCopy();
     } else if (!wcscmp(argv[3], L"copy-source-time")) {
       Result = TestCopySourceTimeError();
     } else if (!wcscmp(argv[3], L"lower-link-rollback")) {

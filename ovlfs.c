@@ -40,7 +40,7 @@
 static PWSTR g_UpperRoot;
 static PWSTR g_LowerRoot;
 static PWSTR g_MountRoot;
-static WCHAR g_Label[32] = L"OverlayFS";
+static WCHAR g_Label[ARRAYSIZE(((FSP_FSCTL_VOLUME_INFO *)0)->VolumeLabel) + 1] = L"OverlayFS";
 static UINT64 g_AllocUnit = ALLOC_UNIT;
 static HANDLE g_StopEvent;
 static BOOLEAN g_LowerHasAcls, g_LowerHasStreams, g_UpperHasStreams, g_LowerHasEas, g_UpperHasEas;
@@ -2184,7 +2184,7 @@ static NTSTATUS OvlGetVolumeInfo(FSP_FILE_SYSTEM *Fs,
 static NTSTATUS OvlSetVolumeLabel(FSP_FILE_SYSTEM *Fs, PWSTR VolumeLabel,
                                   FSP_FSCTL_VOLUME_INFO *VolumeInfo) {
   (void)Fs;
-  wcsncpy_s(g_Label, 32, VolumeLabel, _TRUNCATE);
+  wcsncpy_s(g_Label, ARRAYSIZE(g_Label), VolumeLabel, _TRUNCATE);
   return OvlGetVolumeInfo(0, VolumeInfo);
 }
 

@@ -16,7 +16,7 @@ $testFlags = @('--external', '--resilient', '--case-insensitive-cmp')
 $excludedByReason = [ordered]@{
   'separate POSIX suite' = @('delete_ex_test', 'rename_ex_test')
   'no external assertions in WinFsp v2.2' = @(
-    'flush_volume_test', 'setvolinfo_test'
+    'flush_volume_test', 'setvolinfo_test' # Real O: cases run in volume-probe.h.
     'querydir_expire_cache_test', 'stream_getstreaminfo_expire_cache_test'
   )
   'backup/restore privileges are outside the unprivileged mount contract' = @(

@@ -114,6 +114,9 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Assert-Content $mount 'delete-upper-check\child.txt' 'upper child'
                 Assert-Content $mount 'delete-check\child.txt' 'lower child'
                 Write-Host "PASS delete scan preserves directory on backing errors / $Label"
+                & $copyProbe $Lower $Upper 'allocation'
+                if ($LASTEXITCODE -ne 0) { throw "Allocation cleanup failed its checks: $LASTEXITCODE" }
+                Write-Host "PASS last-handle allocation cleanup / $Label"
             }
             if ($phase -eq 'remount') { Test-CopyStageRecovered $Upper $Label }
             if ($phase -in @('write', 'remount')) {

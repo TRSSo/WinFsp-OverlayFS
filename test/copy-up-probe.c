@@ -861,7 +861,7 @@ static int TestAppendInterleaving(BOOL Async) {
   char Data[] = "overlay";
   AppendProbeFile = Appender;
   InterleavedWriter = Writer;
-  NTSTATUS R = OvlWrite(NULL, &Desc, Data, 7, TRUE, FALSE, &Transferred, &Info);
+  NTSTATUS R = OvlWrite(NULL, &Desc, Data, (UINT64)-1, 7, TRUE, FALSE, &Transferred, &Info);
   AppendProbeFile = InterleavedWriter = NULL;
   const LARGE_INTEGER Zero = {0};
   char Snapshot[17] = {0};

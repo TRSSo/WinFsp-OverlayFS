@@ -42,7 +42,12 @@ static PWSTR g_MountRoot;
 static WCHAR g_Label[32] = L"OverlayFS";
 static UINT64 g_AllocUnit = ALLOC_UNIT;
 static HANDLE g_StopEvent;
-static BOOLEAN g_LowerHasAcls, g_LowerHasStreams, g_UpperHasStreams;
+static BOOLEAN g_LowerHasAcls, g_LowerHasStreams, g_UpperHasStreams, g_CopyNtfsEas;
+typedef NTSTATUS (NTAPI *OVL_QUERY_EA)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG,
+                                       BOOLEAN, PVOID, ULONG, PULONG, BOOLEAN);
+typedef NTSTATUS (NTAPI *OVL_SET_EA)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG);
+static OVL_QUERY_EA g_QueryEa;
+static OVL_SET_EA g_SetEa;
 #define OVL_SEC (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)
 #define OVL_SHARE (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
 static CRITICAL_SECTION g_CopyUpCs;
@@ -410,19 +415,36 @@ static NTSTATUS GetCopySecurity(PCWSTR Lower, SECURITY_DESCRIPTOR *Sd, PVOID *Ba
   return R;
 }
 
-static BOOLEAN QueryVolumeFeatures(PCWSTR Path, BOOLEAN *HasAcls, PBOOLEAN HasStreams) {
+static BOOLEAN QueryVolumeFeatures(PCWSTR Path, BOOLEAN *HasAcls, PBOOLEAN HasStreams,
+                                   PBOOLEAN CopyNtfsEas) {
   HANDLE H = OpenUnderlying(Path, TRUE, FILE_READ_ATTRIBUTES, 0);
   if (H == INVALID_HANDLE_VALUE)
     return FALSE;
   DWORD Flags = 0;
-  BOOL Ok = GetVolumeInformationByHandleW(H, 0, 0, 0, 0, &Flags, 0, 0);
+  WCHAR FsName[64];
+  BOOL Ok = GetVolumeInformationByHandleW(H, 0, 0, 0, 0, &Flags,
+                                         CopyNtfsEas ? FsName : NULL,
+                                         CopyNtfsEas ? ARRAYSIZE(FsName) : 0);
   CloseHandle(H);
   if (Ok) {
     *HasAcls = !!(Flags & FILE_PERSISTENT_ACLS);
     if (HasStreams)
       *HasStreams = !!(Flags & FILE_NAMED_STREAMS);
+    /* DwarFS/FUSE advertises EAs for live driver metadata, not NTFS EA data. */
+    if (CopyNtfsEas)
+      *CopyNtfsEas = (Flags & FILE_SUPPORTS_EXTENDED_ATTRIBUTES) &&
+                     _wcsicmp(FsName, L"NTFS") == 0;
   }
   return Ok;
+}
+
+static BOOLEAN LoadEaFunctions(void) {
+  HMODULE Nt = GetModuleHandleW(L"ntdll.dll");
+  if (!Nt)
+    return FALSE;
+  g_QueryEa = (OVL_QUERY_EA)GetProcAddress(Nt, "NtQueryEaFile");
+  g_SetEa = (OVL_SET_EA)GetProcAddress(Nt, "NtSetEaFile");
+  return g_QueryEa && g_SetEa;
 }
 
 static DWORD GetLowerAttributes(PCWSTR Rel, PWSTR *Path) {
@@ -1571,6 +1593,21 @@ static NTSTATUS StageDirectoryStreams(HANDLE Source, PCWSTR Lower, PCWSTR Upper,
   return R;
 }
 
+/* NTFS bounds the full EA list to 64 KiB. The existing copy buffer is
+   larger, and both handles are synchronous with generic EA access. */
+static NTSTATUS CopyNtfsFileEas(HANDLE Source, HANDLE Stage, PVOID Buffer) {
+  const ULONG Capacity = 64 * 1024;
+  IO_STATUS_BLOCK Io = {0};
+  NTSTATUS R = g_QueryEa(Source, &Io, Buffer, Capacity, FALSE, NULL, 0, NULL, TRUE);
+  if (R == STATUS_NO_EAS_ON_FILE)
+    return STATUS_SUCCESS;
+  if (!NT_SUCCESS(R) || !Io.Information)
+    return R;
+  if (Io.Information > Capacity)
+    return STATUS_EA_CORRUPT_ERROR;
+  return g_SetEa(Stage, &Io, Buffer, (ULONG)Io.Information);
+}
+
 /* 底层文件数据流复制 (用于 copy-up) */
 static NTSTATUS CopyFileRaw(PCWSTR Src, DWORD SrcAttr, PCWSTR Dst) {
   NTSTATUS R = STATUS_SUCCESS;
@@ -1603,6 +1640,8 @@ static NTSTATUS CopyFileRaw(PCWSTR Src, DWORD SrcAttr, PCWSTR Dst) {
   }
   PVOID Buf = malloc(COPY_BUF_SIZE);
   R = Buf ? CopyStreamBytes(Sh, Dh, Buf) : STATUS_NO_MEMORY;
+  if (NT_SUCCESS(R) && g_CopyNtfsEas)
+    R = CopyNtfsFileEas(Sh, Dh, Buf);
   if (NT_SUCCESS(R))
     R = CopyNamedStreams(Sh, Src, StagePath, Buf);
   free(StagePath);
@@ -3945,9 +3984,14 @@ int wmain(int argc, wchar_t **argv) {
   }
 
   BOOLEAN UpperHasAcls = FALSE;
-  if (!QueryVolumeFeatures(g_UpperRoot, &UpperHasAcls, &g_UpperHasStreams) || !UpperHasAcls ||
-      !QueryVolumeFeatures(g_LowerRoot, &g_LowerHasAcls, &g_LowerHasStreams)) {
+  if (!QueryVolumeFeatures(g_UpperRoot, &UpperHasAcls, &g_UpperHasStreams, NULL) || !UpperHasAcls ||
+      !QueryVolumeFeatures(g_LowerRoot, &g_LowerHasAcls, &g_LowerHasStreams, &g_CopyNtfsEas)) {
     fprintf(stderr, "Unable to determine volume ACL support, or upper lacks ACL support\n");
+    return 1;
+  }
+
+  if (g_CopyNtfsEas && !LoadEaFunctions()) {
+    fprintf(stderr, "Unable to load native NTFS EA operations\n");
     return 1;
   }
 

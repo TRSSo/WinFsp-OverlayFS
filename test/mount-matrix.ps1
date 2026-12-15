@@ -80,6 +80,11 @@ function Invoke-Memfs([string] $Name, [scriptblock] $Body) {
     Wait-Path $ready $null -Unmounted
 }
 
+function Assert-NativeEa([string] $Mode, [string] $Path) {
+    & $copyProbe '--native-ea' $Mode $Path
+    if ($LASTEXITCODE -ne 0) { throw "Backing EA $Mode failed: $Path ($LASTEXITCODE)" }
+}
+
 function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                           [switch] $FreshOnly, [switch] $DeniedOnly, [switch] $NtfsFixtures) {
     $phases = if ($DeniedOnly) { @('denied') } elseif ($FreshOnly) { @('fresh') } else { @('write', 'remount') }
@@ -100,6 +105,20 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
         try {
             Wait-Path $visible $overlay
             Test-OverlayState $mount $Upper $Lower $phase
+            if ($Label -eq 'ntfs-ntfs') {
+                $eaMount = Join-Path $mount 'ea-mounted.bin'
+                if ($phase -eq 'write') {
+                    [IO.File]::AppendAllText($eaMount, ' upper')
+                }
+                Assert-Content $mount 'ea-mounted.bin' 'lower upper'
+                Assert-Content $Lower 'ea-mounted.bin' 'lower'
+                Assert-NativeEa 'check' (Join-Path $Lower 'ea-mounted.bin')
+                Assert-NativeEa 'check' (Join-Path $Upper 'ea-mounted.bin')
+                Write-Host "PASS NTFS EA stays intact across mounted copy-up / $phase"
+            } elseif ($Label -in @('dwarfs-ntfs','dwarfs-memfs-live') -and $phase -eq 'write') {
+                Assert-NativeEa 'empty' (Join-Path $Upper 'config.txt')
+                Write-Host "PASS DwarFS driver EAs are not copied / $Label"
+            }
             Write-Host "PASS $Label / $phase (lower preserved)"
             if ($phase -eq 'write') {
                 Test-AtomicCopyUp $mount $Upper $Lower $copyProbe $Label
@@ -396,6 +415,14 @@ try {
     [IO.File]::WriteAllText($streamFixture, 'base before copy')
     Set-Content -LiteralPath $streamFixture -Stream Zone.Identifier -NoNewline -Value '[ZoneTransfer] ZoneId=3'
     Set-Content -LiteralPath $streamFixture -Stream ExtraData -NoNewline -Value 'user stream'
+    foreach ($name in @('ea-mounted.bin','ea-copy-probe.bin')) {
+        $file = Join-Path $ntfsLower $name
+        [IO.File]::WriteAllText($file, 'lower')
+        Assert-NativeEa 'set' $file
+    }
+    & $copyProbe $ntfsLower $ntfsUpper 'copy-ea-failure-retry'
+    if ($LASTEXITCODE -ne 0) { throw "NTFS EA failure/retry check failed: $LASTEXITCODE" }
+    Write-Host 'PASS EA query/write errors leave no upper file; retry preserves EA on NTFS'
     $failures = [Collections.Generic.List[string]]::new()
     try { Invoke-LayerCase $ntfsLower $ntfsUpper 'ntfs-ntfs' -NtfsFixtures }
     catch { $failures.Add("NTFS / NTFS: $($_.Exception.GetBaseException().Message)") }
@@ -482,6 +509,9 @@ public static class MatrixWinFsp {
                         if ($LASTEXITCODE -ne 0) { throw "Could not preserve NTFS streams on MemFS upper: $LASTEXITCODE" }
                         Assert-BackingStreams $Upper
                         Write-Host 'PASS NTFS named streams copied into MemFS backing upper'
+                        & $copyProbe $ntfsLower $Upper 'copy-ea-failure-retry'
+                        if ($LASTEXITCODE -ne 0) { throw "MemFS EA failure/retry check failed: $LASTEXITCODE" }
+                        Write-Host 'PASS EA query/write errors leave no upper file; retry preserves EA on MemFS'
                     }
                 }
             } catch {

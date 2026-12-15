@@ -175,7 +175,7 @@ function Test-OverlayState([string] $Mount, [string] $Upper, [string] $Lower, [s
 
 function Test-AtomicCopyUp([string] $Mount, [string] $Upper, [string] $Lower,
                            [string] $Probe, [string] $Label) {
-    $stageName = ([string][char]0xF03A) + ([string][char]0xF02F) + 'copy-up'
+    $stageName = Get-CopyStageName
     $stage = Join-Path $Upper $stageName
     foreach ($scenario in @('success', 'error', 'collision', 'abort')) {
         $name = "atomic-$scenario.bin"
@@ -234,4 +234,16 @@ function Test-AtomicCopyUp([string] $Mount, [string] $Upper, [string] $Lower,
             $resume.Dispose()
         }
     }
+}
+
+function Get-CopyStageName {
+    ([string][char]0xF03A) + ([string][char]0xF02F) + 'copy-up'
+}
+
+function Test-CopyStageRecovered([string] $Upper, [string] $Label) {
+    $stage = Join-Path $Upper (Get-CopyStageName)
+    if ([IO.Directory]::Exists($stage) -and @([IO.Directory]::GetFiles($stage)).Count) {
+        throw "$Label left an abandoned copy behind after remount"
+    }
+    Write-Host "PASS $Label / clean interrupted staging on remount"
 }

@@ -528,6 +528,55 @@ static NTSTATUS RenameUpperHandle(HANDLE Handle, PCWSTR NewPath) {
   return W32Err(Error);
 }
 
+static BOOLEAN IsCopyStageName(PCWSTR Name) {
+  if (wcslen(Name) != 38 || wcscmp(Name + 34, L".tmp") != 0)
+    return FALSE;
+  for (SIZE_T i = 0; i < 34; ++i) {
+    WCHAR C = Name[i];
+    if (i == 8 || i == 25) {
+      if (C != L'-')
+        return FALSE;
+    } else if (!((C >= L'0' && C <= L'9') || (C >= L'a' && C <= L'f'))) {
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
+/* A live copy denies DELETE shares. After a mount crashes its closed
+   staging files can be discarded on the next mount, without touching
+   active copies or arbitrary entries in the backing directory. */
+static VOID CleanCopyStages(VOID) {
+  PWSTR Dir = StrCat2(g_UpperRoot, L"\\" COPY_STAGE_DIR);
+  if (!Dir)
+    return;
+  DWORD Attr = GetFileAttributesW(Dir);
+  if (Attr != INVALID_FILE_ATTRIBUTES &&
+      (Attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == FILE_ATTRIBUTE_DIRECTORY) {
+    PWSTR Pattern = StrCat2(Dir, L"\\*.tmp");
+    if (Pattern) {
+      WIN32_FIND_DATAW Data;
+      HANDLE Find = FindFirstFileExW(Pattern, FindExInfoBasic, &Data,
+                                    FindExSearchNameMatch, NULL, 0);
+      if (Find != INVALID_HANDLE_VALUE) {
+        do {
+          if ((Data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+              !IsCopyStageName(Data.cFileName))
+            continue;
+          PWSTR Path = StrCat3(Dir, L"\\", Data.cFileName);
+          if (Path) {
+            DeleteFileW(Path);
+            free(Path);
+          }
+        } while (FindNextFileW(Find, &Data));
+        FindClose(Find);
+      }
+      free(Pattern);
+    }
+  }
+  free(Dir);
+}
+
 /* Stage files on the upper volume, outside the merged namespace. */
 static NTSTATUS CreateCopyStage(SECURITY_ATTRIBUTES *Sa, HANDLE *PHandle) {
   PWSTR Dir = StrCat2(g_UpperRoot, L"\\" COPY_STAGE_DIR);
@@ -562,7 +611,8 @@ static NTSTATUS CreateCopyStage(SECURITY_ATTRIBUTES *Sa, HANDLE *PHandle) {
       Error = ERROR_NOT_ENOUGH_MEMORY;
       break;
     }
-    HANDLE H = CreateFileW(Path, GENERIC_WRITE | DELETE, OVL_SHARE, Sa,
+    HANDLE H = CreateFileW(Path, GENERIC_WRITE | DELETE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, Sa,
                            CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
     Error = H == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
     free(Path);
@@ -2059,6 +2109,7 @@ int wmain(int argc, wchar_t **argv) {
     return 1;
   }
 
+  CleanCopyStages();
   InitializeCriticalSection(&g_CopyUpCs);
   g_StopEvent = CreateEventW(0, TRUE, FALSE, 0);
 

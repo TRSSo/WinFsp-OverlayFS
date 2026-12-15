@@ -100,6 +100,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             Test-OverlayState $mount $Upper $Lower $phase
             Write-Host "PASS $Label / $phase (lower preserved)"
             if ($phase -eq 'write') { Test-AtomicCopyUp $mount $Upper $Lower $copyProbe $Label }
+            if ($phase -eq 'remount') { Test-CopyStageRecovered $Upper $Label }
             if ($phase -in @('write', 'remount')) {
                 $mode = if ($drive) { 'Drive' } else { 'Directory' }
                 Write-Host "=== Official WinFsp suite: $Label / $mode ==="

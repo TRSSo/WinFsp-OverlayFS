@@ -88,10 +88,46 @@ function Assert-NativeEa([string] $Mode, [string] $Path) {
 }
 
 
+function Set-PosixCrossFixture($Root, $Phase, $SourceLayer, $Kind, [switch] $Lower) {
+    $stem = "posix-cross-$Phase-$SourceLayer-$Kind"
+    $leaf = 'posix-rename-item'
+    $entries = @(
+        @{ Dir = "$stem-left"; Byte = $(if ($Lower) { 's' } elseif ($SourceLayer -eq 'upper') { 'a' }) }
+        @{ Dir = "$stem-right"; Byte = $(if ($Lower -and $Kind -ne 'upper') { 'l' } elseif (!$Lower -and $Kind -ne 'lower') { 't' }) }
+    )
+    foreach ($entry in $entries) {
+        if (!$entry.Byte) { continue }
+        $dir = Join-Path $Root $entry.Dir
+        $null = [IO.Directory]::CreateDirectory($dir)
+        [IO.File]::WriteAllText((Join-Path $dir $leaf), $entry.Byte)
+    }
+}
+
+function Test-PosixCrossRename($Mount, $Upper, $Lower, $Phase, $SourceLayer, $Kind) {
+    $stem = "posix-cross-$Phase-$SourceLayer-$Kind"
+    $leaf = 'posix-rename-item'
+    $src = "$stem-left\$leaf"
+    $dst = "$stem-right\$leaf"
+    & $copyProbe '--posix-mounted-rename' $Kind $SourceLayer ([IO.Path]::Combine($Mount, $src)) ([IO.Path]::Combine($Mount, $dst))
+    if ($LASTEXITCODE -ne 0) { throw "Cross-directory POSIX replace failed: $Phase / $SourceLayer / $Kind" }
+    Assert-Content $Lower $src 's'
+    if ($Kind -ne 'upper') { Assert-Content $Lower $dst 'l' }
+    $whiteout = ([string][char]0xF03A) + 'whiteout' + [char]0xF02E
+    $srcMarker = Join-Path $Upper "$stem-left\$whiteout\$leaf"
+    $dstMarker = Join-Path $Upper "$stem-right\$whiteout\$leaf"
+    if (![IO.File]::Exists($srcMarker) -or
+        [IO.File]::Exists($dstMarker) -ne ($Kind -ne 'upper')) {
+        throw "Cross-directory POSIX replace wrote a whiteout to the wrong parent: $stem"
+    }
+}
+
 function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase) {
     $cases = @('upper', 'shadow', 'lower')
     foreach ($kind in $cases) {
         $name = "posix-probe-$Phase-$kind"
+        foreach ($sourceLayer in @('upper', 'lower')) {
+            Set-PosixCrossFixture $Upper $Phase $sourceLayer $kind
+        }
         if ($kind -ne 'lower') { [IO.File]::WriteAllText((Join-Path $Upper $name), 'u') }
         [IO.File]::WriteAllText((Join-Path $Upper "posix-rename-$Phase-upper-$kind-src"), 'a')
         if ($kind -ne 'lower') {
@@ -124,6 +160,8 @@ function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase
                 Assert-Content $Lower $src 's'
                 if ($kind -ne 'upper') { Assert-Content $Lower $dst 'l' }
                 Write-Host "PASS live mounted POSIX replace / $Label / $Phase / $sourceLayer / $kind"
+                Test-PosixCrossRename $Mount $Upper $Lower $Phase $sourceLayer $kind
+                Write-Host "PASS cross-directory POSIX replace / $Label / $Phase / $sourceLayer / $kind"
             }
         }
     } finally {
@@ -432,6 +470,7 @@ try {
                 [IO.File]::WriteAllText((Join-Path $seed "posix-probe-$Phase-$kind"), 'l')
             }
             foreach ($sourceLayer in @('upper', 'lower')) {
+                Set-PosixCrossFixture $seed $Phase $sourceLayer $kind -Lower
                 [IO.File]::WriteAllText((Join-Path $seed "posix-rename-$Phase-$sourceLayer-$kind-src"), 's')
                 if ($kind -ne 'upper') {
                     [IO.File]::WriteAllText((Join-Path $seed "posix-rename-$Phase-$sourceLayer-$kind-dst"), 'l')

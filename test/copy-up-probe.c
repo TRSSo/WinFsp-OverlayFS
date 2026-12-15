@@ -2191,13 +2191,10 @@ static int TestPosixMountedRename(PCWSTR Src, PCWSTR Dst, BOOL LowerTarget, BOOL
   HANDLE Source = INVALID_HANDLE_VALUE, OldTarget = INVALID_HANDLE_VALUE;
   HANDLE OldSource = INVALID_HANDLE_VALUE, WriteTarget = INVALID_HANDLE_VALUE;
   DWORD ReadWrite = GENERIC_READ | GENERIC_WRITE;
-  PCWSTR Leaf = wcsrchr(Dst, L'\\');
   CHAR Before = LowerTarget ? 'l' : 't';
   CHAR SourceByte = LowerSource ? 's' : 'a';
   NTSTATUS R = STATUS_UNSUCCESSFUL;
   int Step = 1;
-  if (!Leaf)
-    goto End;
   OldTarget = OpenPosixProbeFile(Dst, LowerTarget ? GENERIC_READ : ReadWrite, OPEN_EXISTING);
   if (LowerSource)
     OldSource = OpenPosixProbeFile(Src, GENERIC_READ, OPEN_EXISTING);
@@ -2208,7 +2205,7 @@ static int TestPosixMountedRename(PCWSTR Src, PCWSTR Dst, BOOL LowerTarget, BOOL
     goto End;
 
   Step = 2;
-  R = ProbePosixReplace(Source, Leaf + 1);
+  R = ProbePosixReplacePath(Source, Src, Dst);
   if (!NT_SUCCESS(R) || !PosixPathIs(Src, 0) ||
       !PosixPathIs(Dst, SourceByte) || !ReadPosixProbeByte(OldTarget, Before))
     goto End;

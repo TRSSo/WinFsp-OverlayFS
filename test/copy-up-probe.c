@@ -80,6 +80,7 @@ static BOOL WINAPI TestGetFileInformation(HANDLE Handle, LPBY_HANDLE_FILE_INFORM
 }
 
 static BOOL FailLinkPublication;
+static HANDLE FailedEofHandle;
 
 static BOOL WINAPI TestSetFileInfo(HANDLE File, FILE_INFO_BY_HANDLE_CLASS Class,
                                    LPVOID Info, DWORD Size) {
@@ -97,6 +98,10 @@ static BOOL WINAPI TestSetFileInfo(HANDLE File, FILE_INFO_BY_HANDLE_CLASS Class,
     return FALSE;
   }
   if (Class == FileBasicInfo && File == FailedBasicInfoHandle) {
+    SetLastError(ERROR_WRITE_FAULT);
+    return FALSE;
+  }
+  if (Class == FileEndOfFileInfo && File == FailedEofHandle) {
     SetLastError(ERROR_WRITE_FAULT);
     return FALSE;
   }
@@ -1617,7 +1622,47 @@ static int TestMountedEaOverwrite(PCWSTR Root) {
   return 0;
 }
 
+static int TestEaOverwriteRollback(PCWSTR Root) {
+  BYTE Ea[] = {
+    0,0,0,0, 0,8,4,0, 'N','E','W','.','T','E','S','T',0, 0,0x13,0x37,0xff
+  };
+  PWSTR Path = StrCat2(Root, L"\\ea-overwrite-rollback.bin");
+  BOOLEAN Acls;
+  if (!Path || !LoadEaFunctions() || !QueryVolumeFeatures(Root, &Acls, NULL, &g_UpperHasEas) ||
+      !g_UpperHasEas)
+    return 166;
+  HANDLE H = CreateFileW(Path, GENERIC_READ | GENERIC_WRITE, OVL_SHARE, NULL, CREATE_NEW,
+                         FILE_ATTRIBUTE_NORMAL, NULL);
+  DWORD Count;
+  if (H == INVALID_HANDLE_VALUE || !WriteFile(H, "original", 8, &Count, NULL) ||
+      NativeEaProbe(L"set", Path))
+    return 167;
+  OVL_DESC Desc = {0};
+  Desc.Handle = H;
+  Desc.UpperExists = TRUE;
+  Desc.GrantedAccess = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
+  FSP_FSCTL_FILE_INFO Info = {0};
+  FailedEofHandle = H;
+  NTSTATUS R = OvlOverwriteEx(NULL, &Desc, FILE_ATTRIBUTE_NORMAL, FALSE, 0,
+                              (PVOID)Ea, sizeof Ea, &Info);
+  FailedEofHandle = NULL;
+  CHAR Data[8];
+  BOOL Good = R == W32Err(ERROR_WRITE_FAULT) &&
+      SetFilePointer(H, 0, NULL, FILE_BEGIN) == 0 &&
+      ReadFile(H, Data, sizeof Data, &Count, NULL) &&
+      Count == sizeof Data && !memcmp(Data, "original", sizeof Data) &&
+      !NativeEaProbe(L"check", Path);
+  if (!Good)
+    fprintf(stderr, "EA rollback lost previous contents or EAs: %08lX\n", (ULONG)R);
+  CloseHandle(H);
+  Good = DeleteFileW(Path) && Good;
+  free(Path);
+  return Good ? 0 : 168;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 3 && !wcscmp(argv[1], L"--ea-overwrite-rollback"))
+    return TestEaOverwriteRollback(argv[2]);
   if (argc == 3 && !wcscmp(argv[1], L"--ea-mounted-overwrite"))
     return TestMountedEaOverwrite(argv[2]);
   if (argc == 4 && !wcscmp(argv[1], L"--create-with-ea"))

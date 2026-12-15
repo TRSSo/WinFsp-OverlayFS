@@ -3723,8 +3723,12 @@ static NTSTATUS OvlOverwriteEx(FSP_FILE_SYSTEM *Fs, PVOID FileContext, UINT32 At
     R = SetBackingEas(H, Apply.Buffer, Apply.Size);
     if (NT_SUCCESS(R))
       R = OvlOverwriteCore(Fs, FileContext, Attr, Replace, Allocation, &Truncated, Info);
-    if (!NT_SUCCESS(R) && !Truncated && Revert.Size)
-      SetBackingEas(H, Revert.Buffer, Revert.Size);
+    if (!NT_SUCCESS(R) && !Truncated && Revert.Size) {
+      NTSTATUS Restore = SetBackingEas(H, Revert.Buffer, Revert.Size);
+      if (!NT_SUCCESS(Restore))
+        fwprintf(stderr, L"EA overwrite rollback failed (0x%08lX) after 0x%08lX\n",
+                 (ULONG)Restore, (ULONG)R);
+    }
   }
   free(Storage);
   if (H != Desc->Handle)

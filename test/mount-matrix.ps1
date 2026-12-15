@@ -141,6 +141,11 @@ function Test-LowerOnlyCrossParentRename($Mount, $Upper, $Lower, $Label, $Phase)
 }
 
 function Test-PosixDirectoryCases($Mount, $Upper, $Lower, $Label, $Phase) {
+    $native = Join-Path $Upper "posix-directory-native-$Phase"
+    $null = [IO.Directory]::CreateDirectory($native)
+    & $copyProbe '--posix-directory' $native 0
+    if ($LASTEXITCODE -ne 0) { throw "Backing POSIX directory unlink control failed: $Label / $Phase" }
+    Write-Host "PASS backing POSIX directory unlink / $Label / $Phase"
     $cases = [ordered]@{ 'upper' = 0; 'shadow' = 0; 'lower' = 0; 'lower-child' = 145; 'upper-child' = 145; 'markers' = 50 }
     foreach ($kind in $cases.Keys) {
         $name = "posix-directory-$Phase-$kind"

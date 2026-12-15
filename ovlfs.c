@@ -2270,6 +2270,35 @@ static NTSTATUS CheckPosixDirectoryDelete(const OVL_DESC *View) {
   return NT_SUCCESS(R) && Attr != INVALID_FILE_ATTRIBUTES ? STATUS_NOT_SUPPORTED : R;
 }
 
+
+/* ReOpenFile can reject an open directory even when pathname open works.
+   Do not use that fallback unless both handles identify the very same
+   object, with a real file ID. The new handle pins it after verification. */
+static HANDLE ReopenPosixDelete(const OVL_DESC *Desc) {
+  DWORD Options = FILE_FLAG_OPEN_REPARSE_POINT |
+      (Desc->IsDirectory ? FILE_FLAG_BACKUP_SEMANTICS : 0);
+  HANDLE H = ReOpenFile(Desc->Handle, DELETE | SYNCHRONIZE, OVL_SHARE, Options);
+  if (H != INVALID_HANDLE_VALUE || !Desc->IsDirectory)
+    return H;
+
+  H = CreateFileW(Desc->UpperPath, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                  OVL_SHARE, NULL, OPEN_EXISTING, Options, NULL);
+  if (H == INVALID_HANDLE_VALUE)
+    return H;
+  BY_HANDLE_FILE_INFORMATION Old, New;
+  if (GetFileInformationByHandle(Desc->Handle, &Old) &&
+      GetFileInformationByHandle(H, &New) &&
+      (Old.nFileIndexHigh || Old.nFileIndexLow) &&
+      Old.dwVolumeSerialNumber == New.dwVolumeSerialNumber &&
+      Old.nFileIndexHigh == New.nFileIndexHigh && Old.nFileIndexLow == New.nFileIndexLow &&
+      (New.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ==
+          FILE_ATTRIBUTE_DIRECTORY)
+    return H;
+  CloseHandle(H);
+  SetLastError(ERROR_ACCESS_DENIED);
+  return INVALID_HANDLE_VALUE;
+}
+
 /* Extended disposition is per open. WinFsp's Cleanup request retains only
    a Delete bit, so capture the original mode in SetDelete and clear it
    on cancellation. A later legacy Delete=true does not clear POSIX mode. */
@@ -2316,8 +2345,7 @@ static NTSTATUS OvlSetDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR File
     /* Acquire the handle while failures can still be returned. Never close
        the descriptor's data handle during Cleanup; paging may outlive it. */
     if (!Desc->PosixDeleteHandle) {
-      HANDLE H = ReOpenFile(Desc->Handle, DELETE | SYNCHRONIZE, OVL_SHARE,
-          FILE_FLAG_OPEN_REPARSE_POINT | (Desc->IsDirectory ? FILE_FLAG_BACKUP_SEMANTICS : 0));
+      HANDLE H = ReopenPosixDelete(Desc);
       if (H == INVALID_HANDLE_VALUE)
         return W32Err(GetLastError());
       Desc->PosixDeleteHandle = H;

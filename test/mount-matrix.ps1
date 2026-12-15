@@ -303,6 +303,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-VolumeAbsoluteLinks $mount $Lower $copyProbe $phase
                 Test-OpaqueReparseData $mount (Join-Path $root "$Label-host-targets") $Upper $copyProbe $phase
                 Test-MountedStreams $mount $Lower $Upper $Label $phase
+                Test-MountedDirectoryCache $mount $Upper $copyProbe $Label $phase $cacheTimeoutMs
                 Test-MountedStreamCache $mount $Upper $copyProbe $Label $phase $cacheTimeoutMs
                 Test-MountedDirectoryStreams $mount $Lower $Upper $copyProbe $Label $phase
                 if ($Label -eq 'ntfs-ntfs') {
@@ -372,6 +373,13 @@ try {
     if ($fs -ne 'NTFS') { throw "Expected NTFS runner backing volume, got $fs" }
     [IO.File]::WriteAllText((Join-Path $seed 'config.txt'), 'seed')
     [IO.File]::WriteAllText((Join-Path $seed 'ads-live.txt'), 'ADS host main data')
+    foreach ($phase in @('write', 'remount')) {
+        $cacheDir = Join-Path $seed "dir-cache-$phase"
+        $null = [IO.Directory]::CreateDirectory($cacheDir)
+        for ($i = 1; $i -lt 12; $i += 2) {
+            [IO.File]::WriteAllBytes((Join-Path $cacheDir ('cached{0:D2}.txt' -f $i)), [byte[]]::new($i + 1))
+        }
+    }
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'directory-ads'))
     [IO.File]::WriteAllText((Join-Path $seed 'directory-ads\seed.txt'), 'directory seed')
     [IO.File]::WriteAllText((Join-Path $seed 'rooted-target.txt'), 'rooted lower target')

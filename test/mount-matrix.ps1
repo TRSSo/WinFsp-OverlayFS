@@ -110,6 +110,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             if ($Posix -and $phase -eq 'remount') {
                 Test-PosixRemount $mount $Lower $Label
             }
+            if ($phase -eq 'remount') { Test-LegacyCaseRemount $mount $Label }
             Test-OverlayState $mount $Upper $Lower $phase
             if ($Label -eq 'ntfs-ntfs') {
                 $eaMount = Join-Path $mount 'ea-mounted.bin'
@@ -313,6 +314,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-LegacyUpperDirectoryRename $mount $Upper $copyProbe $Label $phase
                 Test-LegacyMergedDirectoryRename $mount $Upper $Lower $copyProbe $Label $phase
                 Test-LegacyLowerDirectoryRename $mount $Upper $Lower $copyProbe $Label $phase
+                Test-LegacyCaseRename $mount $Upper $Lower $copyProbe $Label $phase
                 Test-LegacyLowerFileRename $mount $Upper $Lower $copyProbe $Label $phase
                 Test-PosixWhiteout $mount $Upper $Lower $copyProbe $Label $phase
                 Test-PosixBoundary $mount $Upper $copyProbe $Label $phase
@@ -412,6 +414,11 @@ try {
             $null = [IO.Directory]::CreateDirectory($dir)
             [IO.File]::WriteAllText((Join-Path $dir 'child'), 'l')
         }
+    }
+    foreach ($phase in @('write', 'remount')) {
+        $dir = Join-Path $seed "legacy-case-$Phase\source"
+        $null = [IO.Directory]::CreateDirectory($dir)
+        [IO.File]::WriteAllText((Join-Path $dir 'child.txt'), 'lower case child')
     }
     New-PosixSeed $seed
     foreach ($phase in @('write', 'remount')) {

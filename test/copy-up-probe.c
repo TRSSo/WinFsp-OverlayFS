@@ -2171,7 +2171,45 @@ End:
   return Step ? 204 : 0;
 }
 
+static int TestLegacyCaseRename(PCWSTR Src, PCWSTR Dst, PCWSTR Upper, PCWSTR Moved) {
+  HANDLE Source = OpenUnderlying(Src, !Upper, DELETE | SYNCHRONIZE, 0);
+  NTSTATUS R = STATUS_UNSUCCESSFUL;
+  int Step = 1;
+  if (Source == INVALID_HANDLE_VALUE)
+    goto End;
+  if (Upper) {
+    if (!MoveFileExW(Upper, Moved, 0))
+      goto End;
+    HANDLE Foreign = CreateFileW(Upper, GENERIC_WRITE, OVL_SHARE, NULL, CREATE_NEW, 0, NULL);
+    DWORD Bytes;
+    BOOL Wrote = Foreign != INVALID_HANDLE_VALUE && WriteFile(Foreign, "p", 1, &Bytes, NULL) && Bytes == 1;
+    if (Foreign != INVALID_HANDLE_VALUE) CloseHandle(Foreign);
+    if (!Wrote)
+      goto End;
+
+    Step = 2;
+    R = RenameUpperHandle(Source, Dst, FALSE);
+    if (NT_SUCCESS(R) || !LegacyPathHasByte(Upper, 'p') || !LegacyPathHasByte(Moved, 'a'))
+      goto End;
+    if (!DeleteFileW(Upper) || !MoveFileExW(Moved, Upper, 0))
+      goto End;
+  }
+
+  Step = 3;
+  R = RenameUpperHandle(Source, Dst, FALSE);
+  if (NT_SUCCESS(R))
+    Step = 0;
+
+End:
+  if (Step) fprintf(stderr, "Legacy case-only rename: step=%d status=0x%08lX last=%lu\n",
+                    Step, (ULONG)R, GetLastError());
+  if (Source != INVALID_HANDLE_VALUE) CloseHandle(Source);
+  return Step ? 208 : 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if ((argc == 4 || argc == 6) && !wcscmp(argv[1], L"--legacy-case-rename"))
+    return TestLegacyCaseRename(argv[2], argv[3], argc == 6 ? argv[4] : NULL, argc == 6 ? argv[5] : NULL);
   if (argc == 8 && !wcscmp(argv[1], L"--legacy-lower-dir-rename"))
     return TestLegacyLowerDirectoryRename(argv[2], argv[3], argv[4], argv[5], argv[6],
                                           !wcscmp(argv[7], L"directory"));

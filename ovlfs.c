@@ -3874,6 +3874,8 @@ static NTSTATUS ReplaceUpperPosix(HANDLE Source, PCWSTR From, PCWSTR To, ULONG F
   if (Bytes > OVL_MAX_COMPONENT * sizeof(WCHAR))
     return STATUS_NAME_TOO_LONG;
   ULONG Size = FIELD_OFFSET(OVL_RENAME_EX, FileName) + (ULONG)Bytes;
+  if (Size < sizeof(OVL_RENAME_EX))
+    Size = sizeof(OVL_RENAME_EX);
   OVL_RENAME_EX *Info = calloc(1, Size);
   if (!Info)
     return STATUS_NO_MEMORY;
@@ -3890,10 +3892,10 @@ static NTSTATUS ReplaceUpperPosix(HANDLE Source, PCWSTR From, PCWSTR To, ULONG F
       Parent[Dst - To] = 0;
       HANDLE H = OpenUnderlying(Parent, TRUE, FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                                 FILE_OPEN_REPARSE_POINT);
-      free(Parent);
       if (H == INVALID_HANDLE_VALUE)
         R = W32Err(GetLastError());
-      else {
+      free(Parent);
+      if (H != INVALID_HANDLE_VALUE) {
         Info->RootDirectory = H;
         FILE_ATTRIBUTE_TAG_INFO Attr;
         if (!GetFileInformationByHandleEx(H, FileAttributeTagInfo, &Attr, sizeof Attr))

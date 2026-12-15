@@ -140,6 +140,36 @@ function Test-LowerOnlyCrossParentRename($Mount, $Upper, $Lower, $Label, $Phase)
     Write-Host "PASS ordinary cross-directory rename with lower-only parents / $Label / $Phase"
 }
 
+function Test-PosixDirectoryCases($Mount, $Upper, $Lower, $Label, $Phase) {
+    $cases = [ordered]@{ 'upper' = 0; 'shadow' = 0; 'lower' = 0; 'lower-child' = 145; 'upper-child' = 145; 'markers' = 50 }
+    foreach ($kind in $cases.Keys) {
+        $name = "posix-directory-$Phase-$kind"
+        $path = Join-Path $Mount $name
+        if ($kind -in @('upper', 'shadow', 'upper-child')) {
+            $dir = Join-Path $Upper $name
+            $null = [IO.Directory]::CreateDirectory($dir)
+            if ($kind -eq 'upper-child') { [IO.File]::WriteAllText((Join-Path $dir 'child'), 'upper') }
+        }
+        if ($kind -eq 'markers') { [IO.File]::Delete((Join-Path $path 'child')) }
+        & $copyProbe '--posix-directory' $path $cases[$kind]
+        if ($LASTEXITCODE -ne 0) { throw "POSIX directory unlink failed: $Label / $Phase / $kind" }
+        if ($kind -eq 'lower-child') { Assert-Content $path 'child' 'lower' }
+        if ($kind -eq 'upper-child') { Assert-Content $path 'child' 'upper' }
+        if ($kind -eq 'markers') {
+            if ([IO.File]::Exists((Join-Path $path 'child'))) { throw 'POSIX rejection exposed a hidden child' }
+            Assert-Content (Join-Path $Lower $name) 'child' 'lower'
+        }
+        if ($cases[$kind] -eq 0 -and $kind -ne 'upper') {
+            $whiteout = ([string][char]0xF03A) + 'whiteout' + [char]0xF02E
+            if (![IO.Directory]::Exists((Join-Path $Lower $name)) -or
+                ![IO.File]::Exists((Join-Path (Join-Path $Upper $whiteout) $name))) {
+                throw "POSIX directory unlink must retain the lower directory and its whiteout: $name"
+            }
+        }
+        Write-Host "PASS mounted POSIX directory unlink / $Label / $Phase / $kind"
+    }
+}
+
 function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase) {
     $cases = @('upper', 'shadow', 'lower')
     foreach ($kind in $cases) {
@@ -183,6 +213,7 @@ function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase
                 Write-Host "PASS cross-directory POSIX replace / $Label / $Phase / $sourceLayer / $kind"
             }
         }
+        Test-PosixDirectoryCases $Mount $Upper $Lower $Label $Phase
         if ($Phase -eq 'remount') {
             $work = Join-Path $root "$Label-official-posix"
             $null = [IO.Directory]::CreateDirectory($work)
@@ -494,6 +525,13 @@ try {
     [IO.File]::WriteAllText((Join-Path $seed 'ordinary-cross-left\move.txt'), 'moved')
     [IO.File]::WriteAllText((Join-Path $seed 'ordinary-cross-right\anchor.txt'), 'anchor')
     foreach ($phase in @('write', 'remount')) {
+        foreach ($kind in @('shadow', 'lower', 'lower-child', 'markers')) {
+            $dir = Join-Path $seed "posix-directory-$Phase-$kind"
+            $null = [IO.Directory]::CreateDirectory($dir)
+            if ($kind -in @('lower-child', 'markers')) {
+                [IO.File]::WriteAllText((Join-Path $dir 'child'), 'lower')
+            }
+        }
         foreach ($kind in @('upper', 'shadow', 'lower')) {
             if ($kind -ne 'upper') {
                 [IO.File]::WriteAllText((Join-Path $seed "posix-probe-$Phase-$kind"), 'l')

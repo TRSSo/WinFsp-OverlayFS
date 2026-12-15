@@ -2254,6 +2254,22 @@ static NTSTATUS OvlCanDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR File
 }
 
 
+
+/* Native directory disposition needs a physically empty upper. The legacy
+   path already handles directories that still contain internal whiteouts. */
+static NTSTATUS CheckPosixDirectoryDelete(const OVL_DESC *View) {
+  NTSTATUS R = CheckDelete(View);
+  if (!NT_SUCCESS(R) || !View->UpperExists)
+    return R;
+  PWSTR Path = StrCat2(View->UpperPath, L"\\" WHITEOUT_DIR);
+  if (!Path)
+    return STATUS_NO_MEMORY;
+  DWORD Attr;
+  R = QueryPathAttributes(Path, &Attr);
+  free(Path);
+  return NT_SUCCESS(R) && Attr != INVALID_FILE_ATTRIBUTES ? STATUS_NOT_SUPPORTED : R;
+}
+
 /* Extended disposition is per open. WinFsp's Cleanup request retains only
    a Delete bit, so capture the original mode in SetDelete and clear it
    on cancellation. A later legacy Delete=true does not clear POSIX mode. */
@@ -2273,7 +2289,7 @@ static NTSTATUS OvlSetDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR File
   if (!(Flags & 2)) /* FILE_DISPOSITION_POSIX_SEMANTICS */
     return OvlCanDelete(Fs, FileContext, FileName);
 
-  if (Desc->IsDirectory || Desc->IsStream)
+  if (Desc->IsStream)
     return STATUS_NOT_SUPPORTED;
   if (!(Desc->GrantedAccess & DELETE))
     return STATUS_ACCESS_DENIED;
@@ -2285,12 +2301,23 @@ static NTSTATUS OvlSetDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR File
   if ((Info.FileAttributes & FILE_ATTRIBUTE_READONLY) && !(Flags & 0x10))
     return STATUS_CANNOT_DELETE;
 
+  if (Desc->IsDirectory) {
+    OVL_DESC View = *Desc;
+    PWSTR Temporary;
+    NTSTATUS R = ResolveMutationLower(&View, &Temporary);
+    if (NT_SUCCESS(R))
+      R = CheckPosixDirectoryDelete(&View);
+    free(Temporary);
+    if (!NT_SUCCESS(R))
+      return R;
+  }
+
   if (Desc->UpperExists) {
     /* Acquire the handle while failures can still be returned. Never close
        the descriptor's data handle during Cleanup; paging may outlive it. */
     if (!Desc->PosixDeleteHandle) {
       HANDLE H = ReOpenFile(Desc->Handle, DELETE | SYNCHRONIZE, OVL_SHARE,
-                             FILE_FLAG_OPEN_REPARSE_POINT);
+          FILE_FLAG_OPEN_REPARSE_POINT | (Desc->IsDirectory ? FILE_FLAG_BACKUP_SEMANTICS : 0));
       if (H == INVALID_HANDLE_VALUE)
         return W32Err(GetLastError());
       Desc->PosixDeleteHandle = H;
@@ -3367,6 +3394,8 @@ static VOID DeletePosixEntry(OVL_DESC *Desc) {
   PWSTR Temporary;
   HANDLE Marker = NULL;
   NTSTATUS R = ResolveMutationLower(&View, &Temporary);
+  if (NT_SUCCESS(R) && View.IsDirectory)
+    R = CheckPosixDirectoryDelete(&View);
   if (NT_SUCCESS(R) && View.LowerAttributes != INVALID_FILE_ATTRIBUTES)
     R = PrepareWhiteout(View.RelName, &Marker);
   if (NT_SUCCESS(R) && View.UpperExists) {

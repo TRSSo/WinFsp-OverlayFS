@@ -2277,7 +2277,62 @@ static int RequirePosixVolume(PCWSTR Path) {
   return 184;
 }
 
+
+static int TestPosixDirectoryUnlink(PCWSTR Path, DWORD ExpectedError) {
+  HANDLE Held = INVALID_HANDLE_VALUE, Delete = INVALID_HANDLE_VALUE, New = INVALID_HANDLE_VALUE;
+  BY_HANDLE_FILE_INFORMATION Before, After, Replacement;
+  ULONG Disposition = 3;
+  DWORD Error = 0;
+  int Step = 1;
+  Held = CreateFileW(Path, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, OVL_SHARE,
+                     NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  Delete = CreateFileW(Path, DELETE, OVL_SHARE, NULL, OPEN_EXISTING,
+                       FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (Held == INVALID_HANDLE_VALUE || Delete == INVALID_HANDLE_VALUE ||
+      !GetFileInformationByHandle(Held, &Before))
+    goto End;
+  Step = 2;
+  if (!SetFileInformationByHandle(Delete, FileDispositionInfoEx, &Disposition, sizeof Disposition))
+    Error = GetLastError();
+  CloseHandle(Delete);
+  Delete = INVALID_HANDLE_VALUE;
+  if (Error != ExpectedError)
+    goto End;
+  if (ExpectedError) {
+    DWORD Attr = GetFileAttributesW(Path);
+    if (Attr != INVALID_FILE_ATTRIBUTES && (Attr & FILE_ATTRIBUTE_DIRECTORY))
+      Step = 0;
+    goto End;
+  }
+
+  Step = 3;
+  if (GetFileAttributesW(Path) != INVALID_FILE_ATTRIBUTES ||
+      GetLastError() != ERROR_FILE_NOT_FOUND || !CreateDirectoryW(Path, NULL))
+    goto End;
+  Step = 4;
+  New = CreateFileW(Path, FILE_READ_ATTRIBUTES, OVL_SHARE, NULL, OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (New != INVALID_HANDLE_VALUE &&
+      GetFileInformationByHandle(Held, &After) &&
+      GetFileInformationByHandle(New, &Replacement) &&
+      Before.nFileIndexHigh == After.nFileIndexHigh &&
+      Before.nFileIndexLow == After.nFileIndexLow &&
+      (Before.nFileIndexHigh != Replacement.nFileIndexHigh ||
+       Before.nFileIndexLow != Replacement.nFileIndexLow))
+    Step = 0;
+
+End:
+  if (Step) fprintf(stderr, "POSIX directory unlink: %ls step=%d wanted=%lu disposition=%lu last=%lu\n",
+                    Path, Step, ExpectedError, Error, GetLastError());
+  if (New != INVALID_HANDLE_VALUE) CloseHandle(New);
+  if (Delete != INVALID_HANDLE_VALUE) CloseHandle(Delete);
+  if (Held != INVALID_HANDLE_VALUE) CloseHandle(Held);
+  return Step ? 185 : 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 4 && !wcscmp(argv[1], L"--posix-directory"))
+    return TestPosixDirectoryUnlink(argv[2], wcstoul(argv[3], NULL, 10));
   if (argc == 4 && !wcscmp(argv[1], L"--require-posix-volume"))
     return RequirePosixVolume(argv[2]) || RequirePosixVolume(argv[3]) ? 184 : 0;
   if (argc == 6 && !wcscmp(argv[1], L"--posix-mounted-rename"))

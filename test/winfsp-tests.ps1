@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)] [string] $Mount,
     [Parameter(Mandatory)] [string] $WorkDir,
     [Parameter(Mandatory)] [string] $TestExe,
-    [Parameter(Mandatory)] [ValidateSet('Drive', 'Directory')] [string] $Mode
+    [Parameter(Mandatory)] [ValidateSet('Drive', 'Directory')] [string] $Mode,
+    [switch] $Inventory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -39,6 +40,24 @@ $cases = @($listed | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\
 Write-Host "Selected WinFsp cases ($($cases.Count)): $($cases -join ', ')"
 if ($cases.Count -ne 84 -or @($cases | Sort-Object -Unique).Count -ne 84) {
   throw 'Unexpected test selection for pinned WinFsp v2.2'
+}
+
+if ($Inventory) {
+  # External mode still registers some cases whose test bodies only use embedded MemFS.
+  $allArgs = $testFlags + '--list' + '+*'
+  $allOutput = & $testExe @allArgs
+  if ($LASTEXITCODE -ne 0) { throw "WinFsp inventory failed: $LASTEXITCODE" }
+  $all = @($allOutput | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\w+_test$' })
+  if (@($cases | Where-Object { $_ -notin $all }).Count) { throw 'Incomplete external WinFsp inventory' }
+
+  $posix = @('delete_ex_test', 'rename_ex_test')
+  $internalBodies = @('flush_volume_test', 'setvolinfo_test', 'querydir_expire_cache_test',
+                      'stream_getstreaminfo_expire_cache_test')
+  $remaining = @($all | Where-Object { $_ -notin $cases -and $_ -notin $posix -and $_ -notin $internalBodies })
+  Write-Host "WinFsp external inventory: $($all.Count) registered; $($cases.Count) in the default mount suite"
+  Write-Host "Separate POSIX suite: $($posix -join ', ')"
+  Write-Host "No external assertions: $($internalBodies -join ', ')"
+  Write-Host "Not enabled in either suite: $($remaining -join ', ')"
 }
 
 # These are differences in the upstream tests, not skipped functionality:

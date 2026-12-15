@@ -4235,7 +4235,8 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   if (!NT_SUCCESS(R))
     return R;
   ULONG ExtendedFlags = CaseOnly || Link ? 0 : NativeRenameFlags(Fs, ReplaceIfExists);
-  if ((ExtendedFlags & 2u) && !Desc->UpperExists) {
+  BOOLEAN BindCopy = !Desc->IsDirectory || (ExtendedFlags & 2u);
+  if (!Link && BindCopy && !Desc->UpperExists) {
     /* Path-based copy-up must not adopt an upper entry the handle never opened. */
     DWORD Attr;
     R = QueryPathAttributes(Desc->UpperPath, &Attr);
@@ -4273,9 +4274,9 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   /* 先把 Lower 中混合的文件全部递归 Copy-Up 到 Upper，避免 Rename 时丢失 */
   if (!Link && Source.LowerAttributes != INVALID_FILE_ATTRIBUTES &&
       (!Desc->UpperExists || (!CaseOnly && Desc->IsDirectory && HasLowerDirectory(&Source)))) {
-    /* Bind a lower POSIX handle to its own copy before copying children.
-       A failed copy or move can then retry without adopting a new upper entry. */
-    if (CaseOnly || ((ExtendedFlags & 2u) && !Desc->UpperExists))
+    /* Bind a lower handle to its own copy so the final move and retries
+       do not reopen a potentially different file at the old pathname. */
+    if (CaseOnly || (BindCopy && !Desc->UpperExists))
       R = EnsureUpperWritable(Desc);
     if (!CaseOnly && NT_SUCCESS(R) && (!Desc->UpperExists || Desc->IsDirectory)) {
       /* The destination's prepared parents do not include the source's. */

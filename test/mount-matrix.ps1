@@ -310,6 +310,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-MountedStreams $mount $Lower $Upper $Label $phase
                 Test-LowerOnlyCrossParentRename $mount $Upper $Lower $Label $phase
                 Test-LegacyFileRenameIdentity $mount $Upper $copyProbe $Label $phase
+                Test-LegacyLowerFileRename $mount $Upper $Lower $copyProbe $Label $phase
                 Test-PosixWhiteout $mount $Upper $Lower $copyProbe $Label $phase
                 Test-PosixBoundary $mount $Upper $copyProbe $Label $phase
                 Test-MountedDirectoryCache $mount $Upper $copyProbe $Label $phase $cacheTimeoutMs
@@ -390,6 +391,13 @@ try {
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'ordinary-cross-right'))
     [IO.File]::WriteAllText((Join-Path $seed 'ordinary-cross-left\move.txt'), 'moved')
     [IO.File]::WriteAllText((Join-Path $seed 'ordinary-cross-right\anchor.txt'), 'anchor')
+    foreach ($phase in @('write', 'remount')) {
+        foreach ($mode in @('no-replace', 'replace')) {
+            $dir = Join-Path $seed "legacy-lower-rename-$Phase-$mode"
+            $null = [IO.Directory]::CreateDirectory($dir)
+            [IO.File]::WriteAllText((Join-Path $dir 'source'), 'l')
+        }
+    }
     New-PosixSeed $seed
     foreach ($phase in @('write', 'remount')) {
         $cacheDir = Join-Path $seed "dir-cache-$phase"

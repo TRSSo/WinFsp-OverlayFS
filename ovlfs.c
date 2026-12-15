@@ -4301,12 +4301,6 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   R = QueryLowerHidden(NewFileName, Desc->IsDirectory, &LowerHidden);
   if (NT_SUCCESS(R) && !LowerHidden)
     R = GetBackingAttributes(g_LowerRoot, NewFileName, &NewLowerAttr, &NewLower);
-  /* If the lower backing cannot resolve the new casing, materialize the
-     visible subtree and mark the directory opaque instead of losing children. */
-  BOOLEAN CopyCaseTree = NT_SUCCESS(R) && CaseOnly && !Link && Desc->IsDirectory &&
-      HasLowerDirectory(&Source) && !LowerHidden && NewLowerAttr == INVALID_FILE_ATTRIBUTES;
-  if (CopyCaseTree && Desc->UpperExists)
-    R = CheckUpperDirectoryIdentity(Desc);
   if (NT_SUCCESS(R))
     R = EnsureUpperParents(NewFileName);
   if (!NT_SUCCESS(R)) {
@@ -4325,13 +4319,12 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
 
   /* 先把 Lower 中混合的文件全部递归 Copy-Up 到 Upper，避免 Rename 时丢失 */
   if (!Link && Source.LowerAttributes != INVALID_FILE_ATTRIBUTES &&
-      (!Desc->UpperExists || ((!CaseOnly || CopyCaseTree) && Desc->IsDirectory &&
-                             HasLowerDirectory(&Source)))) {
+      (!Desc->UpperExists || (!CaseOnly && Desc->IsDirectory && HasLowerDirectory(&Source)))) {
     /* Bind a lower handle to its own copy so the final move and retries
        do not reopen a potentially different file at the old pathname. */
     if (!Desc->UpperExists)
       R = Desc->IsDirectory ? BindRenameDirectory(Desc) : EnsureUpperWritable(Desc);
-    if ((!CaseOnly || CopyCaseTree) && NT_SUCCESS(R) && Desc->IsDirectory)
+    if (!CaseOnly && NT_SUCCESS(R) && Desc->IsDirectory)
       R = EnsureUpperRecursive(Desc->RelName);
     if (!NT_SUCCESS(R)) {
       free(NewLower);
@@ -4354,8 +4347,7 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   /* The fully prepared upper source still wins while its marker is created.
      A failed native move must discard only the marker created by this move. */
   HANDLE SourceMarker = NULL;
-  BOOLEAN HideSource = StagedLink ||
-      (Source.LowerAttributes != INVALID_FILE_ATTRIBUTES && (!CaseOnly || CopyCaseTree));
+  BOOLEAN HideSource = StagedLink || (Source.LowerAttributes != INVALID_FILE_ATTRIBUTES && !CaseOnly);
   if (NT_SUCCESS(R) && HideSource)
     R = PrepareWhiteout(Desc->RelName, &SourceMarker);
   if (NT_SUCCESS(R)) {

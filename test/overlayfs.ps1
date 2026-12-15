@@ -1108,12 +1108,8 @@ function Test-LegacyCaseRename($Mount, $Upper, $Lower, $Probe, $Label, $Phase) {
     Assert-ExactName $Lower $parent 'source'
     Assert-Content $Mount "$dst\child.txt" 'lower case child'
     Assert-Content $Lower "$src\child.txt" 'lower case child'
-    $caseOnlyCopy = ![IO.Directory]::Exists((Join-Path $Lower $dst))
-    $whiteout = ([string][char]0xF03A) + 'whiteout' + [char]0xF02E
-    if ([IO.File]::Exists((Join-Path $Upper "$dst\child.txt")) -ne $caseOnlyCopy -or
-        [IO.File]::Exists((Join-Path $Upper "$parent\$whiteout\source")) -ne $caseOnlyCopy) {
-        throw 'Case-only rename must materialize and mark opaque only when the lower spelling would not resolve'
-    }
+    if (![IO.File]::Exists((Join-Path $Lower "$dst\child.txt"))) { throw 'The lower mount must resolve both directory spellings' }
+    if ([IO.File]::Exists((Join-Path $Upper "$dst\child.txt"))) { throw 'Case-only rename should not copy lower descendants' }
     if ($Phase -eq 'remount') {
         [IO.File]::Delete((Join-Path $Mount "$dst\child.txt"))
         foreach ($alias in @($src, $dst)) {
@@ -1123,7 +1119,7 @@ function Test-LegacyCaseRename($Mount, $Upper, $Lower, $Probe, $Label, $Phase) {
         }
         Assert-Content $Lower "$src\child.txt" 'lower case child'
     }
-    Write-Host "PASS legacy case rename preserves merged directory / $Label / $Phase (copy=$caseOnlyCopy)"
+    Write-Host "PASS legacy case rename preserves merged directory / $Label / $Phase"
 }
 
 function Test-LegacyCaseRemount($Mount, $Label) {

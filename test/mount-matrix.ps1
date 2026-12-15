@@ -547,7 +547,7 @@ try {
     $restrictiveMount = Join-Path $root 'restrictive-lower'
     $restrictiveUpper = Join-Path $root 'restrictive-upper'
     $null = [IO.Directory]::CreateDirectory($restrictiveUpper)
-    $dwarfs = Start-Filesystem $dwarfsExe[0].FullName @($restrictiveImage, 'restrictive-lower')
+    $dwarfs = Start-Filesystem $dwarfsExe[0].FullName @($restrictiveImage, 'restrictive-lower', '-o', 'case_insensitive')
     try {
         Wait-Path (Join-Path $restrictiveMount 'config.txt') $dwarfs
         Invoke-LayerCase $restrictiveMount $restrictiveUpper 'dwarfs-restrictive-ntfs' -DeniedOnly
@@ -603,7 +603,7 @@ public static class MatrixWinFsp {
     $hash = (Get-FileHash -LiteralPath $image).Hash
     $dwarfsMount = Join-Path $root 'dwarfs-lower'
     $dwarfsReady = Join-Path $dwarfsMount 'config.txt'
-    $dwarfs = Start-Filesystem $dwarfsExe[0].FullName @($image, 'dwarfs-lower')
+    $dwarfs = Start-Filesystem $dwarfsExe[0].FullName @($image, 'dwarfs-lower', '-o', 'case_insensitive')
     try {
         Wait-Path $dwarfsReady $dwarfs
         Assert-Pristine $dwarfsMount

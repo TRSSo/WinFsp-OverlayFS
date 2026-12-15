@@ -660,6 +660,42 @@ static int TestRenameUnknownLower(BOOL Directory) {
   return 0;
 }
 
+static int TestReplacementLowerLookup(void) {
+  static WCHAR Old[] = L"\\replace-check-src.txt", New[] = L"\\replace-check-dst.txt";
+  PWSTR OldUpper = StrCat2(g_UpperRoot, Old);
+  PWSTR NewUpper = StrCat2(g_UpperRoot, New);
+  PWSTR Lower = StrCat2(g_LowerRoot, New);
+  if (!OldUpper || !NewUpper || !Lower)
+    return 60;
+  FSP_FSCTL_OPEN_FILE_INFO Info = {0};
+  PVOID Context = NULL;
+  NTSTATUS R = OvlOpen(NULL, Old, FILE_NON_DIRECTORY_FILE, ProbeAccess, &Context, &Info.FileInfo);
+  if (!NT_SUCCESS(R) || !Context)
+    return 61;
+
+  UnreadableAttributes = Lower;
+  R = OvlRename(NULL, Context, Old, New, TRUE);
+  UnreadableAttributes = NULL;
+  OVL_DESC *Desc = Context;
+  if (R != W32Err(ERROR_ACCESS_DENIED) || wcscmp(Desc->RelName, Old) ||
+      GetFileAttributesW(OldUpper) == INVALID_FILE_ATTRIBUTES ||
+      GetFileAttributesW(NewUpper) == INVALID_FILE_ATTRIBUTES) {
+    fprintf(stderr, "Rename replaced a destination with unreadable lower metadata: status=0x%08lX\n", (ULONG)R);
+    return 62;
+  }
+
+  R = OvlRename(NULL, Context, Old, New, TRUE);
+  if (!NT_SUCCESS(R) || wcscmp(Desc->RelName, New) ||
+      Desc->LowerAttributes == INVALID_FILE_ATTRIBUTES ||
+      !Desc->LowerPath || wcscmp(Desc->LowerPath, Lower))
+    return 63;
+  OvlClose(NULL, Context);
+  free(OldUpper);
+  free(NewUpper);
+  free(Lower);
+  return 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
   if (argc != 7 && argc != 5 && argc != 4 && argc != 3)
     return 2;
@@ -696,6 +732,8 @@ int wmain(int argc, wchar_t **argv) {
         Result = TestDeletePublication(TRUE, TRUE);
     } else if (!wcscmp(argv[3], L"delete-staged")) {
       Result = TestStagedDirectoryDelete();
+    } else if (!wcscmp(argv[3], L"replace-lookup")) {
+      Result = TestReplacementLowerLookup();
     } else if (!wcscmp(argv[3], L"rename-unknown")) {
       InitializeCriticalSection(&g_CopyUpCs);
       Result = TestRenameUnknownLower(FALSE);

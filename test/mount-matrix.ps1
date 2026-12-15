@@ -235,6 +235,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-RelativeLinks $mount $Upper $Lower $phase
                 Test-UpperLinkMutation $mount $copyProbe $phase
                 Test-LowerLinkMove $mount $Lower $Upper $copyProbe $phase
+                Test-VolumeAbsoluteLinks $mount $Lower $copyProbe $phase
                 if ($Label -in @('ntfs-ntfs', 'dwarfs-ntfs')) {
                     if ([IO.File]::Exists((Join-Path $mount 'delete-upper-file-link')) -or
                         [IO.Directory]::Exists((Join-Path $mount 'delete-upper-dir-link'))) {
@@ -293,6 +294,7 @@ try {
     $fs = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($seed)).DriveFormat
     if ($fs -ne 'NTFS') { throw "Expected NTFS runner backing volume, got $fs" }
     [IO.File]::WriteAllText((Join-Path $seed 'config.txt'), 'seed')
+    [IO.File]::WriteAllText((Join-Path $seed 'rooted-target.txt'), 'rooted lower target')
     $copyTimeSeed = Join-Path $seed 'copy-source-time.txt'
     [IO.File]::WriteAllText($copyTimeSeed, 'copy-up metadata')
     [IO.File]::SetLastWriteTimeUtc($copyTimeSeed, [datetime]::new(2021, 1, 1, 0, 0, 0, [DateTimeKind]::Utc))

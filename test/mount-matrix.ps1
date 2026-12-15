@@ -109,6 +109,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-ShadowedDirectory $mount $Upper $Lower $phase
                 Test-DirectoryOverLowerFile $mount $Upper $Lower $phase
                 Test-TypeReplacement $mount $Upper $Lower $phase
+                Test-MergedDirectoryMove $mount $Upper $Lower $phase
                 $mode = if ($drive) { 'Drive' } else { 'Directory' }
                 Write-Host "=== Official WinFsp suite: $Label / $mode ==="
                 $work = Join-Path $root "$Label-$mode"
@@ -139,6 +140,12 @@ try {
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'swap-dir'))
     [IO.File]::WriteAllText((Join-Path $seed 'swap-dir\old.txt'), 'old child')
     [IO.File]::WriteAllText((Join-Path $seed 'swap-file'), 'old file')
+    $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'move-source\sub\empty'))
+    $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'move-dest\replaced'))
+    [IO.File]::WriteAllText((Join-Path $seed 'move-source\sub\live.txt'), 'lower original')
+    [IO.File]::WriteAllText((Join-Path $seed 'move-source\sub\hidden.txt'), 'lower hidden')
+    [IO.File]::WriteAllText((Join-Path $seed 'move-source\root.txt'), 'lower carry over')
+    [IO.File]::WriteAllText((Join-Path $seed 'move-dest\replaced\old.txt'), 'old destination')
     $data = [byte[]]::new(1MB + 17)
     $data[0] = 37
     $data[$data.Length - 1] = 99

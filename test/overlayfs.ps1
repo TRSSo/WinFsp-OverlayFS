@@ -91,6 +91,31 @@ function Test-NtfsFixtures([string] $Mount, [string] $Upper, [string] $Lower) {
     }
     Write-Host 'Restricted DACL denies data reads and permits deletion with READ_CONTROL'
 
+    # A locked lower child must abort materializing the tree before moving its name.
+    $blockedLower = Join-Path $Lower 'blocked-move'
+    $blockedView = Join-Path $Mount 'blocked-move'
+    $null = [IO.Directory]::CreateDirectory($blockedLower)
+    $blockedChild = Join-Path $blockedLower 'locked.txt'
+    [IO.File]::WriteAllText($blockedChild, 'locked lower child')
+    $lock = [IO.File]::Open($blockedChild, 'Open', 'ReadWrite', 'None')
+    try {
+        $denied = $false
+        try { [IO.Directory]::Move($blockedView, (Join-Path $Mount 'blocked-move-result')) }
+        catch {
+            $e = $_.Exception.GetBaseException()
+            if ($e -isnot [IO.IOException] -or ($e.HResult -band 0xFFFF) -ne 32) { throw }
+            $denied = $true
+        }
+        if (!$denied -or [IO.Directory]::Exists((Join-Path $Mount 'blocked-move-result'))) {
+            throw 'Directory move published a destination after copy-up failed'
+        }
+    } finally {
+        $lock.Dispose()
+    }
+    Assert-Content $blockedView 'locked.txt' 'locked lower child'
+    Assert-Content $blockedLower 'locked.txt' 'locked lower child'
+    Write-Host 'PASS blocked directory move keeps source visible'
+
     # Both short and maximum-length lower names must use one physical directory.
     $leaves = @('short.txt', ('x' * 255))
     $internal = ([string][char]0xF03A) + 'whiteout' + ([string][char]0xF02E)
@@ -539,4 +564,35 @@ function Test-TypeReplacement([string] $Mount, [string] $Upper, [string] $Lower,
     Assert-Content $Lower 'swap-dir\old.txt' 'old child'
     Assert-Content $Lower 'swap-file' 'old file'
     Write-Host "PASS type replacement / $Phase / file and directory swaps stay isolated"
+}
+
+
+function Test-MergedDirectoryMove([string] $Mount, [string] $Upper, [string] $Lower, [string] $Phase) {
+    $source = Join-Path $Mount 'move-source'
+    $target = Join-Path $Mount 'move-dest\replaced'
+    if ($Phase -eq 'write') {
+        [IO.File]::WriteAllText((Join-Path $source 'sub\live.txt'), 'upper edit')
+        [IO.File]::WriteAllText((Join-Path $source 'sub\new.txt'), 'upper-only child')
+        [IO.File]::Delete((Join-Path $source 'sub\hidden.txt'))
+        [IO.File]::Delete((Join-Path $target 'old.txt'))
+        [IO.Directory]::Delete($target)
+        [IO.Directory]::Move($source, $target)
+    }
+
+    Assert-Content $target 'root.txt' 'lower carry over'
+    Assert-Content $target 'sub\live.txt' 'upper edit'
+    Assert-Content $target 'sub\new.txt' 'upper-only child'
+    Assert-Content $Lower 'move-source\sub\live.txt' 'lower original'
+    Assert-Content $Lower 'move-source\sub\hidden.txt' 'lower hidden'
+    Assert-Content $Lower 'move-dest\replaced\old.txt' 'old destination'
+    $metadata = ([string][char]0xF03A) + 'whiteout' + [char]0xF02E
+    if ([IO.Directory]::Exists($source) -or ![IO.Directory]::Exists((Join-Path $target 'sub\empty')) -or
+        [IO.File]::Exists((Join-Path $target 'old.txt')) -or
+        [IO.File]::Exists((Join-Path $target 'sub\hidden.txt')) -or
+        [IO.Directory]::GetFileSystemEntries((Join-Path $target 'sub')).Length -ne 3 -or
+        ![IO.File]::Exists([IO.Path]::Combine($Upper, $metadata, 'move-source')) -or
+        ![IO.File]::Exists([IO.Path]::Combine($Upper, 'move-dest', $metadata, 'replaced'))) {
+        throw 'Directory move lost an entry, exposed lower data, or dropped a required whiteout'
+    }
+    Write-Host "PASS merged directory move / $Phase / source hidden and destination complete"
 }

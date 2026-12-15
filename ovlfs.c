@@ -2385,8 +2385,23 @@ static NTSTATUS OvlSetReparsePoint(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
       return R;
     DWORD Flags = Original->SymbolicLinkReparseBuffer.Flags;
     if (Flags == SYMLINK_FLAG_RELATIVE) {
-      R = ValidateLinkPath(Target, Characters, LinkParentDepth(Name), FALSE);
-      Opaque = R == STATUS_IO_REPARSE_TAG_NOT_HANDLED;
+      /* A single leading separator is drive-root-relative. Only a drive
+         mount owns that root; a directory mount does not. */
+      BOOLEAN DriveRoot = g_MountRoot && wcslen(g_MountRoot) == 6 &&
+                          g_MountRoot[5] == L':' && Characters > 1 && Target[0] == L'\\';
+      if (DriveRoot) {
+        R = ValidateLinkPath(Target + 1, Characters - 1, 0, TRUE);
+        Opaque = R == STATUS_IO_REPARSE_TAG_NOT_HANDLED;
+        if (NT_SUCCESS(R)) {
+          Size = sizeof Stored;
+          R = BuildLink(&Stored.Data, &Size, ROOT_LINK_PREFIX L"\\",
+                        ROOT_LINK_CHARS + 1, 0, Target + 1, Characters - 1);
+          Buffer = &Stored;
+        }
+      } else {
+        R = ValidateLinkPath(Target, Characters, LinkParentDepth(Name), FALSE);
+        Opaque = R == STATUS_IO_REPARSE_TAG_NOT_HANDLED;
+      }
     } else if (Flags == 0) {
       /* Interpret only a verified spelling beneath the configured mount.
          Everything else is kept as an opaque record, not followed. */

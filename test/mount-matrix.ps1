@@ -216,6 +216,30 @@ function Test-PosixLinkCases($Mount, $Upper, $Lower, $Label, $Phase) {
     }
 }
 
+function Test-ReadonlyRenameCases($Mount, $Upper, $Lower, $Label, $Phase) {
+    foreach ($held in @('closed', 'live')) {
+        foreach ($mode in @('native', 'overlay')) {
+            $rootPath = if ($mode -eq 'native') { $Upper } else { $Mount }
+            $dir = Join-Path $rootPath "readonly-rename-$Phase-$mode-$held"
+            $null = [IO.Directory]::CreateDirectory($dir)
+            & $copyProbe '--readonly-rename' $held 'upper' $dir
+            if ($LASTEXITCODE -ne 0) { throw "Read-only replace failed: $Label / $Phase / $mode / $held" }
+            Write-Host "PASS read-only replace / $Label / $Phase / $mode / $held"
+        }
+        if ($Label -eq 'ntfs-ntfs') {
+            $name = "readonly-rename-$Phase-lower-$held"
+            $dir = Join-Path $Mount $name
+            & $copyProbe '--readonly-rename' $held 'lower' $dir
+            if ($LASTEXITCODE -ne 0) { throw "Read-only lower replace failed: $Phase / $held" }
+            Assert-Content (Join-Path $Lower $name) 'target' 't'
+            if (!([IO.File]::GetAttributes((Join-Path (Join-Path $Lower $name) 'target')) -band [IO.FileAttributes]::ReadOnly)) {
+                throw 'Replacing the read-only lower target changed its attributes'
+            }
+            Write-Host "PASS read-only replace / $Label / $Phase / lower / $held"
+        }
+    }
+}
+
 function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase) {
     $cases = @('upper', 'shadow', 'lower')
     foreach ($kind in $cases) {
@@ -259,6 +283,7 @@ function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase
                 Write-Host "PASS cross-directory POSIX replace / $Label / $Phase / $sourceLayer / $kind"
             }
         }
+        Test-ReadonlyRenameCases $Mount $Upper $Lower $Label $Phase
         Test-PosixDirectoryCases $Mount $Upper $Lower $Label $Phase
         Test-PosixLinkCases $Mount $Upper $Lower $Label $Phase
         foreach ($mode in @('native', 'overlay')) {
@@ -708,6 +733,15 @@ try {
     $ntfsLower = Join-Path $root 'ntfs-lower'
     Copy-Item -LiteralPath $seed -Destination $ntfsLower -Recurse
     New-RelativeLinkFixture $ntfsLower
+    foreach ($phase in @('write', 'remount')) {
+        foreach ($held in @('closed', 'live')) {
+            $dir = Join-Path $ntfsLower "readonly-rename-$Phase-lower-$held"
+            $null = [IO.Directory]::CreateDirectory($dir)
+            $file = Join-Path $dir 'target'
+            [IO.File]::WriteAllText($file, 't')
+            [IO.File]::SetAttributes($file, [IO.FileAttributes]::ReadOnly)
+        }
+    }
     Invoke-DirectoryStreamProbe $copyProbe set (Join-Path $ntfsLower 'directory-ads') Preserved 'lower directory stream'
     $adsDeleteLower = Join-Path $ntfsLower 'ads-delete-lower.txt'
     [IO.File]::WriteAllText($adsDeleteLower, 'lower base')

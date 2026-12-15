@@ -5,6 +5,11 @@ function New-PosixSeed($Seed) {
         $merged = Join-Path $seed "posix-dir-anchor-$Phase-merged-left\source"
         $null = [IO.Directory]::CreateDirectory($merged)
         [IO.File]::WriteAllText((Join-Path $merged 'lower-child'), 'l')
+        foreach ($kind in @('file', 'directory')) {
+            $shadow = Join-Path $seed "posix-lower-dir-shadow-$Phase-$kind\source"
+            $null = [IO.Directory]::CreateDirectory($shadow)
+            [IO.File]::WriteAllText((Join-Path $shadow 'lower-child'), 'l')
+        }
         [IO.File]::WriteAllText((Join-Path $seed "legacy-readonly-delete-$Phase-shadow"), 'l')
         foreach ($layer in @('upper', 'lower')) {
             foreach ($layout in @('same', 'cross')) {
@@ -425,6 +430,23 @@ function Test-PosixDirectoryRenameAnchor($Mount, $Upper, $Lower, $Label, $Phase)
     }
 }
 
+function Test-PosixLowerDirectoryShadow($Mount, $Upper, $Lower, $Label, $Phase) {
+    $failed = @()
+    foreach ($kind in @('file', 'directory')) {
+        $stem = "posix-lower-dir-shadow-$Phase-$kind"
+        $null = [IO.Directory]::CreateDirectory((Join-Path $Upper $stem))
+        $src = "$stem\source"
+        $dst = "$stem\dest"
+        & $copyProbe '--posix-lower-directory-shadow' ([IO.Path]::Combine($Mount, $src)) ([IO.Path]::Combine($Mount, $dst)) (Join-Path $Upper $src) (Join-Path $Upper $dst) $kind
+        if ($LASTEXITCODE -ne 0) { $failed += $kind; continue }
+        Assert-Content $Mount "$dst\lower-child" 'l'
+        Assert-Content $Lower "$src\lower-child" 'l'
+        if ([IO.Directory]::Exists((Join-Path $Mount $src))) { throw "POSIX rename exposed old lower directory: $src" }
+        Write-Host "PASS POSIX lower directory shadow / $Label / $Phase / $kind"
+    }
+    if ($failed.Count) { throw "POSIX lower directory shadow failed: $Label / $Phase / $failed" }
+}
+
 function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase) {
     $cases = @('upper', 'shadow', 'lower')
     foreach ($kind in $cases) {
@@ -475,6 +497,7 @@ function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase
         Test-PosixNoReplace $Mount $Upper $Lower $Label $Phase
         Test-PosixRenameAnchor $Mount $Upper $Label $Phase
         Test-PosixDirectoryRenameAnchor $Mount $Upper $Lower $Label $Phase
+        Test-PosixLowerDirectoryShadow $Mount $Upper $Lower $Label $Phase
         Test-ReadonlyRenameCases $Mount $Upper $Lower $Label $Phase
         Test-PosixDirectoryCases $Mount $Upper $Lower $Label $Phase
         Test-PosixLinkCases $Mount $Upper $Lower $Label $Phase

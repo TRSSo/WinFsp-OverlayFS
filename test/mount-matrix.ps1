@@ -580,6 +580,7 @@ try {
     $winfspSuite = Join-Path $root 'winfsp-suite'
     Get-PinnedFile "https://github.com/winfsp/winfsp/releases/download/$WinFspVersion/$WinFspArchive" $winfspZip $WinFspSha256
     Expand-Archive -LiteralPath $winfspZip -DestinationPath $winfspSuite
+    $env:PATH = "$bin;$env:PATH"
     $winfspTestExe = Join-Path $winfspSuite 'winfsp-tests-x64.exe'
     if ($posixExe) {
         $control = Join-Path $root 'native-posix-control'
@@ -589,7 +590,6 @@ try {
 
     $archive = Join-Path $root $DwarfsArchive
     Get-PinnedFile "https://github.com/mhx/dwarfs/releases/download/$DwarfsVersion/$DwarfsArchive" $archive $DwarfsSha256
-    $env:PATH = "$bin;$env:PATH"
     $dwarfsTools = Join-Path $root 'dwarfs-tools'
     & 7z x $archive "-o$dwarfsTools" -y
     if ($LASTEXITCODE -ne 0) { throw "DwarFS archive extraction failed: $LASTEXITCODE" }

@@ -28,6 +28,7 @@
 #define OVL_MAX_COMPONENT 255
 #define WHITEOUT_DIR L"\uF03Awhiteout\uF02E"
 #define COPY_STAGE_DIR L"\uF03Acopy-up\uF02E"
+#define ROOT_LINK_PREFIX L"\uF03Aroot-link\uF02E"
 #define COPY_BUF_SIZE (1024 * 1024)
 #define ALLOC_UNIT ((UINT64)512 * 8)
 
@@ -393,7 +394,9 @@ static BOOLEAN ReservedMetadataPath(PCWSTR Path) {
     if ((Count == ARRAYSIZE(WHITEOUT_DIR) - 1 &&
          _wcsnicmp(P, WHITEOUT_DIR, Count) == 0) ||
         (Count == ARRAYSIZE(COPY_STAGE_DIR) - 1 &&
-         _wcsnicmp(P, COPY_STAGE_DIR, Count) == 0))
+         _wcsnicmp(P, COPY_STAGE_DIR, Count) == 0) ||
+        (Count == ARRAYSIZE(ROOT_LINK_PREFIX) - 1 &&
+         _wcsnicmp(P, ROOT_LINK_PREFIX, Count) == 0))
       return TRUE;
     if (!End)
       break;
@@ -458,10 +461,9 @@ static NTSTATUS QueryLowerHidden(PCWSTR Rel, BOOLEAN IncludeLeaf, BOOLEAN *Hidde
   return IncludeLeaf ? QueryWhiteout(Rel, Hidden) : STATUS_SUCCESS;
 }
 
-/* Only relative symlinks that stay within this virtual volume are resolved.
-   Do not forward arbitrary reparse data to the kernel. */
-static NTSTATUS ValidateRelativeLink(PCWSTR Name, const REPARSE_DATA_BUFFER *Data,
-                                     DWORD Bytes) {
+/* Only symlinks that stay within this virtual volume are resolved. */
+static NTSTATUS GetLinkTarget(const REPARSE_DATA_BUFFER *Data, DWORD Bytes,
+                              PCWSTR *Target, SIZE_T *Characters) {
   const DWORD Header = REPARSE_DATA_BUFFER_HEADER_SIZE;
   const DWORD Start = FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer);
   if (Bytes < Header)
@@ -471,8 +473,6 @@ static NTSTATUS ValidateRelativeLink(PCWSTR Name, const REPARSE_DATA_BUFFER *Dat
   if (Bytes < Start || Data->ReparseDataLength != Bytes - Header ||
       Header + Data->ReparseDataLength < Start)
     return STATUS_IO_REPARSE_DATA_INVALID;
-  if (Data->SymbolicLinkReparseBuffer.Flags != SYMLINK_FLAG_RELATIVE)
-    return STATUS_IO_REPARSE_TAG_NOT_HANDLED;
   DWORD Payload = Header + Data->ReparseDataLength - Start;
   DWORD Offset = Data->SymbolicLinkReparseBuffer.SubstituteNameOffset;
   DWORD Length = Data->SymbolicLinkReparseBuffer.SubstituteNameLength;
@@ -481,14 +481,24 @@ static NTSTATUS ValidateRelativeLink(PCWSTR Name, const REPARSE_DATA_BUFFER *Dat
   if (!Length || (Offset | Length | PrintOffset | PrintLength) % sizeof(WCHAR) ||
       Offset + Length > Payload || PrintOffset + PrintLength > Payload)
     return STATUS_IO_REPARSE_DATA_INVALID;
-  PCWSTR Target = Data->SymbolicLinkReparseBuffer.PathBuffer + Offset / sizeof(WCHAR);
-  PCWSTR End = Target + Length / sizeof(WCHAR);
-  if (*Target == L'\\')
-    return STATUS_IO_REPARSE_TAG_NOT_HANDLED;
+  *Target = Data->SymbolicLinkReparseBuffer.PathBuffer + Offset / sizeof(WCHAR);
+  *Characters = Length / sizeof(WCHAR);
+  return STATUS_SUCCESS;
+}
+
+static SIZE_T LinkParentDepth(PCWSTR Name) {
   SIZE_T Depth = 0;
   for (PCWSTR P = Name; *P; ++P)
     if (*P == L'\\' && P != Name && P[-1] != L'\\')
       ++Depth;
+  return Depth;
+}
+
+static NTSTATUS ValidateLinkPath(PCWSTR Target, SIZE_T Characters, SIZE_T Depth,
+                                 BOOLEAN Rooted) {
+  if (!Characters || *Target == L'\\')
+    return STATUS_IO_REPARSE_TAG_NOT_HANDLED;
+  PCWSTR End = Target + Characters;
   for (PCWSTR Part = Target; Part < End;) {
     PCWSTR Next = Part;
     while (Next < End && *Next != L'\\') {
@@ -498,19 +508,75 @@ static NTSTATUS ValidateRelativeLink(PCWSTR Name, const REPARSE_DATA_BUFFER *Dat
     }
     SIZE_T Count = Next - Part;
     if (Count == 2 && Part[0] == L'.' && Part[1] == L'.') {
-      if (!Depth)
+      if (Rooted || !Depth)
         return STATUS_IO_REPARSE_TAG_NOT_HANDLED;
       --Depth;
     } else if (Count && !(Count == 1 && Part[0] == L'.')) {
       if (Next[-1] == L'.' || Next[-1] == L' ')
         return STATUS_IO_REPARSE_TAG_NOT_HANDLED;
       if ((Count == ARRAYSIZE(WHITEOUT_DIR) - 1 && !_wcsnicmp(Part, WHITEOUT_DIR, Count)) ||
-          (Count == ARRAYSIZE(COPY_STAGE_DIR) - 1 && !_wcsnicmp(Part, COPY_STAGE_DIR, Count)))
+          (Count == ARRAYSIZE(COPY_STAGE_DIR) - 1 && !_wcsnicmp(Part, COPY_STAGE_DIR, Count)) ||
+          (Count == ARRAYSIZE(ROOT_LINK_PREFIX) - 1 && !_wcsnicmp(Part, ROOT_LINK_PREFIX, Count)))
         return STATUS_IO_REPARSE_TAG_NOT_HANDLED;
       ++Depth;
     }
     Part = Next < End ? Next + 1 : End;
   }
+  return STATUS_SUCCESS;
+}
+
+#define ROOT_LINK_CHARS (ARRAYSIZE(ROOT_LINK_PREFIX) - 1)
+
+static BOOLEAN IsStoredRootLink(PCWSTR Target, SIZE_T Characters) {
+  return Characters > ROOT_LINK_CHARS + 1 &&
+         !wmemcmp(Target, ROOT_LINK_PREFIX, ROOT_LINK_CHARS) &&
+         Target[ROOT_LINK_CHARS] == L'\\';
+}
+
+static NTSTATUS ValidateStoredLink(PCWSTR Name, const REPARSE_DATA_BUFFER *Data,
+                                   DWORD Bytes) {
+  PCWSTR Target;
+  SIZE_T Characters;
+  NTSTATUS R = GetLinkTarget(Data, Bytes, &Target, &Characters);
+  if (!NT_SUCCESS(R))
+    return R;
+  if (Data->SymbolicLinkReparseBuffer.Flags != SYMLINK_FLAG_RELATIVE)
+    return STATUS_IO_REPARSE_TAG_NOT_HANDLED;
+  if (IsStoredRootLink(Target, Characters))
+    return ValidateLinkPath(Target + ROOT_LINK_CHARS + 1, Characters - ROOT_LINK_CHARS - 1, 0, TRUE);
+  return ValidateLinkPath(Target, Characters, LinkParentDepth(Name), FALSE);
+}
+
+typedef union {
+  REPARSE_DATA_BUFFER Data;
+  BYTE Bytes[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+} LINK_BUFFER;
+
+/* Build a relative symlink without exposing the internal storage prefix. */
+static NTSTATUS BuildLink(REPARSE_DATA_BUFFER *Buffer, SIZE_T *Size,
+                          PCWSTR Prefix, SIZE_T PrefixLength, SIZE_T Parents,
+                          PCWSTR Target, SIZE_T Characters) {
+  const DWORD Start = FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer);
+  SIZE_T Length = PrefixLength + Parents * 3 + Characters;
+  SIZE_T Total = Start + (Length + 1) * sizeof(WCHAR);
+  if (Total > *Size || Total > MAXIMUM_REPARSE_DATA_BUFFER_SIZE)
+    return STATUS_BUFFER_TOO_SMALL;
+  memset(Buffer, 0, Start);
+  Buffer->ReparseTag = IO_REPARSE_TAG_SYMLINK;
+  Buffer->ReparseDataLength = (USHORT)(Total - REPARSE_DATA_BUFFER_HEADER_SIZE);
+  Buffer->SymbolicLinkReparseBuffer.Flags = SYMLINK_FLAG_RELATIVE;
+  Buffer->SymbolicLinkReparseBuffer.SubstituteNameLength =
+      Buffer->SymbolicLinkReparseBuffer.PrintNameLength = (USHORT)(Length * sizeof(WCHAR));
+  PWSTR Path = Buffer->SymbolicLinkReparseBuffer.PathBuffer;
+  if (PrefixLength) {
+    memcpy(Path, Prefix, PrefixLength * sizeof(WCHAR));
+    Path += PrefixLength;
+  }
+  for (SIZE_T I = 0; I < Parents; ++I, Path += 3)
+    memcpy(Path, L"..\\", 3 * sizeof(WCHAR));
+  memcpy(Path, Target, Characters * sizeof(WCHAR));
+  Path[Characters] = L'\0';
+  *Size = Total;
   return STATUS_SUCCESS;
 }
 
@@ -545,10 +611,34 @@ static NTSTATUS ReadRelativeLink(HANDLE Handle, PCWSTR Name, BOOLEAN Async,
                               Buffer, Capacity, &Bytes);
   if (!NT_SUCCESS(R))
     return R;
-  R = ValidateRelativeLink(Name, Buffer, Bytes);
+  R = ValidateStoredLink(Name, Buffer, Bytes);
   if (NT_SUCCESS(R))
     *Size = Bytes;
   return R;
+}
+
+/* Present a portable relative spelling, computed from the link's current
+   location, while keeping the stored target anchored to the virtual root. */
+static NTSTATUS GetVisibleLink(HANDLE Handle, PCWSTR Name, BOOLEAN Async,
+                               PVOID Buffer, SIZE_T *Size) {
+  LINK_BUFFER Stored;
+  SIZE_T StoredSize = sizeof Stored;
+  NTSTATUS R = ReadRelativeLink(Handle, Name, Async, &Stored, &StoredSize);
+  if (!NT_SUCCESS(R))
+    return R;
+  PCWSTR Target;
+  SIZE_T Characters;
+  R = GetLinkTarget(&Stored.Data, (DWORD)StoredSize, &Target, &Characters);
+  if (!NT_SUCCESS(R))
+    return R;
+  if (IsStoredRootLink(Target, Characters))
+    return BuildLink(Buffer, Size, NULL, 0, LinkParentDepth(Name),
+                     Target + ROOT_LINK_CHARS + 1, Characters - ROOT_LINK_CHARS - 1);
+  if (StoredSize > *Size)
+    return STATUS_BUFFER_TOO_SMALL;
+  memcpy(Buffer, &Stored, StoredSize);
+  *Size = StoredSize;
+  return STATUS_SUCCESS;
 }
 
 /* Query a single component after its ancestors have been checked. */
@@ -597,7 +687,7 @@ static NTSTATUS GetRelativeLinkByName(FSP_FILE_SYSTEM *Fs, PVOID Context,
     BYTE Bytes[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
   } Scratch;
   SIZE_T ScratchSize = sizeof Scratch;
-  NTSTATUS R = ReadRelativeLink(H, Name, FALSE, Buffer ? Buffer : &Scratch,
+  NTSTATUS R = GetVisibleLink(H, Name, FALSE, Buffer ? Buffer : &Scratch,
                                  Buffer ? Size : &ScratchSize);
   CloseHandle(H);
   return R;
@@ -649,7 +739,7 @@ static NTSTATUS OvlGetReparsePoint(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
                                    PWSTR Name, PVOID Buffer, SIZE_T *Size) {
   (void)Fs;
   OVL_DESC *Desc = FileContext;
-  return ReadRelativeLink(Desc->Handle, Name, !(Desc->GrantedAccess & SYNCHRONIZE),
+  return GetVisibleLink(Desc->Handle, Name, !(Desc->GrantedAccess & SYNCHRONIZE),
                           Buffer, Size);
 }
 
@@ -2149,7 +2239,41 @@ static NTSTATUS OvlSetReparsePoint(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     return STATUS_NOT_SUPPORTED;
   if (Size > MAXIMUM_REPARSE_DATA_BUFFER_SIZE)
     return STATUS_IO_REPARSE_DATA_INVALID;
-  NTSTATUS R = ValidateRelativeLink(Name, Buffer, (DWORD)Size);
+  PCWSTR Target;
+  SIZE_T Characters;
+  NTSTATUS R = GetLinkTarget(Buffer, (DWORD)Size, &Target, &Characters);
+  if (!NT_SUCCESS(R))
+    return R;
+  DWORD Flags = ((REPARSE_DATA_BUFFER *)Buffer)->SymbolicLinkReparseBuffer.Flags;
+  LINK_BUFFER Stored;
+  if (Flags == SYMLINK_FLAG_RELATIVE) {
+    R = ValidateLinkPath(Target, Characters, LinkParentDepth(Name), FALSE);
+  } else if (Flags == 0) {
+    /* The FSD obtains this byte offset by checking the target device.
+       Do not infer membership from a DOS path prefix. */
+    FSP_FILE_SYSTEM_OPERATION_CONTEXT *Context = FspFileSystemGetOperationContext();
+    const FSP_FSCTL_TRANSACT_REQ *Request = Context ? Context->Request : NULL;
+    UINT16 Offset = Request && Request->Kind == FspFsctlTransactFileSystemControlKind &&
+        Request->Req.FileSystemControl.FsControlCode == FSCTL_SET_REPARSE_POINT
+        ? Request->Req.FileSystemControl.TargetOnFileSystem : 0;
+    if (!Offset || Offset % sizeof(WCHAR) || Offset / sizeof(WCHAR) >= Characters ||
+        *Target != L'\\')
+      return STATUS_IO_REPARSE_TAG_NOT_HANDLED;
+    Target += Offset / sizeof(WCHAR);
+    Characters -= Offset / sizeof(WCHAR);
+    if (*Target != L'\\')
+      return STATUS_IO_REPARSE_TAG_NOT_HANDLED;
+    ++Target;
+    --Characters;
+    R = ValidateLinkPath(Target, Characters, 0, TRUE);
+    if (NT_SUCCESS(R)) {
+      Size = sizeof Stored;
+      R = BuildLink(&Stored.Data, &Size, ROOT_LINK_PREFIX L"\\",
+                    ROOT_LINK_CHARS + 1, 0, Target, Characters);
+      Buffer = &Stored;
+    }
+  } else
+    return STATUS_IO_REPARSE_TAG_NOT_HANDLED;
   if (!NT_SUCCESS(R))
     return R;
 
@@ -2548,7 +2672,7 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     R = ReadRelativeLink(Desc->Handle, FileName, !(Desc->GrantedAccess & SYNCHRONIZE),
                          &LinkData, &LinkSize);
     if (NT_SUCCESS(R))
-      R = ValidateRelativeLink(NewFileName, &LinkData.Data, (DWORD)LinkSize);
+      R = ValidateStoredLink(NewFileName, &LinkData.Data, (DWORD)LinkSize);
     if (!NT_SUCCESS(R))
       return R;
   }

@@ -446,6 +446,46 @@ function Test-RelativeLinks([string] $Mount, [string] $Upper, [string] $Lower, [
 }
 
 
+function Test-VolumeAbsoluteLinks([string] $Mount, [string] $Lower,
+                                  [string] $Probe, [string] $Phase) {
+    $target = Join-Path $Mount 'rooted-target.txt'
+    $alias = Join-Path $Mount 'rooted-link'
+    $nested = Join-Path $Mount 'rooted-links'
+    $moved = Join-Path $nested 'moved'
+    if ($Phase -eq 'write') {
+        # The original target is lower-only; identify it through the merged volume.
+        & $Probe '--link-control' 'create' $alias $target 'file'
+        if ($LASTEXITCODE -ne 0) { throw "Could not create a same-volume absolute link: $LASTEXITCODE" }
+        Assert-Content $Mount 'rooted-link' 'rooted lower target'
+        $null = [IO.Directory]::CreateDirectory($nested)
+        [IO.File]::Move($alias, $moved)
+        Assert-Content $Mount 'rooted-links\moved' 'rooted lower target'
+        [IO.File]::WriteAllText($moved, 'rooted upper target')
+        Assert-Content $Mount 'rooted-target.txt' 'rooted upper target'
+        [IO.File]::Delete($target)
+        try {
+            $null = [IO.File]::ReadAllText($moved)
+            throw 'The rooted link bypassed the target whiteout'
+        } catch [IO.FileNotFoundException] {}
+        [IO.File]::WriteAllText($target, 'rooted upper target')
+
+        # The same real lower entry, addressed outside the merge, is not a valid target.
+        $outside = Join-Path $Mount 'external-link-rejected'
+        & $Probe '--link-control' 'create' $outside (Join-Path $Lower 'rooted-target.txt') 'file'
+        if ($LASTEXITCODE -ne 106) {
+            throw "Expected policy rejection for an external absolute target: $LASTEXITCODE"
+        }
+    }
+
+    Assert-Content $Mount 'rooted-links\moved' 'rooted upper target'
+    Assert-Content $Lower 'rooted-target.txt' 'rooted lower target'
+    if ($Phase -eq 'remount') {
+        [IO.File]::Delete($moved)
+        Assert-Content $Mount 'rooted-target.txt' 'rooted upper target'
+    }
+    Write-Host "PASS same-volume absolute links / $Phase"
+}
+
 function Test-LowerLinkMove([string] $Mount, [string] $Lower, [string] $Upper,
                             [string] $Probe, [string] $Phase) {
     $file = Join-Path $Mount 'lower-move-file'

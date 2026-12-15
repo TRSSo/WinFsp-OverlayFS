@@ -103,6 +103,13 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             Write-Host "PASS $Label / $phase (lower preserved)"
             if ($phase -eq 'write') {
                 Test-AtomicCopyUp $mount $Upper $Lower $copyProbe $Label
+                & $copyProbe $Lower $Upper 'copy-source-time'
+                if ($LASTEXITCODE -ne 0) { throw "Copy-up timestamp check failed: $LASTEXITCODE" }
+                Assert-Content $mount 'copy-source-time.txt' 'copy-up metadata'
+                $lowerTime = [IO.File]::GetLastWriteTimeUtc((Join-Path $Lower 'copy-source-time.txt'))
+                $upperTime = [IO.File]::GetLastWriteTimeUtc((Join-Path $Upper 'copy-source-time.txt'))
+                if ($upperTime -ne $lowerTime) { throw "Copy-up did not preserve LastWriteTime: $lowerTime -> $upperTime" }
+                Write-Host "PASS copy-up preserves source timestamps on retry / $Label"
                 & $copyProbe $Lower $Upper 'enum'
                 if ($LASTEXITCODE -ne 0) { throw "Injected directory-read failure failed its checks: $LASTEXITCODE" }
                 Write-Host "PASS directory read error and continuation retry / $Label"
@@ -277,6 +284,9 @@ try {
     $fs = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($seed)).DriveFormat
     if ($fs -ne 'NTFS') { throw "Expected NTFS runner backing volume, got $fs" }
     [IO.File]::WriteAllText((Join-Path $seed 'config.txt'), 'seed')
+    $copyTimeSeed = Join-Path $seed 'copy-source-time.txt'
+    [IO.File]::WriteAllText($copyTimeSeed, 'copy-up metadata')
+    [IO.File]::SetLastWriteTimeUtc($copyTimeSeed, [datetime]::new(2021, 1, 1, 0, 0, 0, [DateTimeKind]::Utc))
     [IO.File]::WriteAllText((Join-Path $seed 'remove-me.txt'), 'lower')
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'reset-dir\child'))
     [IO.File]::WriteAllText((Join-Path $seed 'reset-dir\old.txt'), 'old root data')

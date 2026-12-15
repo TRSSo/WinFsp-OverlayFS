@@ -15,6 +15,16 @@ static BOOL FailFindNext, ProbeDelete;
 static PCWSTR UnreadableAttributes, LookupPath;
 static DWORD LookupError;
 static HANDLE FailedAllocationHandle, FailedBasicInfoHandle;
+static BOOL FailCopySourceTime;
+
+static BOOL WINAPI TestGetFileTime(HANDLE File, LPFILETIME Created,
+                                   LPFILETIME Accessed, LPFILETIME Written) {
+  if (FailCopySourceTime) {
+    SetLastError(ERROR_READ_FAULT);
+    return FALSE;
+  }
+  return GetFileTime(File, Created, Accessed, Written);
+}
 static PCWSTR FailedSetAttributesPath;
 
 /* Baseline used a path call and ignored its result. */
@@ -188,6 +198,7 @@ static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
 #define MoveFileExW TestMoveFileEx
 #define CreateFileW TestCreateFile
 #define SetFileAttributesW TestSetFileAttributes
+#define GetFileTime TestGetFileTime
 #define SetFileTime TestSetFileTime
 #define SetFileInformationByHandle TestSetFileInfo
 #define GetFileInformationByHandle TestGetFileInformation
@@ -207,6 +218,7 @@ static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
 #undef GetFileInformationByHandle
 #undef SetFileInformationByHandle
 #undef SetFileTime
+#undef GetFileTime
 #undef SetFileAttributesW
 #undef CreateFileW
 #undef MoveFileExW
@@ -836,6 +848,33 @@ static int TestOverwriteAllocation(BOOL RealLimit) {
   return Removed ? 0 : 69;
 }
 
+static int TestCopySourceTimeError(void) {
+  const WCHAR Name[] = L"\\copy-source-time.txt";
+  PWSTR Src = StrCat2(g_LowerRoot, Name);
+  PWSTR Dst = StrCat2(g_UpperRoot, Name);
+  if (!Src || !Dst)
+    return 89;
+
+  DWORD Attr = GetFileAttributesW(Src);
+  if (Attr == INVALID_FILE_ATTRIBUTES)
+    return 90;
+  FailCopySourceTime = TRUE;
+  NTSTATUS R = CopyFileRaw(Src, Attr, Dst);
+  FailCopySourceTime = FALSE;
+  if (R != W32Err(ERROR_READ_FAULT) || GetFileAttributesW(Dst) != INVALID_FILE_ATTRIBUTES) {
+    fprintf(stderr, "Copy-up published a file without its source timestamps: status=0x%08lX\n", (ULONG)R);
+    return 91;
+  }
+  R = CopyFileRaw(Src, Attr, Dst);
+  free(Src);
+  free(Dst);
+  if (!NT_SUCCESS(R)) {
+    fprintf(stderr, "Copy-up retry failed: status=0x%08lX\n", (ULONG)R);
+    return 92;
+  }
+  return 0;
+}
+
 static int TestAppendInterleaving(BOOL Async) {
   PWSTR Path = StrCat2(g_UpperRoot, L"\\append-interleaving-probe");
   if (!Path)
@@ -1032,6 +1071,8 @@ int wmain(int argc, wchar_t **argv) {
       Result = TestNamedLookup();
     } else if (!wcscmp(argv[3], L"rename-lookup")) {
       Result = TestRenameLookupError();
+    } else if (!wcscmp(argv[3], L"copy-source-time")) {
+      Result = TestCopySourceTimeError();
     } else if (!wcscmp(argv[3], L"append-interleaving")) {
       Result = TestAppendInterleaving(FALSE);
       if (!Result)

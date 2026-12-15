@@ -23,13 +23,14 @@ $patterns = @(
   'getvolinfo_test', 'setfileinfo_test', 'flush_test'
   'getsecurity_test', 'setsecurity_test', 'dirnotify_test', '+oplock*'
   '+security_stress_meta_test', '+querydir_nodup_test', '+querydir_single_test'
+  'reparse_symlink*'
 )
 $listArgs = $testFlags + '--list' + $patterns
 $listed = & $testExe @listArgs
 if ($LASTEXITCODE -ne 0) { throw "WinFsp --list failed: $LASTEXITCODE" }
 $cases = @($listed | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\w+_test$' })
 Write-Host "Selected WinFsp cases ($($cases.Count)): $($cases -join ', ')"
-if ($cases.Count -ne 64 -or @($cases | Sort-Object -Unique).Count -ne 64) {
+if ($cases.Count -ne 66 -or @($cases | Sort-Object -Unique).Count -ne 66) {
   throw 'Unexpected test selection for pinned WinFsp v2.2B4'
 }
 
@@ -37,10 +38,12 @@ if ($cases.Count -ne 64 -or @($cases | Sort-Object -Unique).Count -ne 64) {
 # - create_test expects Win32's drive-root trailing-backslash behavior.
 # - getfileinfo[_name] expects the drive-relative name to equal the
 #   overlay volume's relative name; a directory mount introduces a prefix.
+# - reparse_symlink* also assert drive-relative names without a directory mount prefix.
 # - create_namelen/getvolinfo obtain the root volume from the drive letter.
 #   On a directory mount these would query the host NTFS volume instead.
 $driveOnly = @('create_test', 'getfileinfo_test', 'getfileinfo_name_test',
-               'create_namelen_test', 'getvolinfo_test')
+               'create_namelen_test', 'getvolinfo_test',
+               'reparse_symlink_test', 'reparse_symlink_relative_test')
 if (@($driveOnly | Where-Object { $_ -notin $cases }).Count) {
   throw 'A drive-only case is missing from the pinned WinFsp list'
 }

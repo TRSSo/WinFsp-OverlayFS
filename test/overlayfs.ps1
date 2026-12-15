@@ -469,12 +469,7 @@ function Test-VolumeAbsoluteLinks([string] $Mount, [string] $Lower,
         } catch [IO.FileNotFoundException] {}
         [IO.File]::WriteAllText($target, 'rooted upper target')
 
-        # The same real lower entry, addressed outside the merge, is not a valid target.
-        $outside = Join-Path $Mount 'external-link-rejected'
-        & $Probe '--link-control' 'create' $outside (Join-Path $Lower 'rooted-target.txt') 'file'
-        if ($LASTEXITCODE -ne 106) {
-            throw "Expected policy rejection for an external absolute target: $LASTEXITCODE"
-        }
+
     }
 
     Assert-Content $Mount 'rooted-links\moved' 'rooted upper target'
@@ -488,6 +483,67 @@ function Test-VolumeAbsoluteLinks([string] $Mount, [string] $Lower,
         Assert-Content $Mount 'rooted-target.txt' 'rooted upper target'
     }
     Write-Host "PASS same-volume absolute links / $Phase"
+}
+
+function Test-OpaqueReparseData([string] $Mount, [string] $Outside, [string] $Upper,
+                                [string] $Probe, [string] $Phase) {
+    $outsideFile = Join-Path $Outside 'a.txt'
+    $otherFile = Join-Path $Outside 'b.txt'
+    $outsideDir = Join-Path $Outside 'directory'
+    if ($Phase -eq 'write') {
+        $null = [IO.Directory]::CreateDirectory($outsideDir)
+        [IO.File]::WriteAllText($outsideFile, 'first host target')
+        [IO.File]::WriteAllText($otherFile, 'external file')
+        [IO.File]::WriteAllText((Join-Path $outsideDir 'value.txt'), 'external directory')
+    }
+    $original = Join-Path $Mount 'opaque-original'
+    $alias = Join-Path $Mount 'opaque-file'
+    $junction = Join-Path $Mount 'opaque-junction'
+    if ($Phase -eq 'write') {
+        [IO.File]::Open($original, [IO.FileMode]::CreateNew).Dispose()
+        $null = [IO.Directory]::CreateDirectory($junction)
+        & $Probe '--link-control' 'raw-set' $original $outsideFile 'file'
+        if ($LASTEXITCODE -ne 0) { throw "Opaque symlink write failed: $LASTEXITCODE" }
+        [IO.File]::Move($original, $alias)
+        & $Probe '--link-control' 'raw-set' $junction $outsideDir 'dir'
+        if ($LASTEXITCODE -ne 0) { throw "Opaque junction write failed: $LASTEXITCODE" }
+
+        # Replacing an existing opaque record of the same type must work.
+        Assert-Content $Mount 'opaque-file' 'first host target'
+        & $Probe '--link-control' 'raw-set' $alias $otherFile 'file'
+        if ($LASTEXITCODE -ne 0) { throw "Opaque symlink replacement failed: $LASTEXITCODE" }
+    }
+    $outsideFile = $otherFile
+    & $Probe '--link-control' 'raw-check' $alias $outsideFile 'file'
+    if ($LASTEXITCODE -ne 0) { throw "Opaque symlink read failed: $LASTEXITCODE" }
+    & $Probe '--link-control' 'raw-check' $junction $outsideDir 'dir'
+    if ($LASTEXITCODE -ne 0) { throw "Opaque junction read failed: $LASTEXITCODE" }
+    Assert-Content $Mount 'opaque-file' 'external file'
+    Assert-Content $Mount 'opaque-junction\value.txt' 'external directory'
+    [IO.File]::WriteAllText($alias, 'through file alias')
+    [IO.File]::WriteAllText((Join-Path $junction 'value.txt'), 'through junction')
+    Assert-Content $Outside 'b.txt' 'through file alias'
+    Assert-Content $Outside 'directory\value.txt' 'through junction'
+    [IO.File]::WriteAllText($otherFile, 'external file')
+    [IO.File]::WriteAllText((Join-Path $outsideDir 'value.txt'), 'external directory')
+    foreach ($path in @((Join-Path $Upper 'opaque-file'),
+                        (Join-Path $Upper 'opaque-junction\value.txt'))) {
+        try {
+            $null = [IO.File]::ReadAllText($path)
+            throw "Opaque backing record was followed: $path"
+        } catch [IO.IOException] {} catch [UnauthorizedAccessException] {}
+    }
+    if ($Phase -eq 'remount') {
+        & $Probe '--link-control' 'raw-clear' $junction $outsideDir 'dir'
+        if ($LASTEXITCODE -ne 0) { throw "Opaque junction clear failed: $LASTEXITCODE" }
+        if (@([IO.Directory]::GetFileSystemEntries($junction)).Count) {
+            throw 'Clearing an opaque junction did not leave an empty directory'
+        }
+        & $Probe '--link-control' 'raw-clear' $alias $outsideFile 'file'
+        if ($LASTEXITCODE -ne 0) { throw "Opaque symlink clear failed: $LASTEXITCODE" }
+        if ([IO.File]::ReadAllText($alias) -ne '') { throw 'Cleared symlink is no longer an empty file' }
+    }
+    Write-Host "PASS opaque symlink and junction data / $Phase"
 }
 
 function Test-LowerLinkMove([string] $Mount, [string] $Lower, [string] $Upper,

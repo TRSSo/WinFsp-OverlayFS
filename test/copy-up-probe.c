@@ -1147,6 +1147,74 @@ static int TestLowerLinkRollback(void) {
   return 0;
 }
 
+static int RawLinkControl(PCWSTR Mode, PCWSTR Name, PCWSTR Target, BOOLEAN Directory) {
+  LINK_BUFFER Expected = {0}, Actual;
+  DWORD Tag = Directory ? IO_REPARSE_TAG_MOUNT_POINT : IO_REPARSE_TAG_SYMLINK;
+  const WCHAR Print[] = L"raw-link-test";
+  WCHAR Substitute[MAX_PATH * 2];
+  PCWSTR DosTarget = wcsncmp(Target, L"\\\\?\\", 4) == 0 ? Target + 4 : Target;
+  int Count = swprintf_s(Substitute, ARRAYSIZE(Substitute), L"\\??\\%ls", DosTarget);
+  if (Count < 0)
+    return 111;
+  USHORT TargetBytes = (USHORT)(Count * sizeof(WCHAR));
+  USHORT PrintOffset = TargetBytes + sizeof(WCHAR);
+  DWORD Start;
+  PWSTR Path;
+  Expected.Data.ReparseTag = Tag;
+  if (Directory) {
+    Start = FIELD_OFFSET(REPARSE_DATA_BUFFER, MountPointReparseBuffer.PathBuffer);
+    Expected.Data.MountPointReparseBuffer.SubstituteNameLength = TargetBytes;
+    Expected.Data.MountPointReparseBuffer.PrintNameOffset = PrintOffset;
+    Expected.Data.MountPointReparseBuffer.PrintNameLength = sizeof Print - sizeof(WCHAR);
+    Path = Expected.Data.MountPointReparseBuffer.PathBuffer;
+  } else {
+    Start = FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer);
+    Expected.Data.SymbolicLinkReparseBuffer.SubstituteNameLength = TargetBytes;
+    Expected.Data.SymbolicLinkReparseBuffer.PrintNameOffset = PrintOffset;
+    Expected.Data.SymbolicLinkReparseBuffer.PrintNameLength = sizeof Print - sizeof(WCHAR);
+    Path = Expected.Data.SymbolicLinkReparseBuffer.PathBuffer;
+  }
+  memcpy(Path, Substitute, PrintOffset);
+  memcpy((PBYTE)Path + PrintOffset, Print, sizeof Print);
+  DWORD Size = Start + PrintOffset + sizeof Print;
+  Expected.Data.ReparseDataLength = (USHORT)(Size - REPARSE_DATA_BUFFER_HEADER_SIZE);
+  DWORD Access = FILE_READ_ATTRIBUTES;
+  if (wcscmp(Mode, L"raw-check"))
+    Access |= FILE_WRITE_ATTRIBUTES;
+  HANDLE H = CreateFileW(Name, Access, OVL_SHARE, NULL, OPEN_EXISTING,
+                          FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (H == INVALID_HANDLE_VALUE) {
+    fprintf(stderr, "Raw link open failed: %lu\n", GetLastError());
+    return 112;
+  }
+  DWORD Bytes = 0;
+  int Result = 0;
+  if (!wcscmp(Mode, L"raw-clear")) {
+    Expected.Data.ReparseDataLength = 0;
+    if (!DeviceIoControl(H, FSCTL_DELETE_REPARSE_POINT, &Expected,
+                          REPARSE_DATA_BUFFER_HEADER_SIZE, NULL, 0, &Bytes, NULL)) {
+      fprintf(stderr, "Raw link clear failed: %lu\n", GetLastError());
+      Result = 113;
+    }
+  } else {
+    if (!wcscmp(Mode, L"raw-set") &&
+        !DeviceIoControl(H, FSCTL_SET_REPARSE_POINT, &Expected, Size, NULL, 0, &Bytes, NULL)) {
+      fprintf(stderr, "Raw link set failed: %lu\n", GetLastError());
+      Result = 114;
+    } else if (!DeviceIoControl(H, FSCTL_GET_REPARSE_POINT, NULL, 0, &Actual,
+                                 sizeof Actual, &Bytes, NULL)) {
+      fprintf(stderr, "Raw link query failed: %lu\n", GetLastError());
+      Result = 115;
+    } else if (Bytes != Size || memcmp(&Expected, &Actual, Size)) {
+      fprintf(stderr, "Raw link data changed: tag=%08lX size=%lu expected=%lu\n",
+              Actual.Data.ReparseTag, Bytes, Size);
+      Result = 116;
+    }
+  }
+  CloseHandle(H);
+  return Result;
+}
+
 static int LinkControl(int argc, wchar_t **argv) {
   HANDLE Token;
   if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &Token))
@@ -1165,6 +1233,8 @@ static int LinkControl(int argc, wchar_t **argv) {
     fprintf(stderr, "Cannot enable test symlink privilege: %lu\n", Error);
     return 102;
   }
+  if (argc == 6 && !wcsncmp(argv[2], L"raw-", 4))
+    return RawLinkControl(argv[2], argv[3], argv[4], !wcscmp(argv[5], L"dir"));
   if (argc == 6 && !wcscmp(argv[2], L"create")) {
     DWORD Flags = !wcscmp(argv[5], L"dir") ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0;
     Ok = CreateSymbolicLinkW(argv[3], argv[4], Flags);

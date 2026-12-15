@@ -1696,7 +1696,7 @@ static BOOL ReplaceCacheTestStream(PCWSTR Host) {
 
 /* Keep one public enumeration open across a backing change and expiry.
    A new enumeration must then see the new complete set. */
-static BOOL CheckCacheTestListing(PCWSTR Path, DWORD Expected, PCWSTR Backing, DWORD Pause) {
+static BOOL ReadCacheTestListing(PCWSTR Path, PCWSTR Backing, DWORD Pause, PDWORD Mask) {
   WIN32_FIND_STREAM_DATA Data;
   HANDLE Find = FindFirstStreamW(Path, FindStreamInfoStandard, &Data, 0);
   if (Find == INVALID_HANDLE_VALUE) {
@@ -1715,7 +1715,7 @@ static BOOL CheckCacheTestListing(PCWSTR Path, DWORD Expected, PCWSTR Backing, D
       if (!_wcsicmp(Data.cStreamName, Name) && Data.StreamSize.QuadPart == (LONGLONG)I + 1)
         Bit = 1u << I;
     }
-    if (!Bit || (Seen & Bit) || !(Expected & Bit)) {
+    if (!Bit || (Seen & Bit)) {
       fprintf(stderr, "Unexpected stream in cache listing: %ls (%lld)\n",
               Data.cStreamName, Data.StreamSize.QuadPart);
       Ok = FALSE;
@@ -1736,10 +1736,10 @@ static BOOL CheckCacheTestListing(PCWSTR Path, DWORD Expected, PCWSTR Backing, D
     }
   }
   BOOL Closed = FindClose(Find);
-  if (!Ok || Error != ERROR_HANDLE_EOF || Seen != Expected || !Closed)
-    fprintf(stderr, "Stream listing mismatch: seen=%08lX expected=%08lX last=%lu\n",
-            Seen, Expected, Error);
-  return Ok && Error == ERROR_HANDLE_EOF && Seen == Expected && Closed;
+  *Mask = Seen;
+  if (!Ok || Error != ERROR_HANDLE_EOF || !Closed)
+    fprintf(stderr, "Stream listing failed: seen=%08lX last=%lu\n", Seen, Error);
+  return Ok && Error == ERROR_HANDLE_EOF && Closed;
 }
 
 static int TestMountedStreamCache(BOOLEAN Directory, PCWSTR Path, PCWSTR Backing, DWORD Timeout) {
@@ -1763,8 +1763,27 @@ static int TestMountedStreamCache(BOOLEAN Directory, PCWSTR Path, PCWSTR Backing
 
   DWORD Before = ((1u << CACHE_TEST_STREAMS) - 1u) | (Directory ? 0 : CACHE_TEST_MAIN);
   DWORD After = (Before & ~(1u << 2)) | (1u << CACHE_TEST_STREAMS);
-  BOOL Ok = CheckCacheTestListing(Path, Before, Backing, Timeout + 250) &&
-            CheckCacheTestListing(Path, After, NULL, 0);
+  DWORD Seen;
+  const ULONGLONG Start = GetTickCount64();
+  BOOL Ok = ReadCacheTestListing(Path, Backing, Timeout + 100, &Seen) && Seen == Before;
+  if (Ok) {
+    /* WinFsp evicts entries on its volume timer, not exactly at the first
+       wall-clock tick after the requested TTL. Accept only the complete old
+       or complete new snapshot, and require eventual refresh. */
+    do {
+      Ok = ReadCacheTestListing(Path, NULL, 0, &Seen);
+      if (!Ok || Seen == After)
+        break;
+      if (Seen != Before || GetTickCount64() - Start >= Timeout + 5000u) {
+        Ok = FALSE;
+        break;
+      }
+      Sleep(100);
+    } while (TRUE);
+  }
+  if (!Ok)
+    fprintf(stderr, "Stream cache did not produce the required snapshot: %08lX -> %08lX, got %08lX\n",
+            Before, After, Seen);
   CloseHandle(Keep);
   BOOL Removed = Directory ? RemoveDirectoryW(Path) : DeleteFileW(Path);
   return Ok && Removed ? 0 : 176;

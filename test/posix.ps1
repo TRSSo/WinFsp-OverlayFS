@@ -512,6 +512,19 @@ function Test-PosixLowerDirectoryCopyRetry($Mount, $Upper, $Lower, $Label, $Phas
     Write-Host "PASS POSIX partial directory copy retry / $Label / $Phase"
 }
 
+function Test-PosixMappedDirectoryRename($Mount, $Upper, $Label, $Phase) {
+    $stem = "posix-mapped-ads-$Phase"
+    $src = "$stem\source"
+    $dst = "$stem\dest"
+    $null = [IO.Directory]::CreateDirectory((Join-Path $Upper "$src\nested"))
+    [IO.File]::WriteAllText((Join-Path $Upper "$src\nested\child"), 'host')
+    $mode = if ($Label -eq 'dwarfs-memfs-live') { 'live' } else { 'retry' }
+    & $copyProbe '--posix-mapped-ads-rename' ([IO.Path]::Combine($Mount, $src)) ([IO.Path]::Combine($Mount, $dst)) $mode
+    if ($LASTEXITCODE -ne 0) { throw "POSIX mapped ADS directory rename failed: $Label / $Phase / $mode" }
+    Assert-Content $Mount "$dst\nested\child" 'host'
+    Write-Host "PASS POSIX mapped ADS directory rename / $Label / $Phase / $mode"
+}
+
 function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase) {
     $cases = @('upper', 'shadow', 'lower')
     foreach ($kind in $cases) {
@@ -566,6 +579,7 @@ function Test-PosixLiveMount($Mount, $MountPoint, $Upper, $Lower, $Label, $Phase
         Test-PosixLowerFileShadow $Mount $Upper $Lower $Label $Phase
         Test-PosixLowerDirectoryRetry $Mount $Upper $Lower $Label $Phase
         Test-PosixLowerDirectoryCopyRetry $Mount $Upper $Lower $Label $Phase
+        Test-PosixMappedDirectoryRename $Mount $Upper $Label $Phase
         Test-ReadonlyRenameCases $Mount $Upper $Lower $Label $Phase
         Test-PosixDirectoryCases $Mount $Upper $Lower $Label $Phase
         Test-PosixLinkCases $Mount $Upper $Lower $Label $Phase

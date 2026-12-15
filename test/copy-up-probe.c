@@ -70,6 +70,9 @@ static BOOL WINAPI TestGetFileInformation(HANDLE Handle, LPBY_HANDLE_FILE_INFORM
 }
 
 static BOOL FailLinkPublication;
+static HANDLE BlockedDeleteHandle;
+static PCWSTR BlockedMarker, BlockedDelete, ExpectedDeleteMarker;
+static BOOL SawDeleteMarker, KeepStagedMarkers;
 
 static BOOL WINAPI TestSetFileInfo(HANDLE File, FILE_INFO_BY_HANDLE_CLASS Class,
                                    LPVOID Info, DWORD Size) {
@@ -95,10 +98,13 @@ static BOOL WINAPI TestSetFileInfo(HANDLE File, FILE_INFO_BY_HANDLE_CLASS Class,
     SetLastError(ERROR_WRITE_FAULT);
     return FALSE;
   }
+  if (Class == FileDispositionInfo && BlockedDeleteHandle && File == BlockedDeleteHandle) {
+    SawDeleteMarker = GetFileAttributesW(ExpectedDeleteMarker) != INVALID_FILE_ATTRIBUTES;
+    SetLastError(ERROR_SHARING_VIOLATION);
+    return FALSE;
+  }
   return SetFileInformationByHandle(File, Class, Info, Size);
 }
-static PCWSTR BlockedMarker, BlockedDelete, ExpectedDeleteMarker;
-static BOOL SawDeleteMarker, KeepStagedMarkers;
 
 static BOOL ShouldFailDelete(PCWSTR Path) {
   if (!BlockedDelete || wcscmp(Path, BlockedDelete))
@@ -643,6 +649,18 @@ static int TestDeletePublication(BOOL Directory, BOOL Link) {
   if (!Desc.UpperPath || !Desc.LowerPath || !Marker)
     return 42;
 
+  DWORD Attributes = 0;
+  if (!Directory) {
+    if (!Link && !SetFileAttributesW(Desc.UpperPath, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))
+      return 42;
+    Attributes = GetFileAttributesW(Desc.UpperPath);
+    Desc.Handle = OpenUnderlying(Desc.UpperPath, FALSE,
+                                 DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                 FILE_OPEN_REPARSE_POINT);
+    if (Attributes == INVALID_FILE_ATTRIBUTES || Desc.Handle == INVALID_HANDLE_VALUE)
+      return 42;
+  }
+
   BlockedMarker = Marker;
   OvlCleanup(NULL, &Desc, Name, FspCleanupDelete);
   BlockedMarker = NULL;
@@ -654,23 +672,29 @@ static int TestDeletePublication(BOOL Directory, BOOL Link) {
   }
 
   BlockedDelete = Desc.UpperPath;
+  BlockedDeleteHandle = Desc.Handle;
   ExpectedDeleteMarker = Marker;
   for (int Existing = 0; Existing <= 1; ++Existing) {
     if (Existing && !NT_SUCCESS(MakeWhiteout(Name)))
       return 44;
     SawDeleteMarker = FALSE;
     OvlCleanup(NULL, &Desc, Name, FspCleanupDelete);
-    if (!SawDeleteMarker || GetFileAttributesW(Desc.UpperPath) == INVALID_FILE_ATTRIBUTES ||
+    DWORD After = GetFileAttributesW(Desc.UpperPath);
+    if (!SawDeleteMarker || After == INVALID_FILE_ATTRIBUTES ||
+        (Attributes && After != Attributes) ||
         (GetFileAttributesW(Marker) != INVALID_FILE_ATTRIBUTES) != Existing) {
       fprintf(stderr, "Unexpected marker after a failed backing delete: existing=%d\n", Existing);
       return 45;
     }
   }
   BlockedDelete = NULL;
+  BlockedDeleteHandle = NULL;
   ExpectedDeleteMarker = NULL;
   if (!DeleteFileW(Marker))
     return 46;
   OvlCleanup(NULL, &Desc, Name, FspCleanupDelete);
+  if (Desc.Handle)
+    CloseHandle(Desc.Handle);
   if (GetFileAttributesW(Desc.UpperPath) != INVALID_FILE_ATTRIBUTES ||
       GetFileAttributesW(Desc.LowerPath) == INVALID_FILE_ATTRIBUTES ||
       GetFileAttributesW(Marker) == INVALID_FILE_ATTRIBUTES)
@@ -736,7 +760,7 @@ static int TestDeleteUnknownLower(BOOL Directory) {
   PVOID Context = NULL;
   UnreadableAttributes = Lower;
   NTSTATUS R = OvlOpen(NULL, Name, Directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE,
-                       ProbeAccess, &Context, &Info.FileInfo);
+                       ProbeAccess | DELETE, &Context, &Info.FileInfo);
   if (!NT_SUCCESS(R) || !Context)
     return 52;
 

@@ -2294,6 +2294,18 @@ static NTSTATUS CheckDelete(const OVL_DESC *Desc) {
   return STATUS_SUCCESS;
 }
 
+/* Check the opened file, not a new occupant of the backing pathname.
+   WinFsp Cleanup cannot report a later read-only rejection. */
+static NTSTATUS CheckLegacyDelete(OVL_DESC *View) {
+  if (View->IsDirectory)
+    return QueryLinkState(View, &View->IsLink);
+  FILE_ATTRIBUTE_TAG_INFO Info;
+  if (!GetFileInformationByHandleEx(View->Handle, FileAttributeTagInfo, &Info, sizeof Info))
+    return W32Err(GetLastError());
+  View->IsLink = !!(Info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
+  return (Info.FileAttributes & FILE_ATTRIBUTE_READONLY) ? STATUS_CANNOT_DELETE : STATUS_SUCCESS;
+}
+
 static NTSTATUS OvlCanDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName) {
   (void)Fs;
   (void)FileName;
@@ -2303,7 +2315,7 @@ static NTSTATUS OvlCanDelete(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR File
   PWSTR Temporary;
   NTSTATUS R = ResolveMutationLower(&View, &Temporary);
   if (NT_SUCCESS(R))
-    R = QueryLinkState(&View, &View.IsLink);
+    R = CheckLegacyDelete(&View);
   if (NT_SUCCESS(R))
     R = CheckDelete(&View);
   free(Temporary);
@@ -3099,6 +3111,14 @@ Opened:
   }
 
   BOOLEAN IsDir = (FileInfo->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+  if ((CreateOptions & FILE_DELETE_ON_CLOSE) &&
+      (FileInfo->FileAttributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY |
+                                   FILE_ATTRIBUTE_REPARSE_POINT)) == FILE_ATTRIBUTE_READONLY) {
+    CloseHandle(h);
+    free(Upper);
+    free(Lower);
+    return STATUS_CANNOT_DELETE;
+  }
   if (!UpperExists && LowerAttr == INVALID_FILE_ATTRIBUTES)
     LowerAttr = FileInfo->FileAttributes; /* Fast lower open used the handle. */
   OVL_DESC *d = AllocDesc(FileName, Upper, Lower, h, IsDir,
@@ -3458,9 +3478,10 @@ static VOID DeleteEntry(const OVL_DESC *Desc) {
     Deleted = Desc->IsLink ? RemoveDirectoryW(Desc->UpperPath) :
                             DeleteUpperDirectory(Desc->UpperPath);
   } else {
-    if (!Desc->IsLink)
-      SetFileAttributesW(Desc->UpperPath, FILE_ATTRIBUTE_NORMAL);
-    Deleted = DeleteFileW(Desc->UpperPath);
+    /* Use the upper handle, which was opened without following reparse points. */
+    FILE_DISPOSITION_INFO Disposition = {TRUE};
+    Deleted = SetFileInformationByHandle(Desc->Handle, FileDispositionInfo,
+                                         &Disposition, sizeof Disposition);
   }
   FinishWhiteout(Marker, Deleted ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL);
 }
@@ -3543,7 +3564,7 @@ static VOID OvlCleanup(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName,
   OVL_DESC View = *Desc;
   PWSTR Temporary;
   if (NT_SUCCESS(ResolveMutationLower(&View, &Temporary)) &&
-      NT_SUCCESS(QueryLinkState(&View, &View.IsLink)))
+      NT_SUCCESS(CheckLegacyDelete(&View)))
     DeleteEntry(&View);
   free(Temporary);
 }

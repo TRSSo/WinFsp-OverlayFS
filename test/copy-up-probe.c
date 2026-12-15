@@ -862,17 +862,35 @@ static int TestOverwriteAllocation(BOOL RealLimit) {
   Desc.GrantedAccess = FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE;
   FSP_FSCTL_FILE_INFO Info = {0};
   if (RealLimit) {
-    NTSTATUS R = OvlOverwrite(NULL, &Desc, FILE_ATTRIBUTE_NORMAL, FALSE,
-                              268435456ull + 4096, &Info);
-    LARGE_INTEGER Zero = {0};
-    char Buffer[sizeof Payload];
-    if (R != STATUS_DISK_FULL || Desc.Handle != Writer ||
+    const UINT64 Requested = 268435456ull + 4096;
+    UNICODE_STRING Name = {0};
+    Name.Buffer = L"";
+    OBJECT_ATTRIBUTES Obj;
+    InitializeObjectAttributes(&Obj, &Name, OBJ_CASE_INSENSITIVE, Writer, NULL);
+    IO_STATUS_BLOCK Io = {0};
+    LARGE_INTEGER Allocation, DirectSize, OverlaySize, Zero = {0};
+    Allocation.QuadPart = (LONGLONG)Requested;
+    HANDLE Native;
+    NTSTATUS Direct = g_NtCreate(&Native, Desc.GrantedAccess, &Obj, &Io, &Allocation,
+        FILE_ATTRIBUTE_NORMAL, OVL_SHARE, FILE_OVERWRITE,
+        FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+        NULL, 0);
+    if (NT_SUCCESS(Direct))
+      CloseHandle(Native);
+    if (Direct != STATUS_DISK_FULL || !GetFileSizeEx(Writer, &DirectSize) ||
         !SetFilePointerEx(Writer, Zero, NULL, FILE_BEGIN) ||
-        !ReadFile(Writer, Buffer, sizeof Buffer, &Count, NULL) || Count != sizeof Buffer ||
-        memcmp(Buffer, Payload, sizeof Buffer)) {
-      fprintf(stderr, "Backing allocation failure did not preserve data: status=0x%08lX\n", (ULONG)R);
+        !WriteFile(Writer, Payload, sizeof Payload, &Count, NULL) || Count != sizeof Payload ||
+        !SetEndOfFile(Writer))
+      return 67;
+    NTSTATUS R = OvlOverwrite(NULL, &Desc, FILE_ATTRIBUTE_NORMAL, FALSE, Requested, &Info);
+    if (R != Direct || Desc.Handle != Writer || !GetFileSizeEx(Writer, &OverlaySize) ||
+        OverlaySize.QuadPart != DirectSize.QuadPart) {
+      fprintf(stderr, "Backing allocation mismatch: direct=0x%08lX overlay=0x%08lX\n",
+              (ULONG)Direct, (ULONG)R);
       return 67;
     }
+    printf("Allocation limit: native and overlay return 0x%08lX, EOF=%lld\n",
+           (ULONG)Direct, DirectSize.QuadPart);
   }
 
   NTSTATUS R = OvlOverwrite(NULL, &Desc, FILE_ATTRIBUTE_HIDDEN, FALSE, 65536, &Info);

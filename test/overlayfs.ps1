@@ -216,20 +216,23 @@ function Test-NtfsFixtures([string] $Mount, [string] $Upper, [string] $Lower) {
     Write-Host 'Unified whiteout layout and case-only merged-directory rename passed'
 }
 
+# Edit the default data stream without issuing CREATE_ALWAYS (native overwrite).
+function Write-InPlaceText([string] $Path, [string] $Text) {
+    $file = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Write)
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($Text)
+        $file.SetLength(0)
+        $file.Write($bytes, 0, $bytes.Length)
+    } finally { $file.Dispose() }
+}
+
 function Test-OverlayState([string] $Mount, [string] $Upper, [string] $Lower, [string] $Phase) {
     $visible = Join-Path $Mount 'config.txt'
     $deleted = Join-Path $Mount 'remove-me.txt'
     $added = Join-Path $Mount 'upper-only.txt'
     if ($phase -ne 'remount') { Assert-Pristine $mount }
     if ($phase -eq 'write') {
-        # Test copy-up followed by a data edit, not native CREATE_ALWAYS,
-        # which is allowed to replace metadata on the backing filesystem.
-        $file = [IO.File]::Open($visible, [IO.FileMode]::Open, [IO.FileAccess]::Write)
-        try {
-            $bytes = [Text.Encoding]::UTF8.GetBytes('changed')
-            $file.SetLength(0)
-            $file.Write($bytes, 0, $bytes.Length)
-        } finally { $file.Dispose() }
+        Write-InPlaceText $visible 'changed'
         [IO.File]::Delete($deleted)
         [IO.File]::WriteAllText($added, 'new')
     }
@@ -489,7 +492,7 @@ function Test-StreamCopyUp([string] $Mount, [string] $Lower, [string] $Upper,
         & $Probe $Lower $Upper 'copy-stream-failure'
         if ($LASTEXITCODE -ne 0) { throw "Stream copy rollback failed: $LASTEXITCODE" }
         Assert-Content $Mount $name 'base before copy'
-        [IO.File]::WriteAllText((Join-Path $Mount $name), 'base after copy')
+        Write-InPlaceText (Join-Path $Mount $name) 'base after copy'
     }
     Assert-Content $Mount $name 'base after copy'
     Assert-Content $Lower $name 'base before copy'

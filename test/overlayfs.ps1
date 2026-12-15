@@ -71,7 +71,7 @@ function Test-NtfsFixtures([string] $Mount, [string] $Upper, [string] $Lower) {
 
     # Both short and maximum-length lower names must use one physical directory.
     $leaves = @('short.txt', ('x' * 255))
-    $internal = ([string][char]0xF03A) + ([string][char]0xF02E)
+    $internal = ([string][char]0xF03A) + 'whiteout' + ([string][char]0xF02E)
     $lowerMarker = Join-Path $lower 'marker-test'
     $mergedMarker = Join-Path $mount 'marker-test'
     $upperMarker = Join-Path $upper 'marker-test'
@@ -171,4 +171,79 @@ function Test-OverlayState([string] $Mount, [string] $Upper, [string] $Lower, [s
         }
     }
     Assert-Pristine $Lower
+}
+
+function Test-AtomicCopyUp([string] $Mount, [string] $Upper, [string] $Lower,
+                           [string] $Probe, [string] $Label) {
+    $stageName = Get-CopyStageName
+    $stage = Join-Path $Upper $stageName
+    foreach ($scenario in @('success', 'error', 'collision', 'abort')) {
+        $name = "atomic-$scenario.bin"
+        $visible = Join-Path $Mount $name
+        $destination = Join-Path $Upper $name
+        $source = Join-Path $Lower $name
+        $before = (Get-FileHash -LiteralPath $source).Hash
+        $id = [guid]::NewGuid().ToString('N')
+        $readyName = "overlay-ready-$id"
+        $resumeName = "overlay-resume-$id"
+        $ready = [Threading.EventWaitHandle]::new($false, 'ManualReset', $readyName)
+        $resume = [Threading.EventWaitHandle]::new($false, 'ManualReset', $resumeName)
+        $writer = $null
+        try {
+            $writer = Start-Filesystem $Probe @($Lower, $Upper, $name, $readyName, $resumeName, $scenario)
+            if (!$ready.WaitOne(10000)) { throw "$Label/$scenario did not reach the copy barrier" }
+
+            $staged = @([IO.Directory]::GetFiles($stage))
+            if ($staged.Count -ne 1 -or [IO.File]::Exists($destination) -or
+                [IO.Directory]::Exists((Join-Path $Mount $stageName)) -or
+                ((Get-FileHash -LiteralPath $visible).Hash -ne $before)) {
+                throw "$Label/$scenario exposed an incomplete copy or internal staging directory"
+            }
+
+            if ($scenario -eq 'collision') {
+                [IO.File]::WriteAllText($destination, 'upper winner')
+            }
+            if ($scenario -eq 'abort') {
+                $writer.Kill()
+            } else {
+                $null = $resume.Set()
+            }
+            if (!$writer.WaitForExit(10000) -or ($scenario -ne 'abort' -and $writer.ExitCode -ne 0)) {
+                throw "$Label/$scenario copy worker failed"
+            }
+            if ((Get-FileHash -LiteralPath $source).Hash -ne $before) { throw 'Lower changed' }
+            switch ($scenario) {
+                'success' {
+                    if ((Get-FileHash -LiteralPath $destination).Hash -ne $before) { throw 'Published file differs' }
+                }
+                'collision' { Assert-Content $Upper $name 'upper winner' }
+                default {
+                    if ([IO.File]::Exists($destination) -or (Get-FileHash -LiteralPath $visible).Hash -ne $before) {
+                        throw "$Label/$scenario changed the merged view"
+                    }
+                }
+            }
+            if ($scenario -ne 'abort' -and @([IO.Directory]::GetFiles($stage)).Count) {
+                throw "$Label/$scenario left a staging file behind"
+            }
+            Write-Host "PASS $Label / atomic copy-up / $scenario"
+        } finally {
+            $null = $resume.Set()
+            Stop-Filesystem $writer
+            $ready.Dispose()
+            $resume.Dispose()
+        }
+    }
+}
+
+function Get-CopyStageName {
+    ([string][char]0xF03A) + 'copy-up' + ([string][char]0xF02E)
+}
+
+function Test-CopyStageRecovered([string] $Upper, [string] $Label) {
+    $stage = Join-Path $Upper (Get-CopyStageName)
+    if ([IO.Directory]::Exists($stage) -and @([IO.Directory]::GetFiles($stage)).Count) {
+        throw "$Label left an abandoned copy behind after remount"
+    }
+    Write-Host "PASS $Label / clean interrupted staging on remount"
 }

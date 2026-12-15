@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string] $OverlayPath,
+    [Parameter(Mandatory)] [string] $CopyProbePath,
     [string] $WinFspVersion = $env:WINFSP_VER,
     [string] $WinFspArchive = $env:WINFSP_TESTS_NAME,
     [string] $WinFspSha256 = $env:WINFSP_TESTS_SHA256,
@@ -16,6 +17,7 @@ if (!$WinFspVersion -or !$WinFspArchive -or !$WinFspSha256 -or
     throw 'The pinned WinFsp test and DwarFS release inputs are required'
 }
 $overlayExe = (Resolve-Path -LiteralPath $OverlayPath).Path
+$copyProbe = (Resolve-Path -LiteralPath $CopyProbePath).Path
 $root = Join-Path $env:RUNNER_TEMP ("overlay matrix " + [guid]::NewGuid())
 $sdk = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'WinFsp'
 $bin = Join-Path $sdk 'bin'
@@ -97,6 +99,8 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             Wait-Path $visible $overlay
             Test-OverlayState $mount $Upper $Lower $phase
             Write-Host "PASS $Label / $phase (lower preserved)"
+            if ($phase -eq 'write') { Test-AtomicCopyUp $mount $Upper $Lower $copyProbe $Label }
+            if ($phase -eq 'remount') { Test-CopyStageRecovered $Upper $Label }
             if ($phase -in @('write', 'remount')) {
                 $mode = if ($drive) { 'Drive' } else { 'Directory' }
                 Write-Host "=== Official WinFsp suite: $Label / $mode ==="
@@ -120,6 +124,12 @@ try {
     if ($fs -ne 'NTFS') { throw "Expected NTFS runner backing volume, got $fs" }
     [IO.File]::WriteAllText((Join-Path $seed 'config.txt'), 'seed')
     [IO.File]::WriteAllText((Join-Path $seed 'remove-me.txt'), 'lower')
+    $data = [byte[]]::new(1MB + 17)
+    $data[0] = 37
+    $data[$data.Length - 1] = 99
+    foreach ($scenario in @('success', 'error', 'collision', 'abort')) {
+        [IO.File]::WriteAllBytes((Join-Path $seed "atomic-$scenario.bin"), $data)
+    }
 
     $winfspZip = Join-Path $root $WinFspArchive
     $winfspSuite = Join-Path $root 'winfsp-suite'

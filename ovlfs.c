@@ -24,7 +24,8 @@
 #define OVL_DISK_DEVICE_NAME L"WinFsp.Disk"
 
 #define OVL_MAX_COMPONENT 255
-#define WHITEOUT_DIR L"\uF03A\uF02E"
+#define WHITEOUT_DIR L"\uF03Awhiteout\uF02E"
+#define COPY_STAGE_DIR L"\uF03Acopy-up\uF02E"
 #define COPY_BUF_SIZE (1024 * 1024)
 #define ALLOC_UNIT ((UINT64)512 * 8)
 
@@ -41,6 +42,7 @@ static BOOLEAN g_LowerHasAcls;
 #define OVL_SEC (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)
 #define OVL_SHARE (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
 static CRITICAL_SECTION g_CopyUpCs;
+static volatile LONG g_CopyStageSequence;
 
 typedef struct _OVL_COPYUP {
   struct _OVL_COPYUP *Next;
@@ -366,14 +368,15 @@ static BOOLEAN IsLowerExists(PCWSTR Rel, PWSTR *Path) {
   return FALSE;
 }
 
-/* 构造指定相对路径对应的 whiteout 文件全路径 */
-static BOOLEAN ReservedWhiteoutPath(PCWSTR Path) {
-  const SIZE_T Count = ARRAYSIZE(WHITEOUT_DIR) - 1;
+static BOOLEAN ReservedMetadataPath(PCWSTR Path) {
   for (PCWSTR P = Path; *P;) {
     if (*P == L'\\') { ++P; continue; }
     PCWSTR End = wcschr(P, L'\\');
-    if ((End ? (SIZE_T)(End - P) : wcslen(P)) == Count &&
-        _wcsnicmp(P, WHITEOUT_DIR, Count) == 0)
+    SIZE_T Count = End ? (SIZE_T)(End - P) : wcslen(P);
+    if ((Count == ARRAYSIZE(WHITEOUT_DIR) - 1 &&
+         _wcsnicmp(P, WHITEOUT_DIR, Count) == 0) ||
+        (Count == ARRAYSIZE(COPY_STAGE_DIR) - 1 &&
+         _wcsnicmp(P, COPY_STAGE_DIR, Count) == 0))
       return TRUE;
     if (!End)
       break;
@@ -510,6 +513,120 @@ static NTSTATUS EnsureUpperParents(PCWSTR Rel) {
 /* copy-up 引擎 (同路径并发去重)                                      */
 /* ------------------------------------------------------------------ */
 
+/* Rename on the backing volume without replacing an existing entry. */
+static NTSTATUS RenameUpperHandle(HANDLE Handle, PCWSTR NewPath) {
+  DWORD NameBytes = (DWORD)(wcslen(NewPath) * sizeof(WCHAR));
+  DWORD Size = FIELD_OFFSET(FILE_RENAME_INFO, FileName) + NameBytes + sizeof(WCHAR);
+  FILE_RENAME_INFO *Info = calloc(1, Size);
+  if (!Info)
+    return STATUS_NO_MEMORY;
+  Info->FileNameLength = NameBytes;
+  memcpy(Info->FileName, NewPath, NameBytes);
+  BOOL Ok = SetFileInformationByHandle(Handle, FileRenameInfo, Info, Size);
+  DWORD Error = Ok ? ERROR_SUCCESS : GetLastError();
+  free(Info);
+  return W32Err(Error);
+}
+
+static BOOLEAN IsCopyStageName(PCWSTR Name) {
+  if (wcslen(Name) != 38 || wcscmp(Name + 34, L".tmp") != 0)
+    return FALSE;
+  for (SIZE_T i = 0; i < 34; ++i) {
+    WCHAR C = Name[i];
+    if (i == 8 || i == 25) {
+      if (C != L'-')
+        return FALSE;
+    } else if (!((C >= L'0' && C <= L'9') || (C >= L'a' && C <= L'f'))) {
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
+/* A live copy denies DELETE shares. After a mount crashes its closed
+   staging files can be discarded on the next mount, without touching
+   active copies or arbitrary entries in the backing directory. */
+static VOID CleanCopyStages(VOID) {
+  PWSTR Dir = StrCat2(g_UpperRoot, L"\\" COPY_STAGE_DIR);
+  if (!Dir)
+    return;
+  DWORD Attr = GetFileAttributesW(Dir);
+  if (Attr != INVALID_FILE_ATTRIBUTES &&
+      (Attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == FILE_ATTRIBUTE_DIRECTORY) {
+    PWSTR Pattern = StrCat2(Dir, L"\\*.tmp");
+    if (Pattern) {
+      WIN32_FIND_DATAW Data;
+      HANDLE Find = FindFirstFileExW(Pattern, FindExInfoBasic, &Data,
+                                    FindExSearchNameMatch, NULL, 0);
+      if (Find != INVALID_HANDLE_VALUE) {
+        do {
+          if ((Data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+              !IsCopyStageName(Data.cFileName))
+            continue;
+          PWSTR Path = StrCat3(Dir, L"\\", Data.cFileName);
+          if (Path) {
+            DeleteFileW(Path);
+            free(Path);
+          }
+        } while (FindNextFileW(Find, &Data));
+        FindClose(Find);
+      }
+      free(Pattern);
+    }
+  }
+  free(Dir);
+}
+
+/* Stage files on the upper volume, outside the merged namespace. */
+static NTSTATUS CreateCopyStage(SECURITY_ATTRIBUTES *Sa, HANDLE *PHandle) {
+  PWSTR Dir = StrCat2(g_UpperRoot, L"\\" COPY_STAGE_DIR);
+  if (!Dir)
+    return STATUS_NO_MEMORY;
+
+  if (!CreateDirectoryW(Dir, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) {
+    NTSTATUS R = W32Err(GetLastError());
+    free(Dir);
+    return R;
+  }
+  DWORD Attr = GetFileAttributesW(Dir);
+  if (Attr == INVALID_FILE_ATTRIBUTES) {
+    NTSTATUS R = W32Err(GetLastError());
+    free(Dir);
+    return R;
+  }
+  if ((Attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != FILE_ATTRIBUTE_DIRECTORY) {
+    free(Dir);
+    return STATUS_INVALID_PARAMETER;
+  }
+
+  FILETIME Time;
+  GetSystemTimeAsFileTime(&Time);
+  DWORD Error = ERROR_FILE_EXISTS;
+  for (int i = 0; i < 16; ++i) {
+    WCHAR Name[64];
+    swprintf_s(Name, ARRAYSIZE(Name), L"%08lx-%08lx%08lx-%08lx.tmp", GetCurrentProcessId(),
+               Time.dwHighDateTime, Time.dwLowDateTime, (DWORD)InterlockedIncrement(&g_CopyStageSequence));
+    PWSTR Path = StrCat3(Dir, L"\\", Name);
+    if (!Path) {
+      Error = ERROR_NOT_ENOUGH_MEMORY;
+      break;
+    }
+    HANDLE H = CreateFileW(Path, GENERIC_WRITE | DELETE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, Sa,
+                           CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    Error = H == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    free(Path);
+    if (H != INVALID_HANDLE_VALUE) {
+      *PHandle = H;
+      break;
+    }
+    if (Error != ERROR_FILE_EXISTS && Error != ERROR_ALREADY_EXISTS)
+      break;
+  }
+  free(Dir);
+  return W32Err(Error);
+}
+
 /* 底层文件数据流复制 (用于 copy-up) */
 static NTSTATUS CopyFileRaw(PCWSTR Src, DWORD SrcAttr, PCWSTR Dst) {
   NTSTATUS R = STATUS_SUCCESS;
@@ -526,16 +643,12 @@ static NTSTATUS CopyFileRaw(PCWSTR Src, DWORD SrcAttr, PCWSTR Dst) {
     return R;
   }
   SECURITY_ATTRIBUTES Sa = {sizeof Sa, &Sd, FALSE};
-  HANDLE Dh = CreateFileW(Dst, GENERIC_WRITE | DELETE, OVL_SHARE, &Sa,
-                          CREATE_NEW, FILE_ATTRIBUTE_NORMAL, 0);
-  DWORD OpenError = Dh == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+  HANDLE Dh;
+  R = CreateCopyStage(&Sa, &Dh);
   free(Backing);
-  if (Dh == INVALID_HANDLE_VALUE) {
-    DWORD e = OpenError;
+  if (!NT_SUCCESS(R)) {
     CloseHandle(Sh);
-    if (e == ERROR_FILE_EXISTS || e == ERROR_ALREADY_EXISTS)
-      return STATUS_SUCCESS; /* 竞争: 别人已复制 */
-    return W32Err(e);
+    return R;
   }
   PVOID Buf = malloc(COPY_BUF_SIZE);
   if (!Buf)
@@ -566,23 +679,37 @@ static NTSTATUS CopyFileRaw(PCWSTR Src, DWORD SrcAttr, PCWSTR Dst) {
       if (!NT_SUCCESS(R))
         break;
     }
-  if (NT_SUCCESS(R)) {
-    FILETIME C, A2, W2;
-    if (GetFileTime(Sh, &C, &A2, &W2))
-      SetFileTime(Dh, &C, &A2, &W2);
-  }
   free(Buf);
+  if (NT_SUCCESS(R)) {
+    FILE_BASIC_INFO Info = {0};
+    FILETIME C, A2, W2;
+    if (GetFileTime(Sh, &C, &A2, &W2)) {
+      Info.CreationTime.QuadPart = ((UINT64)C.dwHighDateTime << 32) | C.dwLowDateTime;
+      Info.LastAccessTime.QuadPart = ((UINT64)A2.dwHighDateTime << 32) | A2.dwLowDateTime;
+      Info.LastWriteTime.QuadPart = ((UINT64)W2.dwHighDateTime << 32) | W2.dwLowDateTime;
+    }
+    Info.FileAttributes = SrcAttr & (FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN |
+        FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_ATTRIBUTE_OFFLINE);
+    if (!Info.FileAttributes)
+      Info.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+    if (!SetFileInformationByHandle(Dh, FileBasicInfo, &Info, sizeof Info))
+      R = W32Err(GetLastError());
+  }
+  if (NT_SUCCESS(R))
+    R = RenameUpperHandle(Dh, Dst);
   if (!NT_SUCCESS(R)) {
+    /* Delete only our temporary file, never an entry at the final name. */
     FILE_DISPOSITION_INFO Disposition = {TRUE};
     SetFileInformationByHandle(Dh, FileDispositionInfo, &Disposition, sizeof Disposition);
+    if (R == STATUS_OBJECT_NAME_COLLISION) {
+      DWORD Attr = GetFileAttributesW(Dst);
+      if (Attr != INVALID_FILE_ATTRIBUTES &&
+          !(Attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+        R = STATUS_SUCCESS;
+    }
   }
   CloseHandle(Dh);
   CloseHandle(Sh);
-  if (NT_SUCCESS(R)) {
-    if (SrcAttr != INVALID_FILE_ATTRIBUTES)
-      SetFileAttributesW(Dst, SrcAttr & ~(FILE_ATTRIBUTE_READONLY |
-                                          FILE_ATTRIBUTE_REPARSE_POINT));
-  }
   return R;
 }
 
@@ -1061,7 +1188,7 @@ static NTSTATUS OvlGetSecurityByName(FSP_FILE_SYSTEM *Fs, PCWSTR Name,
                                      PUINT32 Attributes, PSECURITY_DESCRIPTOR Sd,
                                      SIZE_T *Size) {
   (void)Fs;
-  if (ReservedWhiteoutPath(Name))
+  if (ReservedMetadataPath(Name))
     return STATUS_OBJECT_NAME_NOT_FOUND;
   PWSTR Upper = StrCat2(g_UpperRoot, Name);
   if (!Upper)
@@ -1131,7 +1258,7 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
                           UINT64 AllocationSize, PVOID *PFileContext,
                           FSP_FSCTL_FILE_INFO *FileInfo) {
   (void)Fs;
-  if (ReservedWhiteoutPath(FileName))
+  if (ReservedMetadataPath(FileName))
     return STATUS_ACCESS_DENIED;
   PWSTR Upper = StrCat2(g_UpperRoot, FileName);
   if (!Upper)
@@ -1213,7 +1340,7 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   BOOLEAN Writable =
       (GrantedAccess & (FILE_WRITE_DATA | FILE_APPEND_DATA |
                         FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | WRITE_DAC | WRITE_OWNER)) != 0;
-  if (ReservedWhiteoutPath(FileName))
+  if (ReservedMetadataPath(FileName))
     return STATUS_OBJECT_NAME_NOT_FOUND;
   PWSTR Upper = StrCat2(g_UpperRoot, FileName);
   if (!Upper)
@@ -1611,22 +1738,6 @@ static NTSTATUS EnsureUpperRecursive(PCWSTR Rel) {
   return R;
 }
 
-/* Use the open upper handle for case-only renames. Path-based moves may
-   resolve the existing spelling of the target before doing the rename. */
-static NTSTATUS RenameUpperCase(HANDLE Handle, PCWSTR NewPath) {
-  DWORD NameBytes = (DWORD)(wcslen(NewPath) * sizeof(WCHAR));
-  DWORD Size = FIELD_OFFSET(FILE_RENAME_INFO, FileName) + NameBytes + sizeof(WCHAR);
-  FILE_RENAME_INFO *Info = calloc(1, Size);
-  if (!Info)
-    return STATUS_NO_MEMORY;
-  Info->FileNameLength = NameBytes;
-  memcpy(Info->FileName, NewPath, NameBytes);
-  BOOL Ok = SetFileInformationByHandle(Handle, FileRenameInfo, Info, Size);
-  DWORD Error = Ok ? ERROR_SUCCESS : GetLastError();
-  free(Info);
-  return W32Err(Error);
-}
-
 /* 重命名文件或目录 (处理跨层移动及 whiteout 更新) */
 static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
                           PCWSTR FileName, PCWSTR NewFileName,
@@ -1634,7 +1745,7 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   (void)Fs;
   OVL_DESC *Desc = FileContext;
 
-  if (ReservedWhiteoutPath(NewFileName))
+  if (ReservedMetadataPath(NewFileName))
     return STATUS_ACCESS_DENIED;
   if (wcscmp(FileName, NewFileName) == 0)
     return STATUS_SUCCESS;
@@ -1675,7 +1786,7 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   }
 
   if (CaseOnly) {
-    R = RenameUpperCase(Desc->Handle, NewUpper);
+    R = RenameUpperHandle(Desc->Handle, NewUpper);
   } else if (!MoveFileExW(Desc->UpperPath, NewUpper,
                           (ReplaceIfExists ? MOVEFILE_REPLACE_EXISTING : 0) |
                               MOVEFILE_WRITE_THROUGH)) {
@@ -1743,6 +1854,8 @@ static NTSTATUS OvlEnumLayer(PCWSTR DirPath, BOOLEAN IsUpper, NAMESET *Set,
   NTSTATUS R = STATUS_SUCCESS;
   BOOLEAN HasMarkers = FALSE;
   do {
+    if (_wcsicmp(Fd.cFileName, COPY_STAGE_DIR) == 0)
+      continue;
     if (_wcsicmp(Fd.cFileName, WHITEOUT_DIR) == 0) {
       HasMarkers = IsUpper;
       continue;
@@ -1819,7 +1932,7 @@ static NTSTATUS OvlGetDirInfoByName(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
                                     FSP_FSCTL_DIR_INFO *DirInfo) {
   (void)Fs;
   OVL_DESC *Parent = FileContext;
-  if (_wcsicmp(FileName, WHITEOUT_DIR) == 0)
+  if (ReservedMetadataPath(FileName))
     return STATUS_OBJECT_NAME_NOT_FOUND;
   PWSTR ChildRel = StrCat3(Parent->RelName, L"\\", FileName);
   if (!ChildRel)
@@ -1996,6 +2109,7 @@ int wmain(int argc, wchar_t **argv) {
     return 1;
   }
 
+  CleanCopyStages();
   InitializeCriticalSection(&g_CopyUpCs);
   g_StopEvent = CreateEventW(0, TRUE, FALSE, 0);
 

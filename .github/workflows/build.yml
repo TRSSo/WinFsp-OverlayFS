@@ -78,7 +78,11 @@ jobs:
     - name: Run Windows filesystem tests
       shell: pwsh
       timeout-minutes: 8
-      run: ./test/mount-matrix.ps1 -OverlayPath $env:OUTPUT_NAME
+      run: |
+        $probe = Join-Path $env:RUNNER_TEMP 'copy-up-probe.exe'
+        cl /utf-8 /O2 /W3 /I "${env:ProgramFiles(x86)}\WinFsp\inc" test/copy-up-probe.c "/Fo:$env:RUNNER_TEMP\copy-up-probe.obj" /link /LIBPATH:"${env:ProgramFiles(x86)}\WinFsp\lib" winfsp-x64.lib advapi32.lib "/OUT:$probe"
+        if ($LASTEXITCODE -ne 0) { throw "Copy-up test helper build failed: $LASTEXITCODE" }
+        ./test/mount-matrix.ps1 -OverlayPath $env:OUTPUT_NAME -CopyProbePath $probe
 
     - name: Upload artifact
       uses: actions/upload-artifact@v7

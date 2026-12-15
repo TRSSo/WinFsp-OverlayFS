@@ -2205,6 +2205,14 @@ static int TestPosixMountedRename(PCWSTR Src, PCWSTR Dst, BOOL LowerTarget, BOOL
     goto End;
 
   Step = 2;
+  if (!LowerSource && !LowerTarget) {
+    if (MoveFileExW(Src, Dst, MOVEFILE_REPLACE_EXISTING))
+      goto End;
+    DWORD Error = GetLastError();
+    if ((Error != ERROR_ACCESS_DENIED && Error != ERROR_SHARING_VIOLATION) ||
+        !PosixPathIs(Src, SourceByte) || !PosixPathIs(Dst, Before))
+      goto End;
+  }
   R = ProbePosixReplacePath(Source, Src, Dst);
   if (!NT_SUCCESS(R) || !PosixPathIs(Src, 0) ||
       !PosixPathIs(Dst, SourceByte) || !ReadPosixProbeByte(OldTarget, Before))

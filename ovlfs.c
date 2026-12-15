@@ -1879,11 +1879,8 @@ static NTSTATUS OvlOverwrite(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   R = EnsureUpperWritable(Desc);
   if (!NT_SUCCESS(R))
     return R;
-  FILE_END_OF_FILE_INFO EofInfo;
-  EofInfo.EndOfFile.QuadPart = 0;
-  if (!SetFileInformationByHandle(Desc->Handle, FileEndOfFileInfo, &EofInfo, sizeof EofInfo))
-    return W32Err(GetLastError());
-
+  /* Ask the backing filesystem to adjust allocation before clearing EOF.
+     A failed reservation must not erase the old contents. */
   if (AllocationSize) {
     FILE_ALLOCATION_INFO AllocInfo;
     AllocInfo.AllocationSize.QuadPart = (LONGLONG)AllocationSize;
@@ -1891,6 +1888,11 @@ static NTSTATUS OvlOverwrite(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
                                     sizeof AllocInfo))
       return W32Err(GetLastError());
   }
+
+  FILE_END_OF_FILE_INFO EofInfo;
+  EofInfo.EndOfFile.QuadPart = 0;
+  if (!SetFileInformationByHandle(Desc->Handle, FileEndOfFileInfo, &EofInfo, sizeof EofInfo))
+    return W32Err(GetLastError());
 
   if (FileAttributes) {
     DWORD cur = GetFileAttributesW(Desc->UpperPath);

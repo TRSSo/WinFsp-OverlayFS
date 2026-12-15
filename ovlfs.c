@@ -1985,13 +1985,16 @@ static NTSTATUS EnsureUpperRecursive(PCWSTR Rel) {
     return STATUS_NO_MEMORY;
   DWORD LowerAttr = GetFileAttributesW(Lower);
   if (LowerAttr == INVALID_FILE_ATTRIBUTES) {
+    DWORD Error = GetLastError();
     free(Lower);
-    return STATUS_SUCCESS;
+    return MissingPath(Error) ? STATUS_SUCCESS : W32Err(Error);
   }
 
-  if (WhiteoutExistsAt(Rel)) {
+  BOOLEAN Hidden;
+  NTSTATUS R = QueryWhiteout(Rel, &Hidden);
+  if (!NT_SUCCESS(R) || Hidden) {
     free(Lower);
-    return STATUS_SUCCESS;
+    return R;
   }
 
   PWSTR Upper = StrCat2(g_UpperRoot, Rel);
@@ -2001,8 +2004,14 @@ static NTSTATUS EnsureUpperRecursive(PCWSTR Rel) {
   }
   DWORD UpperAttr = GetFileAttributesW(Upper);
   if (UpperAttr == INVALID_FILE_ATTRIBUTES) {
+    DWORD Error = GetLastError();
+    if (!MissingPath(Error)) {
+      free(Upper);
+      free(Lower);
+      return W32Err(Error);
+    }
     if (!(LowerAttr & FILE_ATTRIBUTE_DIRECTORY)) {
-      NTSTATUS R = CopyUpPath(Lower, Upper);
+      R = CopyUpPath(Lower, Upper);
       free(Upper);
       free(Lower);
       return R;
@@ -2016,7 +2025,7 @@ static NTSTATUS EnsureUpperRecursive(PCWSTR Rel) {
     }
   }
 
-  NTSTATUS R = CopyUpPath(Lower, Upper);
+  R = CopyUpPath(Lower, Upper);
   if (!NT_SUCCESS(R)) {
     free(Upper);
     free(Lower);
@@ -2057,6 +2066,8 @@ static NTSTATUS EnsureUpperRecursive(PCWSTR Rel) {
     if (!NT_SUCCESS(R))
       break;
   } while (FindNextFileW(F, &Fd));
+  if (NT_SUCCESS(R) && GetLastError() != ERROR_NO_MORE_FILES)
+    R = W32Err(GetLastError());
   FindClose(F);
 
   free(Upper);

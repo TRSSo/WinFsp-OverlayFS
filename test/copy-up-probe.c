@@ -548,6 +548,20 @@ static int TestAllocationCleanup(BOOL ReadOnly, BOOL Nonempty) {
   return Removed ? 0 : 33;
 }
 
+static OVL_QUERY_DIRECTORY RealNamedQuery;
+static NTSTATUS NamedQueryFailure;
+
+static NTSTATUS NTAPI TestNamedQuery(HANDLE File, HANDLE Event, PVOID Apc, PVOID Context,
+    PIO_STATUS_BLOCK Io, PVOID Buffer, ULONG Size, FILE_INFORMATION_CLASS Class,
+    BOOLEAN Single, PUNICODE_STRING Name, BOOLEAN Restart) {
+  if (NamedQueryFailure) {
+    NTSTATUS Result = NamedQueryFailure;
+    NamedQueryFailure = 0;
+    return Result;
+  }
+  return RealNamedQuery(File, Event, Apc, Context, Io, Buffer, Size, Class, Single, Name, Restart);
+}
+
 static int TestNamedLookup(void) {
   OVL_DESC Parent = {0};
   Parent.RelName = L"\\lookup-check";
@@ -562,18 +576,24 @@ static int TestNamedLookup(void) {
 
   const DWORD Errors[] = {ERROR_ACCESS_DENIED, ERROR_READ_FAULT,
                           ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
-  LookupPath = Upper;
-  for (SIZE_T I = 0; I < ARRAYSIZE(Errors); ++I) {
-    LookupError = Errors[I];
-    R = OvlGetDirInfoByName(NULL, &Parent, L"shared.txt", Info);
-    if (MissingPath(LookupError) ? (!NT_SUCCESS(R) || Info->FileInfo.FileSize != 5)
-                                 : (R != W32Err(LookupError))) {
-      fprintf(stderr, "Unexpected named lookup: error=%lu status=0x%08lX\n",
-              LookupError, (ULONG)R);
-      return 22;
+  RealNamedQuery = g_QueryDirectory;
+  g_QueryDirectory = TestNamedQuery;
+  for (BOOL Legacy = FALSE; Legacy <= TRUE; ++Legacy) {
+    LookupPath = Legacy ? Upper : NULL;
+    for (SIZE_T I = 0; I < ARRAYSIZE(Errors); ++I) {
+      LookupError = Errors[I];
+      NamedQueryFailure = Legacy ? STATUS_NOT_SUPPORTED : W32Err(LookupError);
+      R = OvlGetDirInfoByName(NULL, &Parent, L"shared.txt", Info);
+      if (MissingPath(LookupError) ? (!NT_SUCCESS(R) || Info->FileInfo.FileSize != 5)
+                                   : (R != W32Err(LookupError))) {
+        fprintf(stderr, "Unexpected named lookup: legacy=%d error=%lu status=0x%08lX\n",
+                Legacy, LookupError, (ULONG)R);
+        return 22;
+      }
     }
   }
   LookupPath = NULL;
+  g_QueryDirectory = RealNamedQuery;
   free(Upper);
   R = OvlGetDirInfoByName(NULL, &Parent, L"absent.txt", Info);
   return R == STATUS_OBJECT_NAME_NOT_FOUND ? 0 : 23;
@@ -2706,6 +2726,35 @@ static BOOL DirectoryChangeTime(PCWSTR Path, PCWSTR Name, PLONGLONG Time) {
   return Found;
 }
 
+static BOOL ExactChangeTime(PCWSTR Path, PCWSTR Name, PLONGLONG Time) {
+  HANDLE H = CreateFileW(Path, FILE_LIST_DIRECTORY, OVL_SHARE, NULL, OPEN_EXISTING,
+                          FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (H == INVALID_HANDLE_VALUE)
+    return FALSE;
+  SIZE_T Length = wcslen(Name) * sizeof(WCHAR);
+  UNICODE_STRING Exact = {(USHORT)Length, (USHORT)(Length + sizeof(WCHAR)), (PWSTR)Name};
+  IO_STATUS_BLOCK Io = {0};
+  UINT64 Buffer[128];
+  NTSTATUS R = g_QueryDirectory(H, NULL, NULL, NULL, &Io, Buffer, sizeof Buffer,
+                               (FILE_INFORMATION_CLASS)2, TRUE, &Exact, TRUE);
+  CloseHandle(H);
+  const FILE_FULL_DIR_INFO *Entry = (PVOID)Buffer;
+  if (!NT_SUCCESS(R) || Io.Information < FIELD_OFFSET(FILE_FULL_DIR_INFO, FileName) + Length ||
+      Entry->FileNameLength != Length || memcmp(Entry->FileName, Name, Length))
+    return FALSE;
+  *Time = Entry->ChangeTime.QuadPart;
+  return TRUE;
+}
+
+static int TestExactChangeTime(PCWSTR Mounted, PCWSTR Upper) {
+  static const WCHAR Name[] = L"change-time-upper-only.txt";
+  LONGLONG Native = 0, Overlay = 0;
+  BOOL Found = ExactChangeTime(Upper, Name, &Native) &&
+      ExactChangeTime(Mounted, Name, &Overlay);
+  printf("Exact-name ChangeTime native=%lld mounted=%lld\n", Native, Overlay);
+  return Found && Native == TEST_FINAL_CHANGE && Overlay == Native ? 0 : 237;
+}
+
 static int TestEnumeratedChangeTime(PCWSTR Mounted, PCWSTR Upper) {
   static const WCHAR Name[] = L"change-time-upper-only.txt";
   LONGLONG Native = 0, Overlay = 0;
@@ -2716,6 +2765,8 @@ static int TestEnumeratedChangeTime(PCWSTR Mounted, PCWSTR Upper) {
 }
 
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 4 && !wcscmp(argv[1], L"--exact-change-time"))
+    return LoadEaFunctions() && g_QueryDirectory ? TestExactChangeTime(argv[2], argv[3]) : 150;
   if (argc == 4 && !wcscmp(argv[1], L"--enum-change-time"))
     return TestEnumeratedChangeTime(argv[2], argv[3]);
   if (argc == 5 && !wcscmp(argv[1], L"--test-change-time"))

@@ -53,6 +53,9 @@ static OVL_SET_EA g_SetEa;
 typedef NTSTATUS (NTAPI *OVL_QUERY_INFO)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG,
                                          FILE_INFORMATION_CLASS);
 static OVL_QUERY_INFO g_QueryInfo;
+typedef NTSTATUS (NTAPI *OVL_QUERY_DIRECTORY)(HANDLE, HANDLE, PVOID, PVOID,
+    PIO_STATUS_BLOCK, PVOID, ULONG, FILE_INFORMATION_CLASS, BOOLEAN, PUNICODE_STRING, BOOLEAN);
+static OVL_QUERY_DIRECTORY g_QueryDirectory;
 typedef NTSTATUS (NTAPI *OVL_NT_CREATE)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES,
                                         PIO_STATUS_BLOCK, PLARGE_INTEGER, ULONG,
                                         ULONG, ULONG, ULONG, PVOID, ULONG);
@@ -484,6 +487,7 @@ static BOOLEAN LoadEaFunctions(void) {
   g_QueryEa = (OVL_QUERY_EA)GetProcAddress(Nt, "NtQueryEaFile");
   g_SetEa = (OVL_SET_EA)GetProcAddress(Nt, "NtSetEaFile");
   g_QueryInfo = (OVL_QUERY_INFO)GetProcAddress(Nt, "NtQueryInformationFile");
+  g_QueryDirectory = (OVL_QUERY_DIRECTORY)GetProcAddress(Nt, "NtQueryDirectoryFile");
   g_NtCreate = (OVL_NT_CREATE)GetProcAddress(Nt, "NtCreateFile");
   return g_QueryEa && g_SetEa && g_QueryInfo && g_NtCreate;
 }
@@ -4547,6 +4551,20 @@ static NTSTATUS EnumLegacyLayer(PCWSTR DirPath, BOOLEAN IsUpper, PBOOLEAN HasMar
   return R;
 }
 
+static VOID GetFileInfoFromFullDir(const FILE_FULL_DIR_INFO *Entry, FSP_FSCTL_FILE_INFO *Info) {
+  memset(Info, 0, sizeof *Info);
+  Info->FileAttributes = Entry->FileAttributes;
+  /* FileFullDirectoryInformation uses EaSize for a reparse tag. */
+  if (Info->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+    Info->ReparseTag = VisibleLinkTag(Entry->EaSize);
+  Info->FileSize = Entry->EndOfFile.QuadPart;
+  Info->AllocationSize = (Info->FileSize + g_AllocUnit - 1) & ~(g_AllocUnit - 1);
+  Info->CreationTime = Entry->CreationTime.QuadPart;
+  Info->LastAccessTime = Entry->LastAccessTime.QuadPart;
+  Info->LastWriteTime = Entry->LastWriteTime.QuadPart;
+  Info->ChangeTime = Entry->ChangeTime.QuadPart;
+}
+
 static NTSTATUS EnumBulkLayer(PCWSTR DirPath, BOOLEAN IsUpper, PBOOLEAN HasMarkers,
                               NAMESET *Set, PVOID *PDirBuf, PNTSTATUS PResult,
                               PBOOLEAN Unsupported) {
@@ -4592,17 +4610,8 @@ static NTSTATUS EnumBulkLayer(PCWSTR DirPath, BOOLEAN IsUpper, PBOOLEAN HasMarke
       WCHAR Name[MAX_PATH];
       memcpy(Name, Entry->FileName, NameBytes);
       Name[NameBytes / sizeof(WCHAR)] = 0;
-      FSP_FSCTL_FILE_INFO Info = {0};
-      Info.FileAttributes = Entry->FileAttributes;
-      /* FileFullDirectoryInformation uses EaSize for a reparse tag. */
-      if (Info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
-        Info.ReparseTag = VisibleLinkTag(Entry->EaSize);
-      Info.FileSize = Entry->EndOfFile.QuadPart;
-      Info.AllocationSize = (Info.FileSize + g_AllocUnit - 1) & ~(g_AllocUnit - 1);
-      Info.CreationTime = Entry->CreationTime.QuadPart;
-      Info.LastAccessTime = Entry->LastAccessTime.QuadPart;
-      Info.LastWriteTime = Entry->LastWriteTime.QuadPart;
-      Info.ChangeTime = Entry->ChangeTime.QuadPart;
+      FSP_FSCTL_FILE_INFO Info;
+      GetFileInfoFromFullDir(Entry, &Info);
       R = FillLayerEntry(DirPath, Name, &Info, IsUpper, HasMarkers, Set, PDirBuf, PResult);
       if (!NT_SUCCESS(R) || !Entry->NextEntryOffset)
         break;
@@ -4698,6 +4707,86 @@ static NTSTATUS OvlReadDirectory(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   return STATUS_SUCCESS;
 }
 
+static NTSTATUS QueryExactLayer(PCWSTR Root, PCWSTR ParentName, PCWSTR FileName,
+                                FSP_FSCTL_DIR_INFO *DirInfo) {
+  PWSTR Parent = StrCat2(Root, ParentName);
+  if (!Parent)
+    return STATUS_NO_MEMORY;
+  SIZE_T Bytes = wcslen(FileName) * sizeof(WCHAR);
+  if (!Bytes || Bytes >= MAX_PATH * sizeof(WCHAR)) {
+    free(Parent);
+    return STATUS_OBJECT_NAME_INVALID;
+  }
+  WCHAR Name[MAX_PATH];
+  FSP_FSCTL_FILE_INFO Info;
+  NTSTATUS R = STATUS_NOT_SUPPORTED;
+  if (g_QueryDirectory) {
+    HANDLE H = OpenUnderlying(Parent, TRUE, FILE_LIST_DIRECTORY | SYNCHRONIZE, FILE_OPEN_REPARSE_POINT);
+    if (H == INVALID_HANDLE_VALUE) {
+      R = W32Err(GetLastError());
+      free(Parent);
+      return R;
+    }
+    UNICODE_STRING Exact = {(USHORT)Bytes, (USHORT)(Bytes + sizeof(WCHAR)), (PWSTR)FileName};
+    FILE_FULL_DIR_INFO *Entry;
+    UINT64 Buffer[(FIELD_OFFSET(FILE_FULL_DIR_INFO, FileName) + MAX_PATH * sizeof(WCHAR) + 7) / 8];
+    Entry = (PVOID)Buffer;
+    IO_STATUS_BLOCK Io = {0};
+    R = g_QueryDirectory(H, NULL, NULL, NULL, &Io, Buffer, sizeof Buffer,
+                          (FILE_INFORMATION_CLASS)2 /* FileFullDirectoryInformation */,
+                          TRUE, &Exact, TRUE);
+    CloseHandle(H);
+    if (NT_SUCCESS(R)) {
+      DWORD Header = FIELD_OFFSET(FILE_FULL_DIR_INFO, FileName);
+      if (Io.Information < Header || !Entry->FileNameLength ||
+          Entry->FileNameLength % sizeof(WCHAR) ||
+          Entry->FileNameLength >= sizeof Name ||
+          Entry->FileNameLength > Io.Information - Header) {
+        free(Parent);
+        return STATUS_IO_DEVICE_ERROR;
+      }
+      Bytes = Entry->FileNameLength;
+      memcpy(Name, Entry->FileName, Bytes);
+      Name[Bytes / sizeof(WCHAR)] = 0;
+      GetFileInfoFromFullDir(Entry, &Info);
+    }
+  }
+  if (R == STATUS_NOT_SUPPORTED || R == STATUS_INVALID_INFO_CLASS ||
+      R == STATUS_INVALID_DEVICE_REQUEST || R == STATUS_INVALID_PARAMETER) {
+    PWSTR Child = StrCat3(Parent, L"\\", FileName);
+    if (!Child) {
+      free(Parent);
+      return STATUS_NO_MEMORY;
+    }
+    WIN32_FIND_DATAW Fd;
+    HANDLE F = FindFirstFileExW(Child, FindExInfoBasic, &Fd, FindExSearchNameMatch, NULL, 0);
+    DWORD Error = F == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    free(Child);
+    if (F != INVALID_HANDLE_VALUE) {
+      FindClose(F);
+      wcscpy_s(Name, ARRAYSIZE(Name), Fd.cFileName);
+      Bytes = wcslen(Name) * sizeof(WCHAR);
+      GetFileInfoFromFindData(&Fd, &Info);
+    }
+    R = W32Err(Error);
+  }
+  if (R == STATUS_NO_SUCH_FILE || R == STATUS_NO_MORE_FILES)
+    R = STATUS_OBJECT_NAME_NOT_FOUND;
+  if (NT_SUCCESS(R)) {
+    memset(DirInfo, 0, FIELD_OFFSET(FSP_FSCTL_DIR_INFO, FileNameBuf));
+    DirInfo->Size = (UINT16)(FIELD_OFFSET(FSP_FSCTL_DIR_INFO, FileNameBuf) + Bytes);
+    DirInfo->FileInfo = Info;
+    if (Info.ReparseTag == OPAQUE_GUID_TAG) {
+      PWSTR Child = StrCat3(Parent, L"\\", Name);
+      ResolveDirectoryGuidTag(Child, &DirInfo->FileInfo);
+      free(Child);
+    }
+    memcpy(DirInfo->FileNameBuf, Name, Bytes);
+  }
+  free(Parent);
+  return R;
+}
+
 /* 通过文件名获取目录项信息 (快速路径) */
 static NTSTATUS OvlGetDirInfoByName(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
                                     PCWSTR FileName,
@@ -4713,67 +4802,20 @@ static NTSTATUS OvlGetDirInfoByName(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     return R;
   if (Link || ReservedMetadataPath(FileName))
     return STATUS_OBJECT_NAME_NOT_FOUND;
+  R = QueryExactLayer(g_UpperRoot, Parent->RelName, FileName, DirInfo);
+  if (R != STATUS_OBJECT_NAME_NOT_FOUND && R != STATUS_OBJECT_PATH_NOT_FOUND)
+    return R;
+
   PWSTR ChildRel = StrCat3(Parent->RelName, L"\\", FileName);
   if (!ChildRel)
     return STATUS_NO_MEMORY;
-
-  WIN32_FIND_DATAW Fd;
-  PWSTR Upper = StrCat2(g_UpperRoot, ChildRel);
-  if (!Upper) {
-    free(ChildRel);
-    return STATUS_NO_MEMORY;
-  }
-  /* The fast path uses the long name and attributes, not the DOS alias. */
-  HANDLE F = FindFirstFileExW(Upper, FindExInfoBasic, &Fd,
-                             FindExSearchNameMatch, NULL, 0);
-  BOOLEAN UpperHit = F != INVALID_HANDLE_VALUE;
-  DWORD Error = UpperHit ? ERROR_SUCCESS : GetLastError();
-  free(Upper);
-
-  if (F == INVALID_HANDLE_VALUE) {
-    /* Only a missing upper entry can fall through to lower. */
-    if (!MissingPath(Error)) {
-      free(ChildRel);
-      return W32Err(Error);
-    }
-    BOOLEAN Hidden;
-    NTSTATUS R = QueryLowerHidden(ChildRel, TRUE, &Hidden);
-    if (!NT_SUCCESS(R) || Hidden) {
-      free(ChildRel);
-      return NT_SUCCESS(R) ? STATUS_OBJECT_NAME_NOT_FOUND : R;
-    }
-
-    PWSTR Lower = StrCat2(g_LowerRoot, ChildRel);
-    if (!Lower) {
-      free(ChildRel);
-      return STATUS_NO_MEMORY;
-    }
-    F = FindFirstFileExW(Lower, FindExInfoBasic, &Fd,
-                         FindExSearchNameMatch, NULL, 0);
-    Error = F == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
-    free(Lower);
-
-    if (F == INVALID_HANDLE_VALUE) {
-      free(ChildRel);
-      /* The merged parent exists even if this layer has no parent directory. */
-      return MissingPath(Error) ? STATUS_OBJECT_NAME_NOT_FOUND : W32Err(Error);
-    }
-  }
-  SIZE_T Len = wcslen(Fd.cFileName);
-  memset(DirInfo, 0, FIELD_OFFSET(FSP_FSCTL_DIR_INFO, FileNameBuf));
-  DirInfo->Size = (UINT16)(FIELD_OFFSET(FSP_FSCTL_DIR_INFO, FileNameBuf) +
-                           Len * sizeof(WCHAR));
-  GetFileInfoFromFindData(&Fd, &DirInfo->FileInfo);
-  if (DirInfo->FileInfo.ReparseTag == OPAQUE_GUID_TAG) {
-    PWSTR Child = StrCat2(UpperHit ? g_UpperRoot : g_LowerRoot, ChildRel);
-    ResolveDirectoryGuidTag(Child, &DirInfo->FileInfo);
-    free(Child);
-  }
+  BOOLEAN Hidden;
+  R = QueryLowerHidden(ChildRel, TRUE, &Hidden);
   free(ChildRel);
-  memcpy(DirInfo->FileNameBuf, Fd.cFileName, Len * sizeof(WCHAR));
-
-  FindClose(F);
-  return STATUS_SUCCESS;
+  if (!NT_SUCCESS(R) || Hidden)
+    return NT_SUCCESS(R) ? STATUS_OBJECT_NAME_NOT_FOUND : R;
+  R = QueryExactLayer(g_LowerRoot, Parent->RelName, FileName, DirInfo);
+  return R == STATUS_OBJECT_PATH_NOT_FOUND ? STATUS_OBJECT_NAME_NOT_FOUND : R;
 }
 
 /* 分发器停止时的回调函数 (触发主线程退出) */

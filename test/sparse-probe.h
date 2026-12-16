@@ -63,6 +63,45 @@ static BOOL SparseProbeLayout(HANDLE Source, HANDLE Upper, BOOL HasExtents) {
                       Bytes > 0 && Bytes < SPARSE_TEST_SIZE : !LowerBytes;
 }
 
+/* Compare the stream inventory independently from handle FileStandardInfo,
+   which WinFsp may normalize to at least EOF. */
+static BOOL SparseProbeStreamAllocation(PCWSTR Path, DWORD Flags, LONGLONG *Allocation) {
+  HANDLE File = CreateFileW(Path, FILE_READ_ATTRIBUTES, OVL_SHARE, NULL,
+                            OPEN_EXISTING, Flags, NULL);
+  if (File == INVALID_HANDLE_VALUE)
+    return FALSE;
+  UINT64 Buffer[128];
+  BOOL Ok = GetFileInformationByHandleEx(File, FileStreamInfo, Buffer, sizeof Buffer);
+  CloseHandle(File);
+  if (!Ok)
+    return FALSE;
+  static const WCHAR Target[] = L":payload:$DATA";
+  for (DWORD Offset = 0; Offset <= sizeof Buffer - sizeof(FILE_STREAM_INFO);) {
+    const FILE_STREAM_INFO *Entry = (const void *)((const BYTE *)Buffer + Offset);
+    if (Entry->StreamNameLength == sizeof Target - sizeof(WCHAR) &&
+        FIELD_OFFSET(FILE_STREAM_INFO, StreamName) + Entry->StreamNameLength <= sizeof Buffer - Offset &&
+        !memcmp(Entry->StreamName, Target, sizeof Target - sizeof(WCHAR))) {
+      *Allocation = Entry->StreamAllocationSize.QuadPart;
+      return Entry->StreamSize.QuadPart == SPARSE_TEST_SIZE && *Allocation >= 0;
+    }
+    if (Entry->NextEntryOffset < FIELD_OFFSET(FILE_STREAM_INFO, StreamName) ||
+        Entry->NextEntryOffset > sizeof Buffer - Offset)
+      break;
+    Offset += Entry->NextEntryOffset;
+  }
+  return FALSE;
+}
+
+static BOOL SparseProbeCompareStreamAllocation(PCWSTR Backing, PCWSTR Mount, DWORD Flags, BOOL Dense) {
+  LONGLONG BackingBytes = -1, MountedBytes = -1;
+  BOOL Ok = SparseProbeStreamAllocation(Backing, Flags, &BackingBytes) &&
+      SparseProbeStreamAllocation(Mount, Flags, &MountedBytes);
+  printf("Sparse ADS stream inventory: native=%lld mounted=%lld EOF=%lld\n",
+         BackingBytes, MountedBytes, SPARSE_TEST_SIZE);
+  return Ok && BackingBytes == MountedBytes &&
+      (Dense ? BackingBytes >= SPARSE_TEST_SIZE : BackingBytes < SPARSE_TEST_SIZE);
+}
+
 static BOOL SparseProbePlainMain(PCWSTR Path, BOOL Seed) {
   HANDLE File = CreateFileW(Path, Seed ? GENERIC_WRITE : GENERIC_READ, OVL_SHARE, NULL,
                             Seed ? CREATE_NEW : OPEN_EXISTING, 0, NULL);
@@ -84,6 +123,7 @@ static int TestSparseCopyOne(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
   PCWSTR UpperLeaf = Directory && !Write ? L"\\sparse-copy-dir-moved" : Leaf;
   DWORD Flags = Directory ? FILE_FLAG_BACKUP_SEMANTICS : 0;
   PWSTR LowerEntry = StrCat2(Lower, Leaf), UpperEntry = StrCat2(Upper, UpperLeaf);
+  PWSTR MountedEntry = Named ? StrCat2(Mounted, UpperLeaf) : NULL;
   PWSTR L = StrCat3(Lower, Leaf, Named ? L":payload" : L"");
   PWSTR U = StrCat3(Upper, UpperLeaf, Named ? L":payload" : L"");
   PWSTR M = StrCat3(Mounted, UpperLeaf, Named ? L":payload" : L"");
@@ -91,7 +131,7 @@ static int TestSparseCopyOne(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
   FILE_END_OF_FILE_INFO End = {0};
   BY_HANDLE_FILE_INFORMATION Attributes;
   int Step = 1;
-  if (!L || !U || !M || !LowerEntry || !UpperEntry ||
+  if (!L || !U || !M || !LowerEntry || !UpperEntry || (Named && !MountedEntry) ||
       (Named && !Directory && Seed && !SparseProbePlainMain(LowerEntry, TRUE)))
     goto Done;
   Source = CreateFileW(L, Seed ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ,
@@ -114,6 +154,8 @@ static int TestSparseCopyOne(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
   if (Source == INVALID_HANDLE_VALUE)
     goto Done;
   if (Write) {
+    if (Named && !SparseProbeCompareStreamAllocation(LowerEntry, MountedEntry, Flags, FALSE))
+      goto Done;
     DWORD UpperAttr = GetFileAttributesW(UpperEntry);
     if (UpperAttr != INVALID_FILE_ATTRIBUTES || !MissingPath(GetLastError()) ||
         (HasExtents && !SparseProbeNativeRanges(Source)))
@@ -134,7 +176,8 @@ static int TestSparseCopyOne(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
       (Named && !Directory && (!SparseProbePlainMain(LowerEntry, FALSE) || !SparseProbePlainMain(UpperEntry, FALSE))) ||
       !SparseProbeContents(Copy, HasExtents, HasExtents) ||
       !SparseProbeContents(Source, HasExtents, FALSE) ||
-      !GetFileInformationByHandle(Copy, &Attributes))
+      !GetFileInformationByHandle(Copy, &Attributes) ||
+      (Named && !SparseProbeCompareStreamAllocation(UpperEntry, MountedEntry, Flags, Dense)))
     goto Done;
   if (Dense) {
     FILE_STANDARD_INFO Info;
@@ -158,6 +201,7 @@ Done:
   free(M);
   free(U);
   free(L);
+  free(MountedEntry);
   free(UpperEntry);
   free(LowerEntry);
   return Step;

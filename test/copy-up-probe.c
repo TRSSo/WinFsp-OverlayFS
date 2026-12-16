@@ -77,7 +77,9 @@ static BOOL WINAPI TestGetFileInformation(HANDLE Handle, LPBY_HANDLE_FILE_INFORM
   return GetFileInformationByHandle(Handle, Info);
 }
 
-static BOOL FailLinkPublication;
+static BOOL FailLinkPublication, SawSafeLinkRecovery;
+
+static BOOL TestLinkRecovery(HANDLE Stage);
 static PCWSTR BlockedMarker, BlockedDelete, ExpectedDeleteMarker;
 static BOOL SawDeleteMarker, KeepStagedMarkers;
 
@@ -100,6 +102,7 @@ static BOOL WINAPI TestSetFileInfo(HANDLE File, FILE_INFO_BY_HANDLE_CLASS Class,
     return FALSE;
   }
   if (Class == FileRenameInfo && FailLinkPublication) {
+    SawSafeLinkRecovery = TestLinkRecovery(File);
     SetLastError(ERROR_SHARING_VIOLATION);
     return FALSE;
   }
@@ -1191,11 +1194,43 @@ static int TestCreateRollback(BOOL Directory) {
   return 0;
 }
 
-static int TestLowerLinkRollback(void) {
-  static WCHAR Old[] = L"\\lower-move-file", New[] = L"\\lower-move-file-dest";
+static BOOL TestLinkRecovery(HANDLE Stage) {
+  FILE_STANDARD_INFO Info;
+  if (!GetFileInformationByHandleEx(Stage, FileStandardInfo, &Info, sizeof Info))
+    return FALSE;
+  PWSTR Abandoned = StrCat2(g_UpperRoot, L"\\" COPY_STAGE_DIR
+      L"\\00000000-0000000000000000-00000000.lnk");
+  if (!Abandoned)
+    return FALSE;
+  BOOL Ok;
+  if (Info.Directory)
+    Ok = CreateDirectoryW(Abandoned, NULL);
+  else {
+    HANDLE H = CreateFileW(Abandoned, GENERIC_WRITE, OVL_SHARE, NULL, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    Ok = H != INVALID_HANDLE_VALUE;
+    if (Ok)
+      CloseHandle(H);
+  }
+  if (Ok) {
+    CleanCopyStages();
+    Ok = GetFileAttributesW(Abandoned) == INVALID_FILE_ATTRIBUTES &&
+        GetLastError() == ERROR_FILE_NOT_FOUND &&
+        GetFileInformationByHandleEx(Stage, FileStandardInfo, &Info, sizeof Info) &&
+        !Info.DeletePending;
+  }
+  free(Abandoned);
+  return Ok;
+}
+
+static int TestLowerLinkRollback(BOOL Directory) {
+  static WCHAR OldFile[] = L"\\lower-move-file", NewFile[] = L"\\lower-move-file-dest";
+  static WCHAR OldDir[] = L"\\lower-move-dir", NewDir[] = L"\\lower-move-dir-dest";
+  PWSTR Old = Directory ? OldDir : OldFile, New = Directory ? NewDir : NewFile;
   PVOID Context = NULL;
   FSP_FSCTL_OPEN_FILE_INFO Info = {0};
-  NTSTATUS R = OvlOpen(NULL, Old, FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE,
+  NTSTATUS R = OvlOpen(NULL, Old, FILE_OPEN_REPARSE_POINT |
+                        (Directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE),
                         DELETE | ProbeAccess, &Context, &Info.FileInfo);
   if (!NT_SUCCESS(R)) {
     fprintf(stderr, "Cannot open lower link for rename probe: 0x%08lX\n", (ULONG)R);
@@ -1207,8 +1242,14 @@ static int TestLowerLinkRollback(void) {
     return 108;
 
   FailLinkPublication = TRUE;
+  SawSafeLinkRecovery = FALSE;
   R = OvlRename(NULL, Desc, Old, New, FALSE);
   FailLinkPublication = FALSE;
+  if (!SawSafeLinkRecovery) {
+    fprintf(stderr, "Startup cleanup did not preserve the active lower %s link stage\n",
+            Directory ? "directory" : "file");
+    return 109;
+  }
   if (R != W32Err(ERROR_SHARING_VIOLATION) || Desc->UpperExists ||
       GetFileAttributesW(Marker) != INVALID_FILE_ATTRIBUTES ||
       GetFileAttributesW(Destination) != INVALID_FILE_ATTRIBUTES) {
@@ -2390,7 +2431,9 @@ int wmain(int argc, wchar_t **argv) {
     } else if (!wcscmp(argv[3], L"copy-source-time")) {
       Result = TestCopySourceTimeError();
     } else if (!wcscmp(argv[3], L"lower-link-rollback")) {
-      Result = TestLowerLinkRollback();
+      Result = TestLowerLinkRollback(FALSE);
+      if (!Result)
+        Result = TestLowerLinkRollback(TRUE);
     } else if (!wcscmp(argv[3], L"append-interleaving")) {
       Result = TestAppendInterleaving(FALSE);
       if (!Result)

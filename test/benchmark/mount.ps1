@@ -14,7 +14,6 @@ $baselineRef = $env:BENCHMARK_BASELINE
 if (!$baselineRef) { $baselineRef = '79d93e62b9f93c66f261cd48c304d425dbc63e76' }
 if ($baselineRef -notmatch '^[0-9a-fA-F]{40}$') { throw 'Benchmark baseline must be a full commit SHA' }
 $null = [IO.Directory]::CreateDirectory($WorkDir)
-$source = Join-Path $WorkDir 'baseline.c'
 $baseline = Join-Path $WorkDir 'baseline.exe'
 $fixture = Join-Path $WorkDir 'fixture'
 $image = Join-Path $WorkDir 'bench.dwarfs'
@@ -64,7 +63,19 @@ function Get-Median([double[]] $Values) {
     ($sorted[$middle - 1] + $sorted[$middle]) / 2.0
 }
 
-Invoke-WebRequest -Uri "https://raw.githubusercontent.com/TRSSo/WinFsp-OverlayFS/$baselineRef/ovlfs.c" -OutFile $source
+$archive = Join-Path $WorkDir 'baseline.zip'
+$checkout = Join-Path $WorkDir 'baseline-src'
+Invoke-WebRequest -Uri "https://github.com/TRSSo/WinFsp-OverlayFS/archive/$baselineRef.zip" -OutFile $archive
+Expand-Archive -LiteralPath $archive -DestinationPath $checkout -Force
+$roots = @(Get-ChildItem -LiteralPath $checkout -Directory)
+if ($roots.Count -ne 1) { throw 'Expected one source directory in benchmark baseline archive' }
+$source = Join-Path $roots[0].FullName 'src/ovlfs.c'
+if (!(Test-Path -LiteralPath $source -PathType Leaf)) {
+    $source = Join-Path $roots[0].FullName 'ovlfs.c'
+}
+if (!(Test-Path -LiteralPath $source -PathType Leaf)) {
+    throw "No OverlayFS source entry point in baseline $baselineRef"
+}
 & cl.exe /nologo /utf-8 /O2 /W3 /I (Join-Path $Sdk 'inc') $source "/Fo:$(Join-Path $WorkDir 'baseline.obj')" /link "/LIBPATH:$(Join-Path $Sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$baseline"
 if ($LASTEXITCODE -ne 0) { throw 'Baseline build failed' }
 & cl.exe /nologo /O2 /W3 (Join-Path $PSScriptRoot 'native/open-read.c') "/Fo:$(Join-Path $WorkDir 'open-read.obj')" "/Fe:$probe"

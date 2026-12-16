@@ -34,11 +34,13 @@
 
 ## 编译方法
 
-请在 **Developer Command Prompt for VS** (VS 开发者命令行) 中执行以下命令：
+请在 **MSVC Developer PowerShell** 中执行：
 
-```cmd
-cl /utf-8 /O2 /W3 /I "%ProgramFiles(x86)%\WinFsp\inc" ovlfs.c /link /LIBPATH:"%ProgramFiles(x86)%\WinFsp\lib" winfsp-x64.lib advapi32.lib
+```powershell
+./scripts/build.ps1
 ```
+
+生产源码位于 `src/`。`src/ovlfs.c` 是唯一编译入口，按目录查找、copy-up、whiteout、文件操作、重解析点等职责引入内部实现片段。各片段不单独编译。
 
 ## 运行与使用
 

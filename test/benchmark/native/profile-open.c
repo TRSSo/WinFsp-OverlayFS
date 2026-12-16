@@ -75,7 +75,7 @@ static NTSTATUS ProfileFsCreate(PWSTR, const FSP_FSCTL_VOLUME_PARAMS *,
 #define GetKernelObjectSecurity ProfileSecurity
 #define CloseHandle ProfileClose
 #define FspFileSystemCreate ProfileFsCreate
-#include "../../../ovlfs.c"
+#include "../../../src/ovlfs.c"
 #undef FspFileSystemCreate
 #undef CloseHandle
 #undef GetKernelObjectSecurity

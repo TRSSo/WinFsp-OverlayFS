@@ -6,7 +6,15 @@
 
 static HANDLE Ready, Resume;
 static LONG Writes;
-static BOOL FailSecondWrite, PauseDirectoryPublish;
+static BOOL FailSecondWrite, PauseDirectoryPublish, PauseDirectoryCreation;
+
+static BOOL PauseDirectoryWorker(void) {
+  SetEvent(Ready);
+  if (WaitForSingleObject(Resume, 15000) == WAIT_OBJECT_0)
+    return TRUE;
+  SetLastError(ERROR_TIMEOUT);
+  return FALSE;
+}
 static PCWSTR ExpectedMoveMarker;
 static BOOL SawMoveMarker;
 static PCWSTR SourceOpenPath, DestinationOpenPath;
@@ -75,13 +83,8 @@ static BOOL SawDeleteMarker, KeepStagedMarkers;
 
 static BOOL WINAPI TestSetFileInfo(HANDLE File, FILE_INFO_BY_HANDLE_CLASS Class,
                                    LPVOID Info, DWORD Size) {
-  if (Class == FileRenameInfo && PauseDirectoryPublish) {
-    SetEvent(Ready);
-    if (WaitForSingleObject(Resume, 15000) != WAIT_OBJECT_0) {
-      SetLastError(ERROR_TIMEOUT);
-      return FALSE;
-    }
-  }
+  if (Class == FileRenameInfo && PauseDirectoryPublish && !PauseDirectoryWorker())
+    return FALSE;
   if (Class == FileRenameInfo && DirectoryCollisionPath &&
       Size >= FIELD_OFFSET(FILE_RENAME_INFO, FileName)) {
     FILE_RENAME_INFO *Rename = Info;
@@ -205,7 +208,7 @@ static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
       return FALSE;
     }
   }
-  if (!Ready || PauseDirectoryPublish)
+  if (!Ready || PauseDirectoryPublish || PauseDirectoryCreation)
     return WriteFile(File, Buffer, Length, Written, Overlapped);
   LONG Number = InterlockedIncrement(&Writes);
   if (FailSecondWrite && Number == 2) {
@@ -255,6 +258,22 @@ static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
 #undef MoveFileExW
 #undef WriteFile
 #undef wmain
+
+static OVL_NT_CREATE RealNtCreate;
+
+static NTSTATUS NTAPI PauseAfterStageCreate(PHANDLE Handle, ACCESS_MASK Access,
+                                           POBJECT_ATTRIBUTES Object, PIO_STATUS_BLOCK Io,
+                                           PLARGE_INTEGER Size, ULONG Attr, ULONG Share,
+                                           ULONG Disp, ULONG Options, PVOID Ea, ULONG EaLength) {
+  NTSTATUS R = RealNtCreate(Handle, Access, Object, Io, Size, Attr, Share,
+                            Disp, Options, Ea, EaLength);
+  if (NT_SUCCESS(R) && Disp == FILE_CREATE && (Options & FILE_DIRECTORY_FILE) &&
+      !PauseDirectoryWorker()) {
+    CloseHandle(*Handle);
+    return W32Err(ERROR_TIMEOUT);
+  }
+  return R;
+}
 
 static int TestRenameRollback(PCWSTR OldLeaf, PCWSTR NewLeaf) {
   PWSTR OldName = StrCat2(L"\\", OldLeaf);
@@ -1581,7 +1600,7 @@ static int TestEaCreate(PCWSTR Path, BOOLEAN Directory) {
   HANDLE H = INVALID_HANDLE_VALUE;
   Entry[8] = ':';
   NTSTATUS R = CreateBackingFile(Normalized, Options, GENERIC_READ | GENERIC_WRITE,
-                              FILE_ATTRIBUTE_NORMAL, NULL, 0, Entry, sizeof Entry, &H);
+                              FILE_ATTRIBUTE_NORMAL, NULL, 0, Entry, sizeof Entry, OVL_SHARE, &H);
   if (NT_SUCCESS(R))
     CloseHandle(H);
   if (R != STATUS_INVALID_EA_NAME || GetFileAttributesW(Normalized) != INVALID_FILE_ATTRIBUTES) {
@@ -1592,7 +1611,7 @@ static int TestEaCreate(PCWSTR Path, BOOLEAN Directory) {
 
   Entry[8] = 'A';
   R = CreateBackingFile(Normalized, Options, GENERIC_READ | GENERIC_WRITE,
-                      FILE_ATTRIBUTE_NORMAL, NULL, Directory ? 0 : 65536, Entry, sizeof Entry, &H);
+                      FILE_ATTRIBUTE_NORMAL, NULL, Directory ? 0 : 65536, Entry, sizeof Entry, OVL_SHARE, &H);
   if (NT_SUCCESS(R))
     CloseHandle(H);
   int Result = NT_SUCCESS(R) ? NativeEaProbe(L"check", Normalized) : 158;
@@ -1628,7 +1647,7 @@ static int TestPreallocatedCreate(PCWSTR Root, BOOL TestLimit) {
     if (TestLimit) {
       NTSTATUS R = CreateBackingFile(Path, FILE_NON_DIRECTORY_FILE, Access,
           I ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_READONLY, NULL,
-          268435456ull + 4096, NULL, 0, &H);
+          268435456ull + 4096, NULL, 0, OVL_SHARE, &H);
       if (NT_SUCCESS(R))
         CloseHandle(H);
       HANDLE Leftover = OpenUnderlying(Path, I == 2, FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0);
@@ -1642,7 +1661,7 @@ static int TestPreallocatedCreate(PCWSTR Root, BOOL TestLimit) {
       }
     }
     NTSTATUS R = CreateBackingFile(Path, FILE_NON_DIRECTORY_FILE, Access, FILE_ATTRIBUTE_NORMAL,
-                                    NULL, 65536, NULL, 0, &H);
+                                    NULL, 65536, NULL, 0, OVL_SHARE, &H);
     FILE_STANDARD_INFO Info = {0};
     if (!NT_SUCCESS(R) ||
         !GetFileInformationByHandleEx(H, FileStandardInfo, &Info, sizeof Info) ||
@@ -2431,12 +2450,17 @@ int wmain(int argc, wchar_t **argv) {
     return 4;
   FailSecondWrite = wcscmp(argv[6], L"error") == 0;
   PauseDirectoryPublish = wcscmp(argv[6], L"directory-pause") == 0;
+  PauseDirectoryCreation = wcscmp(argv[6], L"directory-create") == 0;
+  if (PauseDirectoryCreation) {
+    RealNtCreate = g_NtCreate;
+    g_NtCreate = PauseAfterStageCreate;
+  }
   PWSTR Src = StrCat3(g_LowerRoot, L"\\", argv[3]);
   PWSTR Dst = StrCat3(g_UpperRoot, L"\\", argv[3]);
   if (!Src || !Dst)
     return 5;
   DWORD Attributes = GetFileAttributesW(Src);
-  NTSTATUS Status = PauseDirectoryPublish ? CopyUpperDirectory(Src, Attributes, Dst) :
+  NTSTATUS Status = (PauseDirectoryPublish || PauseDirectoryCreation) ? CopyUpperDirectory(Src, Attributes, Dst) :
       CopyFileRaw(Src, Attributes, Dst);
   free(Src);
   free(Dst);

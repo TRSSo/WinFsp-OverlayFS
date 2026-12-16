@@ -381,19 +381,20 @@ function Test-PausedDirectoryCopy([string] $Mount, [string] $Upper, [string] $Lo
     $resume = [Threading.EventWaitHandle]::new($false, 'ManualReset', $resumeName)
     $worker = $null
     try {
-        $worker = Start-Filesystem $Probe @($Lower, $Upper, $name, $readyName, $resumeName, 'directory-pause')
-        if (!$ready.WaitOne(10000)) { throw "$Label did not reach directory publication" }
+        $pause = if ($Abort) { 'directory-pause' } else { 'directory-create' }
+        $worker = Start-Filesystem $Probe @($Lower, $Upper, $name, $readyName, $resumeName, $pause)
+        if (!$ready.WaitOne(10000)) { throw "$Label did not reach $pause" }
         $staged = @([IO.Directory]::GetDirectories($stage, '*.dir'))
         if ($staged.Count -ne 1 -or
             [IO.Directory]::Exists((Join-Path $Upper $name)) -or
             [IO.Directory]::Exists((Join-Path $Mount $stageName))) {
             throw "$Label exposed a staged directory before publication"
         }
-        & $Probe '--match-eas' $source $staged[0]
-        if ($LASTEXITCODE -ne 0) { throw "$Label did not reach publication with complete directory EAs" }
         Assert-Content $Mount "$name\child.txt" 'lower child'
 
         if ($Abort) {
+            & $Probe '--match-eas' $source $staged[0]
+            if ($LASTEXITCODE -ne 0) { throw "$Label did not reach publication with complete directory EAs" }
             $worker.Kill()
             if (!$worker.WaitForExit(10000) -or ![IO.Directory]::Exists($staged[0]) -or
                 [IO.Directory]::Exists((Join-Path $Upper $name))) {
@@ -404,9 +405,11 @@ function Test-PausedDirectoryCopy([string] $Mount, [string] $Upper, [string] $Lo
             $abandoned = Join-Path $stage '00000000-0000000000000000-00000000.dir'
             $null = [IO.Directory]::CreateDirectory($abandoned)
             & $Probe '--clean-copy-stages' $Upper
-            if ($LASTEXITCODE -ne 0 -or [IO.Directory]::Exists($abandoned) -or
-                ![IO.Directory]::Exists($staged[0]) -or $worker.HasExited) {
-                throw "$Label did not distinguish active directory copy-up from abandoned staging"
+            if ($LASTEXITCODE -ne 0 -or [IO.Directory]::Exists($abandoned)) {
+                throw "$Label startup cleanup did not remove the abandoned sibling"
+            }
+            if (![IO.Directory]::Exists($staged[0]) -or $worker.HasExited) {
+                throw "$Label startup cleanup interrupted a live directory copy-up"
             }
             $null = $resume.Set()
             if (!$worker.WaitForExit(10000) -or $worker.ExitCode -ne 0 -or

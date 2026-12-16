@@ -2583,7 +2583,89 @@ static int SetMountedDacl(PCWSTR Path, PCWSTR Sddl, BOOL ReadOnly, BOOL LowerLin
   return 222;
 }
 
+#define TEST_LAST_WRITE 126227808000000000LL
+#define TEST_FIRST_CHANGE 129067776000000000LL
+#define TEST_FINAL_CHANGE 132223104000000000LL
+
+static BOOL ReadBasic(HANDLE H, FILE_BASIC_INFO *Info) {
+  return GetFileInformationByHandleEx(H, FileBasicInfo, Info, sizeof *Info);
+}
+
+static int TestChangeTime(PCWSTR Mounted, PCWSTR Backing, PCWSTR Native, BOOL CheckOnly) {
+  DWORD Access = FILE_READ_ATTRIBUTES | (CheckOnly ? 0 : FILE_WRITE_ATTRIBUTES);
+  HANDLE B = CreateFileW(Backing, Access, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  HANDLE M = INVALID_HANDLE_VALUE, N = INVALID_HANDLE_VALUE;
+  FILE_BASIC_INFO b, m, n, Set = {0};
+  BOOL Initial = TRUE, Metadata = TRUE;
+  int Result = 235;
+  if (B == INVALID_HANDLE_VALUE)
+    goto done;
+  if (!CheckOnly) {
+    N = CreateFileW(Native, Access, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+    Set.LastWriteTime.QuadPart = TEST_LAST_WRITE;
+    Set.ChangeTime.QuadPart = TEST_FIRST_CHANGE;
+    if (N == INVALID_HANDLE_VALUE ||
+        !SetFileInformationByHandle(N, FileBasicInfo, &Set, sizeof Set) ||
+        !SetFileInformationByHandle(B, FileBasicInfo, &Set, sizeof Set) ||
+        !ReadBasic(N, &n) || n.ChangeTime.QuadPart != TEST_FIRST_CHANGE)
+      goto done;
+  }
+  M = CreateFileW(Mounted, Access, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  if (M == INVALID_HANDLE_VALUE || !ReadBasic(M, &m) || !ReadBasic(B, &b))
+    goto done;
+
+  if (!CheckOnly) {
+    Initial = m.ChangeTime.QuadPart == b.ChangeTime.QuadPart &&
+        b.ChangeTime.QuadPart == TEST_FIRST_CHANGE &&
+        m.LastWriteTime.QuadPart == TEST_LAST_WRITE;
+    printf("ChangeTime initial native=%lld backing=%lld mounted=%lld\n",
+           n.ChangeTime.QuadPart, b.ChangeTime.QuadPart, m.ChangeTime.QuadPart);
+
+    memset(&Set, 0, sizeof Set);
+    Set.FileAttributes = FILE_ATTRIBUTE_HIDDEN;
+    if (!SetFileInformationByHandle(N, FileBasicInfo, &Set, sizeof Set) ||
+        !SetFileInformationByHandle(M, FileBasicInfo, &Set, sizeof Set) ||
+        !ReadBasic(N, &n) || !ReadBasic(M, &m) || !ReadBasic(B, &b))
+      goto done;
+    printf("ChangeTime after attributes native=%lld backing=%lld mounted=%lld\n",
+           n.ChangeTime.QuadPart, b.ChangeTime.QuadPart, m.ChangeTime.QuadPart);
+    Metadata = (n.ChangeTime.QuadPart != TEST_FIRST_CHANGE) ==
+               (b.ChangeTime.QuadPart != TEST_FIRST_CHANGE) &&
+        m.ChangeTime.QuadPart == b.ChangeTime.QuadPart &&
+        m.FileAttributes == n.FileAttributes && m.LastWriteTime.QuadPart == TEST_LAST_WRITE;
+
+    memset(&Set, 0, sizeof Set);
+    Set.ChangeTime.QuadPart = TEST_FINAL_CHANGE;
+    if (!SetFileInformationByHandle(N, FileBasicInfo, &Set, sizeof Set) ||
+        !SetFileInformationByHandle(M, FileBasicInfo, &Set, sizeof Set) ||
+        !ReadBasic(N, &n) || n.ChangeTime.QuadPart != TEST_FINAL_CHANGE ||
+        !ReadBasic(M, &m) || !ReadBasic(B, &b))
+      goto done;
+  }
+  printf("ChangeTime final backing=%lld mounted=%lld last-write=%lld\n",
+         b.ChangeTime.QuadPart, m.ChangeTime.QuadPart, m.LastWriteTime.QuadPart);
+  if (Initial && Metadata &&
+      b.ChangeTime.QuadPart == TEST_FINAL_CHANGE && m.ChangeTime.QuadPart == TEST_FINAL_CHANGE &&
+      b.LastWriteTime.QuadPart == TEST_LAST_WRITE && m.LastWriteTime.QuadPart == TEST_LAST_WRITE)
+    Result = 0;
+
+done:
+  if (Result)
+    fprintf(stderr, "ChangeTime comparison failed: %lu\n", GetLastError());
+  if (M != INVALID_HANDLE_VALUE)
+    CloseHandle(M);
+  if (N != INVALID_HANDLE_VALUE)
+    CloseHandle(N);
+  if (B != INVALID_HANDLE_VALUE)
+    CloseHandle(B);
+  return Result;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 5 && !wcscmp(argv[1], L"--test-change-time"))
+    return TestChangeTime(argv[2], argv[3], argv[4], FALSE);
+  if (argc == 4 && !wcscmp(argv[1], L"--check-change-time"))
+    return TestChangeTime(argv[2], argv[3], NULL, TRUE);
   if (argc == 5 && !wcscmp(argv[1], L"--link-stream"))
     return ProbeLinkStream(argv[2], !wcscmp(argv[3], L"seed"), argv[4]);
   if (argc == 3 && !wcscmp(argv[1], L"--get-dacl"))

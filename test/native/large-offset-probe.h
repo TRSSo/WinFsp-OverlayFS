@@ -105,6 +105,32 @@ static BOOL LargeSparseMappedRead(HANDLE File, BYTE HighByte) {
   return Ok;
 }
 
+static BOOL LargeSparseMappedWrite(PCWSTR Path, HANDLE Copy) {
+  HANDLE File = CreateFileW(Path, GENERIC_READ | GENERIC_WRITE, OVL_SHARE, NULL,
+                            OPEN_EXISTING, 0, NULL);
+  if (File == INVALID_HANDLE_VALUE)
+    return FALSE;
+  HANDLE Section = CreateFileMappingW(File, NULL, PAGE_READWRITE, 0, 0, NULL);
+  SIZE_T Index;
+  PBYTE High = Section ? LargeSparseMapView(Section, FILE_MAP_WRITE, LARGE_SPARSE_HIGH, &Index) : NULL;
+  BOOL Ok = High && High[Index] == 0;
+  if (Ok) {
+    High[Index] = 'M';
+    Ok = FlushViewOfFile(High, Index + 1);
+  }
+  if (High)
+    UnmapViewOfFile(High);
+  if (Section)
+    CloseHandle(Section);
+  Ok = Ok && FlushFileBuffers(File);
+  CloseHandle(File);
+  return Ok && LargeSparseEnd(Copy, LARGE_SPARSE_EOF + 1) &&
+         SparseProbeByte(Copy, LARGE_SPARSE_HIGH, FALSE, 'M') &&
+         SparseProbeByte(Copy, LARGE_SPARSE_LOW, FALSE, 'L') &&
+         SparseProbeByte(Copy, LARGE_SPARSE_EOF, FALSE, 0) &&
+         LargeSparseLayout(Copy, TRUE, LARGE_SPARSE_EOF + 1);
+}
+
 static int TestLargeSparseOffset(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
                                  BOOL Write, BOOL Named) {
   PCWSTR Leaf = Named ? L"\\sparse-high-offset-ads.bin" : L"\\sparse-high-offset.bin";
@@ -165,6 +191,10 @@ static int TestLargeSparseOffset(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
     goto Exit;
   Step = 8;
   if (!Write && (!LargeSparseShrinkRegrow(M, View, Copy) || !LargeSparseContents(Source, 'H') ||
+                 (Named && !SparseProbePlainMain(UpperMain, FALSE))))
+    goto Exit;
+  Step = 9;
+  if (!Write && (!LargeSparseMappedWrite(M, Copy) || !LargeSparseContents(Source, 'H') ||
                  (Named && !SparseProbePlainMain(UpperMain, FALSE))))
     goto Exit;
   Step = 0;

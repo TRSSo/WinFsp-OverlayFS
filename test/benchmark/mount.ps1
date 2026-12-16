@@ -10,6 +10,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '../../scripts/download.ps1')
 # After atomic copy-up and before the three open/lookup optimizations.
 $baselineRef = $env:BENCHMARK_BASELINE
 if (!$baselineRef) { $baselineRef = '79d93e62b9f93c66f261cd48c304d425dbc63e76' }
@@ -68,7 +69,7 @@ function Get-Median([double[]] $Values) {
 
 $archive = Join-Path $WorkDir 'baseline.zip'
 $checkout = Join-Path $WorkDir 'baseline-src'
-Invoke-WebRequest -Uri "https://github.com/TRSSo/WinFsp-OverlayFS/archive/$baselineRef.zip" -OutFile $archive
+Get-VerifiedDownload -Uri "https://github.com/TRSSo/WinFsp-OverlayFS/archive/$baselineRef.zip" -Path $archive
 Expand-Archive -LiteralPath $archive -DestinationPath $checkout -Force
 $roots = @(Get-ChildItem -LiteralPath $checkout -Directory)
 if ($roots.Count -ne 1) { throw 'Expected one source directory in benchmark baseline archive' }

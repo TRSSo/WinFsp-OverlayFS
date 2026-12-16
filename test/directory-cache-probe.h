@@ -1,5 +1,5 @@
 /* Keep the directory node alive while a separately opened child changes. */
-static int TestWarmDirectoryEa(PCWSTR Root, PCWSTR Backing, DWORD Timeout) {
+static int TestWarmDirectoryEa(PCWSTR Root, PCWSTR Backing, DWORD Timeout, BOOL ReleaseParent) {
   static const WCHAR Name[] = L"changed.bin";
   PWSTR Path = StrCat3(Root, L"\\", Name);
   PWSTR NativePath = StrCat3(Backing, L"\\", Name);
@@ -24,9 +24,9 @@ static int TestWarmDirectoryEa(PCWSTR Root, PCWSTR Backing, DWORD Timeout) {
     goto Done;
 
   Step = 3;
-  if (!Timeout) {
-    /* The direct MemFS control uses its default infinite cache timeout.
-       Keep the immediate warm observation, then release the cached node. */
+  if (ReleaseParent) {
+    /* MemFS uses its default infinite cache timeout. A mounted parent
+       can pin the backing directory too. Measure warm, then release it. */
     CloseHandle(Parent);
     Parent = INVALID_HANDLE_VALUE;
   }

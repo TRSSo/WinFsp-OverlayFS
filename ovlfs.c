@@ -5,8 +5,8 @@
  *   - 读: upper 优先, 其次 lower
  *   - 写: 首次以写方式打开时 copy-up 到 upper; 之后所有修改都在 upper
  *   - 删除/改名: lower 层条目用 upper 层中的 "<whiteout目录>\<名字>" 隐藏
- *   - 支持卷内相对符号链接，不转发其他重解析点
- *   - 不实现: SACL、安全审计、EA、命名流、硬链接
+ *   - 支持 EA、命名数据流及选定的重解析点，具体边界见 README
+ *   - 不实现: SACL / 审计规则、硬链接
  *
  * 编译 (VS 开发者命令行):
  *   cl /utf-8 /O2 /W3 /I "%ProgramFiles(x86)%\WinFsp\inc" ovlfs.c /link
@@ -3880,7 +3880,7 @@ static NTSTATUS OvlFlush(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
                          FSP_FSCTL_FILE_INFO *FileInfo) {
   (void)Fs;
   if (!FileContext)
-    return STATUS_SUCCESS; /* 卷刷新: FSD 已刷缓存 */
+    return STATUS_SUCCESS; /* WinFsp 已刷新挂载缓存；不另行刷新整个宿主卷。 */
   OVL_DESC *Desc = FileContext;
   if (!FlushFileBuffers(Desc->Handle))
     return W32Err(GetLastError());

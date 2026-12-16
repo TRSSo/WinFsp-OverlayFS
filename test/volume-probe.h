@@ -92,6 +92,7 @@ static int TestOverlayVolume(PCWSTR Mount, PCWSTR Upper) {
     goto End;
   CloseHandle(Volume);
   Volume = INVALID_HANDLE_VALUE;
+  /* A backing read checks visibility, not durable storage: it may hit cache. */
   Step = 4;
   PWSTR BackingPath = StrCat2(Upper, L"\\volume-flush-probe");
   HANDLE Backing = BackingPath ? CreateFileW(BackingPath, GENERIC_READ, OVL_SHARE, NULL,

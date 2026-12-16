@@ -1393,3 +1393,30 @@ function Test-LegacyCaseRemount($Mount, $Label) {
     Assert-Content $Mount 'legacy-case-write\SOURCE\child.txt' 'lower case child'
     Write-Host "PASS legacy case rename spelling after remount / $Label"
 }
+
+
+function Test-UnicodeMergeNames($Mount, $Lower, $Upper, $Label, $Phase) {
+    $dir = 'unicode-merge'
+    $shadow = 'étage.txt'
+    $hidden = 'ömega.txt'
+    $composed = 'Café.txt'
+    $decomposed = "Cafe$([char]0x0301).txt"
+    if ($Phase -eq 'write') {
+        $writable = Join-Path $Upper $dir
+        $markers = Join-Path $writable "$([char]0xF03A)whiteout$([char]0xF02E)"
+        $null = [IO.Directory]::CreateDirectory($markers)
+        [IO.File]::WriteAllText((Join-Path $writable $shadow), 'upper Unicode')
+        [IO.File]::WriteAllBytes((Join-Path $markers $hidden), [byte[]]::new(0))
+    }
+
+    $entries = @(Get-ChildItem -LiteralPath (Join-Path $Mount $dir) -Force -Name)
+    $ordinal = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $ordinal.UnionWith([string[]]$entries)
+    if ($entries.Count -ne 3 -or !$ordinal.SetEquals([string[]]@($shadow, $composed, $decomposed))) {
+        throw "Unicode directory merge ($Label / $Phase): got $($entries -join ', ')"
+    }
+    Assert-Content $Mount "$dir\Étage.txt" 'upper Unicode'
+    Assert-Content $Lower "$dir\Étage.txt" 'lower Unicode'
+    Assert-Content $Lower "$dir\Ömega.txt" 'hidden lower Unicode'
+    Write-Host "PASS Unicode shadow and whiteout; distinct normalization forms stay distinct / $Label / $Phase"
+}

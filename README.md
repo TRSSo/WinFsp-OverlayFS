@@ -102,3 +102,11 @@ ovlfs.exe -u C:\upper -l C:\dwarfs-lower -m O:
 
 本地在 MSVC Developer PowerShell 中可用 `./scripts/build.ps1 -OutputPath .\ovlfs.exe` 编译；指定 `-ProbePath` 可同时生成测试探针。CI 用 `scripts/windows-ci.ps1` 统一安装、编译并运行矩阵。测试按目录合并、复制、元数据与写穿透、数据流、链接、改名和稀疏文件归类在 `test/overlay/`；POSIX 和官方 WinFsp 套件仍各自独立。
 C 测试源码集中在 `test/native/`，由 `copy-up-probe.c` 统一分发，仍只编译一个测试程序。基准测试的 C 源码放在 `test/benchmark/native/`。
+
+### 性能基准
+
+在 Actions 手动运行 Windows 工作流，打开 `benchmark`。可用 `benchmark_baseline` 指定完整的对照提交 SHA；`perf/windows-*` 分支的 PR 会自动运行，以 PR 的基底提交作对照。
+
+同一台 Windows runner 轮换测量基底、当前版本和直接挂载 DwarFS 三组。读侧覆盖热启动、批量打开小文件、深目录命中和不存在文件、目录枚举、顺序读取。首次写入 copy-up 用独立文件批次，仅比较两个 OverlayFS 版本，不测持久化刷新，不拿只读 DwarFS 作写入对照。
+
+`windows-mount-benchmark` 工件包含每轮耗时和单独的诊断计数。日志报告中位数及范围，诊断计时包含嵌套调用，不能相加。共享 runner 的数据用于同机相对比较，不做固定耗时门槛。

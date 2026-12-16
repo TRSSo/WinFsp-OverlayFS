@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)] [string] $Dwarfs,
     [Parameter(Mandatory)] [string] $MkDwarfs,
     [Parameter(Mandatory)] [string] $Sdk,
+    [Parameter(Mandatory)] [uint16] $FixtureOwner,
     [Parameter(Mandatory)] [string] $WorkDir,
     [Parameter(Mandatory)] [string] $ResultPath
 )
@@ -38,15 +39,17 @@ function Wait-BenchMount($Process, [string] $RootDir) {
     }
 }
 
-function Get-Sample([string] $Workload, [string] $MountPath) {
+function Get-Sample([string] $Workload, [string] $MountPath, [int] $Round = 0) {
     $exe = if ($Workload -eq 'startup') { Join-Path $MountPath 'open-read.exe' } else { $probe }
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    $process = Start-BenchProcess $exe @($Workload) $MountPath -Capture:($Workload -eq 'batch')
+    $arguments = @($Workload)
+    if ($Workload -eq 'copy-up') { $arguments += [string]$Round }
+    $process = Start-BenchProcess $exe $arguments $MountPath -Capture:($Workload -ne 'startup')
     try {
         if (!$process.WaitForExit(45000)) { throw "Benchmark timed out: $Workload on $MountPath" }
         $watch.Stop()
         if ($process.ExitCode -ne 0) { throw "Benchmark failed ($($process.ExitCode)): $Workload on $MountPath" }
-        if ($Workload -eq 'batch') {
+        if ($Workload -ne 'startup') {
             return ([long] $process.StandardOutput.ReadToEnd().Trim()) / 1000.0
         }
         $watch.Elapsed.TotalMilliseconds
@@ -89,10 +92,40 @@ for ($folder = 0; $folder -lt 32; $folder++) {
     for ($offset = 0; $offset -lt 64; $offset++) {
         $index = $folder * 64 + $offset
         $bytes[0] = [byte]($index % 256)
-        [IO.File]::WriteAllBytes((Join-Path $dir ('f{0:D4}.txt' -f $index)), $bytes)
+        $name = 'f{0:D4}.txt' -f $index
+        [IO.File]::WriteAllBytes((Join-Path $dir $name), $bytes)
+        if ($folder -lt 8) {
+            $deepDir = Join-Path $fixture ('deep\a\b\c\d{0:D2}' -f $folder)
+            if ($offset -eq 0) { $null = [IO.Directory]::CreateDirectory($deepDir) }
+            [IO.File]::WriteAllBytes((Join-Path $deepDir $name), $bytes)
+        }
     }
 }
-& $MkDwarfs -i $fixture -o $image '--chmod=a+x'
+# A different lower-only batch for warmup and each measured copy-up sample.
+$bytes[63] = 0
+for ($round = 0; $round -le 5; $round++) {
+    $dir = Join-Path $fixture ('copy\r{0:D2}' -f $round)
+    $null = [IO.Directory]::CreateDirectory($dir)
+    for ($i = 0; $i -lt 64; $i++) {
+        $bytes[0] = [byte]$i
+        [IO.File]::WriteAllBytes((Join-Path $dir ('f{0:D4}.txt' -f $i)), $bytes)
+    }
+}
+# Deterministic, nonzero fixture. Repeat the same payload layout on every arm.
+$block = [byte[]]::new(1MB)
+$random = [Random]::new(42)
+$stream = [IO.File]::Create((Join-Path $fixture 'sequential.bin'))
+try {
+    for ($i = 0; $i -lt 16; $i++) {
+        $random.NextBytes($block)
+        $block[0] = [byte]$i
+        $block[-1] = [byte](255 - $i)
+        $stream.Write($block, 0, $block.Length)
+    }
+} finally {
+    $stream.Dispose()
+}
+& $MkDwarfs -i $fixture -o $image '--chmod=u+wx' "--set-owner=$FixtureOwner" "--set-group=$FixtureOwner"
 if ($LASTEXITCODE -ne 0) { throw 'Benchmark image creation failed' }
 
 $processes = [Collections.Generic.List[Diagnostics.Process]]::new()
@@ -119,16 +152,26 @@ try {
         Wait-BenchMount $child $mounts[$name]
     }
 
-    $order = @($mounts.Keys)
-    Write-Host "BENCH baseline=$baselineRef current=$env:GITHUB_SHA files=2048 startup_reads=32 cache=warm"
-    foreach ($workload in @('batch', 'startup')) {
+    $workloads = [ordered]@{
+        batch      = @{ Rounds = 9;  Units = 2048; Unit = 'files' }
+        startup    = @{ Rounds = 15; Units = 1;    Unit = 'launch' }
+        deep       = @{ Rounds = 5;  Units = 512;  Unit = 'files' }
+        missing    = @{ Rounds = 5;  Units = 512;  Unit = 'lookups' }
+        enumerate  = @{ Rounds = 5;  Units = 2048; Unit = 'entries' }
+        sequential = @{ Rounds = 5;  Units = 16;   Unit = 'MiB' }
+        'copy-up'  = @{ Rounds = 5;  Units = 64;   Unit = 'files' }
+    }
+    Write-Host "BENCH baseline=$baselineRef current=$env:GITHUB_SHA startup_reads=32 read_cache=warm copy_up=fresh-paths-no-flush"
+    foreach ($workload in $workloads.Keys) {
+        $order = if ($workload -eq 'copy-up') { @('baseline', 'current') } else { @($mounts.Keys) }
+        $spec = $workloads[$workload]
         foreach ($arm in $order) { $null = Get-Sample $workload $mounts[$arm] }
-        $rounds = if ($workload -eq 'batch') { 9 } else { 15 }
+        $rounds = $spec.Rounds
         for ($round = 0; $round -lt $rounds; $round++) {
             for ($index = 0; $index -lt $order.Count; $index++) {
                 $arm = $order[($round + $index) % $order.Count]
-                $ms = Get-Sample $workload $mounts[$arm]
-                $samples.Add([pscustomobject]@{ workload = $workload; round = 1 + $round; order = 1 + $index; arm = $arm; milliseconds = $ms })
+                $ms = Get-Sample $workload $mounts[$arm] (1 + $round)
+                $samples.Add([pscustomobject]@{ workload = $workload; round = 1 + $round; order = 1 + $index; arm = $arm; milliseconds = $ms; units = $spec.Units; unit = $spec.Unit })
             }
         }
         foreach ($arm in $order) {
@@ -136,6 +179,20 @@ try {
             $min = ($values | Measure-Object -Minimum).Minimum
             $max = ($values | Measure-Object -Maximum).Maximum
             Write-Host ('BENCH {0} {1} n={2} median_ms={3:F3} min_ms={4:F3} max_ms={5:F3}' -f $workload, $arm, $values.Count, (Get-Median $values), $min, $max)
+        }
+    }
+    # Verify actual upper publication outside the timed sample, and confirm that the lower source is unchanged at the write offset.
+    for ($round = 0; $round -le 5; $round++) {
+        for ($i = 0; $i -lt 64; $i++) {
+            $relative = 'copy\r{0:D2}\f{1:D4}.txt' -f $round, $i
+            foreach ($arm in @('direct', 'baseline', 'current')) {
+                $root = if ($arm -eq 'direct') { $mounts.direct } else { Join-Path $WorkDir "$arm-upper" }
+                $data = [IO.File]::ReadAllBytes((Join-Path $root $relative))
+                $marker = if ($arm -eq 'direct') { 0 } else { 0xA5 }
+                if ($data.Length -ne 128 -or $data[0] -ne $i -or $data[63] -ne 0 -or $data[64] -ne $marker) {
+                    throw "Unexpected copy-up contents: $arm $relative"
+                }
+            }
         }
     }
     $samples | Export-Csv -LiteralPath $ResultPath -NoTypeInformation
@@ -146,38 +203,43 @@ try {
     & cl.exe /nologo /utf-8 /O2 /W3 /I (Join-Path $Sdk 'inc') (Join-Path $PSScriptRoot 'native/profile-open.c') "/Fo:$(Join-Path $WorkDir 'open-profile.obj')" /link "/LIBPATH:$(Join-Path $Sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$profileExe"
     if ($LASTEXITCODE -ne 0) { throw 'Profile build failed' }
 
-    $profileUpper = Join-Path $WorkDir 'profile-upper'
-    $profileMount = Join-Path $WorkDir 'profile-mount'
-    $profilePath = [IO.Path]::ChangeExtension($ResultPath, '.profile.csv')
-    $null = [IO.Directory]::CreateDirectory($profileUpper)
-    $token = [guid]::NewGuid().ToString('N')
-    $commandName = "overlay-profile-command-$token"
-    $ackName = "overlay-profile-ack-$token"
-    $command = [Threading.EventWaitHandle]::new($false, 'AutoReset', $commandName)
-    $ack = [Threading.EventWaitHandle]::new($false, 'AutoReset', $ackName)
-    try {
-        $child = Start-BenchProcess $profileExe @('-l', $mounts.direct, '-u', $profileUpper, '-m', 'profile-mount', $commandName, $ackName, $profilePath) $WorkDir
-        $processes.Add($child)
-        Wait-BenchMount $child $profileMount
-        $null = Get-Sample 'batch' $profileMount
-        $null = $command.Set()
-        if (!$ack.WaitOne(5000)) { throw 'Profile did not start' }
-        $traceSamples = @(1..3 | ForEach-Object { Get-Sample 'batch' $profileMount })
-        $null = $command.Set()
-        if (!$ack.WaitOne(5000)) { throw 'Profile did not finish' }
-        $profile = Import-Csv -LiteralPath $profilePath
-        if ([long]($profile | Where-Object category -eq 'CreateFile.lower').calls -lt 6144) {
-            throw 'Profile did not cover the lower-layer open workload'
+    foreach ($workload in @('batch', 'deep', 'missing')) {
+        $profileUpper = Join-Path $WorkDir "profile-$workload-upper"
+        $profileMount = Join-Path $WorkDir "profile-$workload-mount"
+        $profilePath = [IO.Path]::ChangeExtension($ResultPath, ".profile-$workload.csv")
+        $null = [IO.Directory]::CreateDirectory($profileUpper)
+        $token = [guid]::NewGuid().ToString('N')
+        $commandName = "overlay-profile-command-$token"
+        $ackName = "overlay-profile-ack-$token"
+        $command = [Threading.EventWaitHandle]::new($false, 'AutoReset', $commandName)
+        $ack = [Threading.EventWaitHandle]::new($false, 'AutoReset', $ackName)
+        try {
+            $child = Start-BenchProcess $profileExe @('-l', $mounts.direct, '-u', $profileUpper, '-m', "profile-$workload-mount", $commandName, $ackName, $profilePath) $WorkDir
+            $processes.Add($child)
+            Wait-BenchMount $child $profileMount
+            $null = Get-Sample $workload $profileMount
+            $null = $command.Set()
+            if (!$ack.WaitOne(5000)) { throw 'Profile did not start' }
+            $traceSamples = @(1..3 | ForEach-Object { Get-Sample $workload $profileMount })
+            $null = $command.Set()
+            if (!$ack.WaitOne(5000)) { throw 'Profile did not finish' }
+            $profile = Import-Csv -LiteralPath $profilePath
+            $category = if ($workload -eq 'missing') { 'Callback.security_by_name_inclusive' } else { 'CreateFile.lower' }
+            # A repeated negative lookup can be cached above the user-mode callbacks.
+            $minimum = if ($workload -eq 'missing') { 1 } else { 3 * $workloads[$workload].Units }
+            if ([long]($profile | Where-Object category -eq $category).calls -lt $minimum) {
+                throw "Profile did not cover the expected requests: $workload"
+            }
+            Write-Host ("PROFILE {0} warm batches={1} operations_per_batch={2} diagnostic_median_ms={3:F3}" -f $workload, $traceSamples.Count, $workloads[$workload].Units, (Get-Median $traceSamples))
+            foreach ($row in ($profile | Sort-Object { [long]$_.ticks } -Descending)) {
+                if ([long]$row.calls -eq 0) { continue }
+                $ms = 1000.0 * [long]$row.ticks / [long]$row.frequency
+                Write-Host ("PROFILE {0} calls={1} total_ms={2:F3} mean_us={3:F3}" -f $row.category, $row.calls, $ms, (1000 * $ms / [long]$row.calls))
+            }
+        } finally {
+            $command.Dispose()
+            $ack.Dispose()
         }
-        Write-Host ("PROFILE warm batches={0} opens_per_batch=2048 diagnostic_median_ms={1:F3}" -f $traceSamples.Count, (Get-Median $traceSamples))
-        foreach ($row in ($profile | Sort-Object { [long]$_.ticks } -Descending)) {
-            if ([long]$row.calls -eq 0) { continue }
-            $ms = 1000.0 * [long]$row.ticks / [long]$row.frequency
-            Write-Host ("PROFILE {0} calls={1} total_ms={2:F3} mean_us={3:F3}" -f $row.category, $row.calls, $ms, (1000 * $ms / [long]$row.calls))
-        }
-    } finally {
-        $command.Dispose()
-        $ack.Dispose()
     }
 
 } finally {

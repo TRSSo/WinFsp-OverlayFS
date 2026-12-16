@@ -754,7 +754,8 @@ function Test-LowerLinkMove([string] $Mount, [string] $Lower, [string] $Upper,
     $newDir = Join-Path $Mount 'lower-move-dir-dest'
     if ($Phase -eq 'write') {
         & $Probe $Lower $Upper 'lower-link-rollback'
-        if ($LASTEXITCODE -ne 0) { throw "Lower link rollback failed its checks: $LASTEXITCODE" }
+        if ($LASTEXITCODE -ne 0) { throw "Lower link recovery and rollback failed: $LASTEXITCODE" }
+        Write-Host "PASS startup recovery preserves active file and directory link stages / $Lower"
         Assert-Content $Mount 'lower-move-file' 'recreated'
         Assert-Content $Mount 'lower-move-dir\value.txt' 'recreated'
         [IO.File]::Move($file, $newFile)

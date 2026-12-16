@@ -12,6 +12,17 @@ function Assert-CopyUpUnsupported([string] $Case, [scriptblock] $Operation) {
 }
 
 # Stock WinFsp passthrough provides persistent ACLs, but not ADS or EA.
+function Assert-RestrictedBackingContent([string] $Path, [string] $Expected) {
+    # A mounted writer may still be closing when we open the native backing file.
+    $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+    $reader = [IO.StreamReader]::new([IO.File]::Open($Path, 'Open', 'Read', $share))
+    try {
+        if ($reader.ReadToEnd() -cne $Expected) { throw "Unexpected restricted upper content: $Path" }
+    } finally {
+        $reader.Dispose()
+    }
+}
+
 function Test-RestrictedUpper {
     if ([IO.DriveInfo]::GetDrives().Name -contains 'P:\') { throw 'Test drive P: is already occupied' }
     $fixture = Join-Path $root 'restricted-upper'
@@ -101,7 +112,7 @@ function Test-RestrictedUpper {
             if ($LASTEXITCODE -ne 0) { throw 'Failed copy-up modified the lower directory EA' }
 
             [IO.File]::WriteAllText((Join-Path $mount 'dir-plain\new.txt'), 'upper child')
-            Assert-Content $backing 'dir-plain\new.txt' 'upper child'
+            Assert-RestrictedBackingContent (Join-Path $backing 'dir-plain\new.txt') 'upper child'
             Assert-Content $mount 'dir-plain\child.txt' 'dir-plain'
             if ([IO.File]::Exists((Join-Path $lower 'dir-plain\new.txt'))) {
                 throw 'Creating a child modified the lower directory'
@@ -114,15 +125,7 @@ function Test-RestrictedUpper {
             }
 
             [IO.File]::AppendAllText((Join-Path $mount 'plain'), ' updated')
-            # WinFsp may still be closing its write handle after the mounted append.
-            $shared = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
-            $stream = [IO.File]::Open((Join-Path $backing 'plain'), 'Open', 'Read', $shared)
-            $reader = [IO.StreamReader]::new($stream)
-            try {
-                if ($reader.ReadToEnd() -cne 'plain updated') { throw 'Plain append did not reach the upper' }
-            } finally {
-                $reader.Dispose()
-            }
+            Assert-RestrictedBackingContent (Join-Path $backing 'plain') 'plain updated'
             Assert-Content $lower 'plain' 'plain'
             foreach ($name in @('hide-a', 'hide-b')) {
                 [IO.File]::Delete((Join-Path $mount $name))

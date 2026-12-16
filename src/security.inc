@@ -42,8 +42,7 @@ static VOID FreeStreamView(STREAM_VIEW *View) {
   free(View->Lower);
 }
 
-static NTSTATUS LookupStreamBase(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PCWSTR Suffix,
-                                  STREAM_VIEW *View) {
+static NTSTATUS LookupStreamBase(PCWSTR Name, PCWSTR Suffix, STREAM_VIEW *View) {
   if (!g_UpperHasStreams)
     return STATUS_NOT_SUPPORTED;
   PCWSTR Type = wcschr(Suffix + 1, L':');
@@ -61,7 +60,8 @@ static NTSTATUS LookupStreamBase(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PCWSTR Suffix
   View->Rel[Count] = L'\0';
   if (!Count || (Count == 1 && Name[0] == L'\\') || ReservedMetadataPath(View->Rel))
     return STATUS_OBJECT_NAME_NOT_FOUND;
-  NTSTATUS R = CheckLinkParents(Fs, View->Rel, NULL);
+  SIZE_T Checked;
+  NTSTATUS R = CheckLinkParents(View->Rel, NULL, &Checked);
   if (R != STATUS_SUCCESS)
     return R == STATUS_REPARSE ? STATUS_OBJECT_NAME_NOT_FOUND : R;
 
@@ -75,7 +75,7 @@ static NTSTATUS LookupStreamBase(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PCWSTR Suffix
   View->IsUpper = Attr != INVALID_FILE_ATTRIBUTES;
   if (!View->IsUpper) {
     BOOLEAN Hidden;
-    R = QueryLowerHidden(View->Rel, TRUE, &Hidden);
+    R = QueryLowerHiddenFrom(View->Rel, TRUE, Checked, &Hidden);
     if (!NT_SUCCESS(R) || Hidden)
       return Hidden ? STATUS_OBJECT_NAME_NOT_FOUND : R;
     View->Lower = StrCat2(g_LowerRoot, View->Rel);
@@ -95,10 +95,11 @@ static NTSTATUS LookupStreamBase(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PCWSTR Suffix
 static NTSTATUS OvlGetSecurityByName(FSP_FILE_SYSTEM *Fs, PCWSTR Name,
                                      PUINT32 Attributes, PSECURITY_DESCRIPTOR Sd,
                                      SIZE_T *Size) {
+  (void)Fs;
   PCWSTR Stream = StreamSuffix(Name);
   if (Stream) {
     STREAM_VIEW View = {0};
-    NTSTATUS R = LookupStreamBase(Fs, Name, Stream, &View);
+    NTSTATUS R = LookupStreamBase(Name, Stream, &View);
     if (NT_SUCCESS(R)) {
       if (!View.IsUpper && !g_LowerHasStreams)
         R = STATUS_OBJECT_NAME_NOT_FOUND;
@@ -114,7 +115,8 @@ static NTSTATUS OvlGetSecurityByName(FSP_FILE_SYSTEM *Fs, PCWSTR Name,
   }
   if (ReservedMetadataPath(Name))
     return STATUS_OBJECT_NAME_NOT_FOUND;
-  NTSTATUS Prefix = CheckLinkParents(Fs, Name, Attributes);
+  SIZE_T Checked;
+  NTSTATUS Prefix = CheckLinkParents(Name, Attributes, &Checked);
   if (Prefix != STATUS_SUCCESS)
     return Prefix;
   PWSTR Upper = StrCat2(g_UpperRoot, Name);
@@ -125,7 +127,7 @@ static NTSTATUS OvlGetSecurityByName(FSP_FILE_SYSTEM *Fs, PCWSTR Name,
     goto Done;
 
   BOOLEAN Hidden;
-  NTSTATUS Visibility = QueryLowerHidden(Name, TRUE, &Hidden);
+  NTSTATUS Visibility = QueryLowerHiddenFrom(Name, TRUE, Checked, &Hidden);
   if (!NT_SUCCESS(Visibility))
     R = Visibility;
   if (!NT_SUCCESS(Visibility) || Hidden)

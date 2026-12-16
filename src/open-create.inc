@@ -71,12 +71,12 @@ static NTSTATUS CreateBackingFile(PCWSTR Path, UINT32 Options, UINT32 Access,
   return R;
 }
 
-static NTSTATUS OpenNamedStream(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PCWSTR Suffix,
+static NTSTATUS OpenNamedStream(PCWSTR Name, PCWSTR Suffix,
                                  UINT32 Options, UINT32 Access, BOOLEAN Create,
                                  BOOLEAN Write, UINT64 Allocation,
                                  PVOID *Context, FSP_FSCTL_FILE_INFO *Info) {
   STREAM_VIEW View = {0};
-  NTSTATUS R = LookupStreamBase(Fs, Name, Suffix, &View);
+  NTSTATUS R = LookupStreamBase(Name, Suffix, &View);
   HANDLE H = INVALID_HANDLE_VALUE;
   PWSTR Upper = NULL, Lower = NULL;
   if (!NT_SUCCESS(R))
@@ -189,12 +189,13 @@ static NTSTATUS OvlCreateCore(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
                           PSECURITY_DESCRIPTOR SecurityDescriptor,
                           UINT64 AllocationSize, PVOID Ea, ULONG EaLength,
                           PVOID *PFileContext, FSP_FSCTL_FILE_INFO *FileInfo) {
+  (void)Fs;
   if (EaLength && !g_UpperHasEas)
     return STATUS_EAS_NOT_SUPPORTED;
   PCWSTR Stream = StreamSuffix(FileName);
   if (Stream)
     return EaLength ? STATUS_EAS_NOT_SUPPORTED :
-        OpenNamedStream(Fs, FileName, Stream, CreateOptions, GrantedAccess,
+        OpenNamedStream(FileName, Stream, CreateOptions, GrantedAccess,
                         TRUE, TRUE, AllocationSize, PFileContext, FileInfo);
   if (ReservedMetadataPath(FileName))
     return STATUS_ACCESS_DENIED;
@@ -291,7 +292,7 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName, UINT32 Options,
                           UINT32 Access, UINT32 Attr, PSECURITY_DESCRIPTOR Sd,
                           UINT64 Allocation, PVOID *Context,
                           FSP_FSCTL_FILE_INFO *Info) {
-  return OvlCreateCore(Fs, FileName, Options, Access, Attr, Sd, Allocation, NULL, 0, Context, Info);
+  return OvlCreateCore(Fs, Options, Access, Attr, Sd, Allocation, NULL, 0, Context, Info);
 }
 
 /* Preserve FILE_NO_EA_KNOWLEDGE for existing objects, before copy-up. */
@@ -334,19 +335,21 @@ static NTSTATUS CheckEaKnowledge(PCWSTR Path, BOOLEAN IsDir) {
 static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
                         UINT32 CreateOptions, UINT32 GrantedAccess,
                         PVOID *PFileContext, FSP_FSCTL_FILE_INFO *FileInfo) {
+  (void)Fs;
   BOOLEAN Writable =
       (GrantedAccess & (FILE_WRITE_DATA | FILE_APPEND_DATA |
                         FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | WRITE_DAC | WRITE_OWNER)) != 0;
   PCWSTR Stream = StreamSuffix(FileName);
   if (Stream)
-    return OpenNamedStream(Fs, FileName, Stream, CreateOptions, GrantedAccess,
+    return OpenNamedStream(FileName, Stream, CreateOptions, GrantedAccess,
                            FALSE, Writable || (GrantedAccess & DELETE), 0,
                            PFileContext, FileInfo);
   if (ReservedMetadataPath(FileName))
     return STATUS_OBJECT_NAME_NOT_FOUND;
   /* A path with an unresolved intermediate link must go back through
      WinFsp/Windows, never through a backing open on this process's token. */
-  NTSTATUS Prefix = CheckLinkParents(Fs, FileName, NULL);
+  SIZE_T Checked;
+  NTSTATUS Prefix = CheckLinkParents(FileName, NULL, &Checked);
   if (Prefix != STATUS_SUCCESS)
     return Prefix == STATUS_REPARSE ? STATUS_REPARSE_POINT_NOT_RESOLVED : Prefix;
   PWSTR Upper = StrCat2(g_UpperRoot, FileName);
@@ -366,7 +369,7 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   DWORD LowerAttr = INVALID_FILE_ATTRIBUTES;
   BOOLEAN Copied = FALSE;
   BOOLEAN Hidden;
-  NTSTATUS R = QueryLowerHidden(FileName, TRUE, &Hidden);
+  NTSTATUS R = QueryLowerHiddenFrom(FileName, TRUE, Checked, &Hidden);
   if (!NT_SUCCESS(R)) {
     if (UpperExists)
       CloseHandle(h);

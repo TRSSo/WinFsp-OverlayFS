@@ -313,11 +313,8 @@ static NTSTATUS GetVisibleLink(HANDLE Handle, PCWSTR Name, BOOLEAN Async,
 }
 
 /* Query a single component after its ancestors have been checked. */
-static NTSTATUS GetRelativeLinkByName(FSP_FILE_SYSTEM *Fs, PVOID Context,
-                                      PWSTR Name, BOOLEAN IsDirectory,
-                                      PVOID Buffer, SIZE_T *Size) {
-  (void)Fs;
-  (void)Context;
+static NTSTATUS QueryLinkByName(PWSTR Name, BOOLEAN IsDirectory,
+                                 PVOID Buffer, SIZE_T *Size, PSIZE_T Checked) {
   if (!*Name || (Name[0] == L'\\' && !Name[1]))
     return STATUS_NOT_A_REPARSE_POINT;
   if (ReservedMetadataPath(Name))
@@ -331,9 +328,11 @@ static NTSTATUS GetRelativeLinkByName(FSP_FILE_SYSTEM *Fs, PVOID Context,
     DWORD UpperError = Error;
     free(Path);
     BOOLEAN Hidden;
-    NTSTATUS R = QueryLowerHidden(Name, TRUE, &Hidden);
+    NTSTATUS R = QueryLowerHiddenFrom(Name, TRUE, Checked ? *Checked : 0, &Hidden);
     if (!NT_SUCCESS(R) || Hidden)
       return Hidden ? STATUS_OBJECT_NAME_NOT_FOUND : R;
+    if (Checked)
+      *Checked = wcslen(Name);
     Path = StrCat2(g_LowerRoot, Name);
     if (!Path)
       return STATUS_NO_MEMORY;
@@ -368,6 +367,14 @@ static NTSTATUS GetRelativeLinkByName(FSP_FILE_SYSTEM *Fs, PVOID Context,
   return R;
 }
 
+static NTSTATUS GetRelativeLinkByName(FSP_FILE_SYSTEM *Fs, PVOID Context,
+                                      PWSTR Name, BOOLEAN IsDirectory,
+                                      PVOID Buffer, SIZE_T *Size) {
+  (void)Fs;
+  (void)Context;
+  return QueryLinkByName(Name, IsDirectory, Buffer, Size, NULL);
+}
+
 static NTSTATUS OvlResolveReparsePoints(FSP_FILE_SYSTEM *Fs, PWSTR Name,
                                         UINT32 Index, BOOLEAN ResolveLast,
                                         PIO_STATUS_BLOCK IoStatus, PVOID Buffer, SIZE_T *Size) {
@@ -377,7 +384,8 @@ static NTSTATUS OvlResolveReparsePoints(FSP_FILE_SYSTEM *Fs, PWSTR Name,
 
 /* WinFsp checks the final component from its own attributes. Check any
    interior components before letting a backing open follow them. */
-static NTSTATUS CheckLinkParents(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PUINT32 Index) {
+static NTSTATUS CheckLinkParents(PCWSTR Name, PUINT32 Index, PSIZE_T Checked) {
+  *Checked = 0;
   PCWSTR First = *Name ? wcschr(Name + 1, L'\\') : NULL;
   if (!First)
     return STATUS_SUCCESS;
@@ -389,7 +397,7 @@ static NTSTATUS CheckLinkParents(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PUINT32 Index
   for (PWSTR End = Copy + (First - Name); End && End[1];
        Part = End + 1, End = wcschr(Part, L'\\')) {
     *End = 0;
-    R = GetRelativeLinkByName(Fs, NULL, Copy, TRUE, NULL, NULL);
+    R = QueryLinkByName(Copy, TRUE, NULL, NULL, Checked);
     *End = L'\\';
     if (R == STATUS_NOT_A_REPARSE_POINT) {
       R = STATUS_SUCCESS;

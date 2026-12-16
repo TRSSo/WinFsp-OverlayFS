@@ -4557,6 +4557,9 @@ static VOID GetFileInfoFromFullDir(const FILE_FULL_DIR_INFO *Entry, FSP_FSCTL_FI
   /* FileFullDirectoryInformation uses EaSize for a reparse tag. */
   if (Info->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
     Info->ReparseTag = VisibleLinkTag(Entry->EaSize);
+  else if (Entry->EaSize > sizeof(ULONG))
+    /* WinFsp adds the native EA-list header on output. */
+    Info->EaSize = Entry->EaSize - sizeof(ULONG);
   Info->FileSize = Entry->EndOfFile.QuadPart;
   Info->AllocationSize = Entry->AllocationSize.QuadPart >= 0
       ? (UINT64)Entry->AllocationSize.QuadPart

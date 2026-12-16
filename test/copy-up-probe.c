@@ -2893,6 +2893,17 @@ static BOOL ReadDirectoryEaPair(PCWSTR Root, PCWSTR Name, DWORD Size[2]) {
   return Bulk && Exact;
 }
 
+static BOOL ReadEaSizeFromHandle(PCWSTR Path, DWORD *Size) {
+  HANDLE H = CreateFileW(Path, FILE_READ_EA | SYNCHRONIZE, OVL_SHARE, NULL, OPEN_EXISTING,
+                         FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (H == INVALID_HANDLE_VALUE)
+    return FALSE;
+  IO_STATUS_BLOCK Io = {0};
+  NTSTATUS R = g_QueryInfo(H, &Io, Size, sizeof *Size, (FILE_INFORMATION_CLASS)7);
+  CloseHandle(H);
+  return NT_SUCCESS(R);
+}
+
 static BOOL SetDirectoryProbeEa(PCWSTR Path) {
   BYTE Entry[] = {0,0,0,0, 0,6,1,0, 'S','I','Z','E','U','P',0, 42};
   HANDLE H = CreateFileW(Path, FILE_WRITE_EA | SYNCHRONIZE, OVL_SHARE, NULL, OPEN_EXISTING,
@@ -2917,6 +2928,7 @@ static int TestLowerDirectoryEaSizes(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
     PWSTR UpperPath = StrCat3(Upper, L"\\", Name);
     PWSTR MountedPath = StrCat3(Mounted, L"\\", Name);
     DWORD LowerSize[2] = {0}, Before[2] = {0}, UpperSize[2] = {0}, After[2] = {0}, Original[2] = {0};
+    DWORD CurrentSize = 0;
     BOOL Ok = UpperPath && MountedPath && ReadDirectoryEaPair(Lower, Name, LowerSize);
     if (Ok && FirstMount) {
       BOOL Listed = ReadDirectoryEaPair(Mounted, Name, Before);
@@ -2930,12 +2942,17 @@ static int TestLowerDirectoryEaSizes(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
              Name, LowerSize[0], LowerSize[1], Before[0], Before[1]);
       Ok = Ok && SetDirectoryProbeEa(MountedPath);
     }
-    Ok = Ok && ReadDirectoryEaPair(Upper, Name, UpperSize) && UpperSize[0] && UpperSize[1] &&
-        (!FirstMount || memcmp(UpperSize, Before, sizeof Before)) &&
-        ReadDirectoryEaPair(Mounted, Name, After) && !memcmp(UpperSize, After, sizeof After) &&
+    /* NTFS bulk enumeration can report the pre-edit size for a just
+       copied directory. Use a fresh backing handle as the reference, and
+       independently require both mounted query paths to be current. */
+    Ok = Ok && ReadEaSizeFromHandle(UpperPath, &CurrentSize) && CurrentSize &&
+        ReadDirectoryEaPair(Upper, Name, UpperSize) && UpperSize[1] == CurrentSize &&
+        (!FirstMount || CurrentSize != Before[1]) &&
+        ReadDirectoryEaPair(Mounted, Name, After) &&
+        After[0] == CurrentSize && After[1] == CurrentSize &&
         ReadDirectoryEaPair(Lower, Name, Original) && !memcmp(LowerSize, Original, sizeof Original);
-    printf("Copied directory EA %ls: upper=%lu/%lu mounted=%lu/%lu lower=%lu/%lu\n",
-           Name, UpperSize[0], UpperSize[1], After[0], After[1], Original[0], Original[1]);
+    printf("Copied directory EA %ls: upper handle=%lu bulk/exact=%lu/%lu mounted=%lu/%lu lower=%lu/%lu\n",
+           Name, CurrentSize, UpperSize[0], UpperSize[1], After[0], After[1], Original[0], Original[1]);
     Good = Good && Ok;
     free(MountedPath);
     free(UpperPath);

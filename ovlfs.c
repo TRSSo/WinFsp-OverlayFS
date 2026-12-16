@@ -1515,49 +1515,61 @@ static NTSTATUS CopySparseBytes(HANDLE Src, HANDLE Dst, PVOID Buffer) {
   FILE_ALLOCATED_RANGE_BUFFER Ranges[64];
   LONGLONG Cursor = 0;
   BOOL Sparse = FALSE;
+  LONGLONG Window = Size.QuadPart;
   do {
+    LONGLONG Remaining = Size.QuadPart - Cursor;
+    LONGLONG Span = Window < Remaining ? Window : Remaining;
+    const LONGLONG End = Cursor + Span;
     FILE_ALLOCATED_RANGE_BUFFER Query;
     Query.FileOffset.QuadPart = Cursor;
-    Query.Length.QuadPart = Size.QuadPart - Cursor;
+    Query.Length.QuadPart = Span;
     DWORD Bytes = 0;
-    DWORD Error = ERROR_SUCCESS;
-    if (Query.Length.QuadPart &&
-        !DeviceIoControl(Src, FSCTL_QUERY_ALLOCATED_RANGES, &Query, sizeof Query,
-                         Ranges, sizeof Ranges, &Bytes, NULL))
-      Error = GetLastError();
-    if (Error != ERROR_SUCCESS && Error != ERROR_MORE_DATA)
+    if (Span && !DeviceIoControl(Src, FSCTL_QUERY_ALLOCATED_RANGES, &Query, sizeof Query,
+                                 Ranges, sizeof Ranges, &Bytes, NULL)) {
+      DWORD Error = GetLastError();
+      /* Retry with a smaller query instead of depending on partial ranges
+         or byte counts returned by a failed DeviceIoControl call. */
+      if (Error == ERROR_MORE_DATA && Span > 1) {
+        Window = Span / 2;
+        continue;
+      }
       return !Sparse && SparseControlUnsupported(Error) ?
              CopyStreamBytes(Src, Dst, Buffer) : W32Err(Error);
-    if (Bytes > sizeof Ranges || Bytes % sizeof Ranges ||
-        (Error == ERROR_MORE_DATA && !Bytes))
+    }
+    if (Bytes > sizeof Ranges || Bytes % sizeof Ranges)
       return STATUS_UNEXPECTED_IO_ERROR;
 
     if (!Sparse) {
       DWORD Ignored;
       if (!DeviceIoControl(Dst, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &Ignored, NULL)) {
-        DWORD SetError = GetLastError();
-        return SparseControlUnsupported(SetError) ?
-               CopyStreamBytes(Src, Dst, Buffer) : W32Err(SetError);
+        DWORD Error = GetLastError();
+        return SparseControlUnsupported(Error) ?
+               CopyStreamBytes(Src, Dst, Buffer) : W32Err(Error);
       }
       Sparse = TRUE;
     }
+    LONGLONG CopiedUntil = Cursor;
     for (DWORD I = 0; I < Bytes / sizeof Ranges[0]; ++I) {
-      LARGE_INTEGER Start = Ranges[I].FileOffset;
+      LONGLONG Offset = Ranges[I].FileOffset.QuadPart;
       LONGLONG Length = Ranges[I].Length.QuadPart;
-      if (Start.QuadPart < Cursor || Start.QuadPart >= Size.QuadPart || Length <= 0)
+      if (Offset < 0 || Length <= 0)
         return STATUS_UNEXPECTED_IO_ERROR;
-      if (Length > Size.QuadPart - Start.QuadPart)
-        Length = Size.QuadPart - Start.QuadPart;
+      if (Offset >= End)
+        break;
+      LONGLONG Limit = Length < End - Offset ? Offset + Length : End;
+      LARGE_INTEGER Start;
+      Start.QuadPart = Offset < CopiedUntil ? CopiedUntil : Offset;
+      if (Limit <= Start.QuadPart)
+        continue;
       if (!SetFilePointerEx(Src, Start, NULL, FILE_BEGIN) ||
           !SetFilePointerEx(Dst, Start, NULL, FILE_BEGIN))
         return W32Err(GetLastError());
-      NTSTATUS R = CopyBytes(Src, Dst, Buffer, Length);
+      NTSTATUS R = CopyBytes(Src, Dst, Buffer, Limit - Start.QuadPart);
       if (!NT_SUCCESS(R))
         return R;
-      Cursor = Start.QuadPart + Length;
+      CopiedUntil = Limit;
     }
-    if (Error != ERROR_MORE_DATA)
-      break;
+    Cursor = End;
   } while (Cursor < Size.QuadPart);
 
   FILE_END_OF_FILE_INFO Eof = {Size};

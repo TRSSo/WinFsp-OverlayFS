@@ -14,6 +14,15 @@ static BOOL SparseProbeByte(HANDLE File, LONGLONG Offset, BOOL Write, BYTE Value
       Count == 1;
 }
 
+static void SparseProbeNativeRanges(HANDLE File) {
+  FILE_ALLOCATED_RANGE_BUFFER Query = {0}, Ranges[64];
+  Query.Length.QuadPart = SPARSE_TEST_SIZE;
+  DWORD Bytes = 0;
+  BOOL Ok = DeviceIoControl(File, FSCTL_QUERY_ALLOCATED_RANGES, &Query, sizeof Query,
+                             Ranges, sizeof Ranges, &Bytes, NULL);
+  printf("Native sparse range probe: error=%lu bytes=%lu\n", Ok ? 0 : GetLastError(), Bytes);
+}
+
 static BOOL SparseProbeContents(HANDLE File, BOOL HasExtents, BOOL Modified) {
   LARGE_INTEGER Size;
   if (!GetFileSizeEx(File, &Size) || Size.QuadPart != SPARSE_TEST_SIZE ||
@@ -61,6 +70,7 @@ static int TestSparseCopyOne(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
       goto Done;
   }
 
+  if (Seed && HasExtents) SparseProbeNativeRanges(Source);
   Step = 2;
   Writer = CreateFileW(M, Seed ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ,
                        OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);

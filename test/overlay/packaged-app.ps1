@@ -17,6 +17,7 @@ function New-PackagedAppFixture([string] $Seed, [string] $BuildDir) {
     }
     [IO.File]::WriteAllText((Join-Path $assets.FullName 'message.txt'), 'dwarfs asset')
     [IO.File]::WriteAllText((Join-Path $folder 'settings.ini'), 'factory')
+    [IO.File]::WriteAllText((Join-Path $folder 'settings-atomic.ini'), 'factory')
 }
 
 function Test-PackagedAppFixture([string] $Mount, [string] $Lower, [string] $Upper,
@@ -40,10 +41,15 @@ function Test-PackagedAppFixture([string] $Mount, [string] $Lower, [string] $Upp
     }
     if ($upperValue) {
         Assert-Content $upperFolder 'settings.ini' $upperValue
+        Assert-Content $upperFolder 'settings-atomic.ini' $upperValue
+        if ([IO.File]::Exists((Join-Path $upperFolder 'settings-atomic.tmp'))) {
+            throw 'Atomic save left a temporary file in the upper'
+        }
     } elseif ([IO.Directory]::Exists($upperFolder)) {
         throw 'Reading the factory app unexpectedly created an upper directory'
     }
     Assert-Content (Join-Path $Lower 'packaged-app') 'settings.ini' 'factory'
+    Assert-Content (Join-Path $Lower 'packaged-app') 'settings-atomic.ini' 'factory'
     Write-Host "PASS packaged application DLL, resource and configuration / $Label / $Phase"
 }
 

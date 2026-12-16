@@ -4558,7 +4558,9 @@ static VOID GetFileInfoFromFullDir(const FILE_FULL_DIR_INFO *Entry, FSP_FSCTL_FI
   if (Info->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
     Info->ReparseTag = VisibleLinkTag(Entry->EaSize);
   Info->FileSize = Entry->EndOfFile.QuadPart;
-  Info->AllocationSize = (Info->FileSize + g_AllocUnit - 1) & ~(g_AllocUnit - 1);
+  Info->AllocationSize = Entry->AllocationSize.QuadPart >= 0
+      ? (UINT64)Entry->AllocationSize.QuadPart
+      : (Info->FileSize + g_AllocUnit - 1) & ~(g_AllocUnit - 1);
   Info->CreationTime = Entry->CreationTime.QuadPart;
   Info->LastAccessTime = Entry->LastAccessTime.QuadPart;
   Info->LastWriteTime = Entry->LastWriteTime.QuadPart;

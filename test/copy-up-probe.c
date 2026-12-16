@@ -1783,7 +1783,9 @@ static int TestEaCreate(PCWSTR Path, BOOLEAN Directory) {
   return Result;
 }
 
-static int TestPreallocatedCreate(PCWSTR Root, BOOL TestLimit) {
+static BOOL TestDirectoryAllocation(PCWSTR Mounted, PCWSTR Upper, LONGLONG Expected);
+
+static int TestPreallocatedCreate(PCWSTR Root, BOOL TestLimit, PCWSTR Upper) {
   if (!LoadEaFunctions())
     return 156;
   PWSTR Base = NormalizeRootDir(Root);
@@ -1832,8 +1834,11 @@ static int TestPreallocatedCreate(PCWSTR Root, BOOL TestLimit) {
               I, (ULONG)R, Info.EndOfFile.QuadPart, Info.AllocationSize.QuadPart, GetLastError());
       return 158;
     }
+    BOOL Listed = I || TestDirectoryAllocation(Root, Upper, Info.AllocationSize.QuadPart);
     CloseHandle(H);
     free(Path);
+    if (!Listed)
+      return 159;
   }
   free(Directory);
   free(Host);
@@ -2699,7 +2704,7 @@ done:
   return Result;
 }
 
-static BOOL DirectoryChangeTime(PCWSTR Path, PCWSTR Name, PLONGLONG Time) {
+static BOOL DirectoryRecord(PCWSTR Path, PCWSTR Name, PLONGLONG Time, PLONGLONG Allocation) {
   HANDLE H = CreateFileW(Path, FILE_LIST_DIRECTORY, OVL_SHARE, NULL, OPEN_EXISTING,
                           FILE_FLAG_BACKUP_SEMANTICS, NULL);
   if (H == INVALID_HANDLE_VALUE)
@@ -2713,7 +2718,10 @@ static BOOL DirectoryChangeTime(PCWSTR Path, PCWSTR Name, PLONGLONG Time) {
     FILE_FULL_DIR_INFO *Entry = (PVOID)Buffer;
     for (;;) {
       if (Entry->FileNameLength == NameBytes && !memcmp(Entry->FileName, Name, NameBytes)) {
-        *Time = Entry->ChangeTime.QuadPart;
+        if (Time)
+          *Time = Entry->ChangeTime.QuadPart;
+        if (Allocation)
+          *Allocation = Entry->AllocationSize.QuadPart;
         Found = TRUE;
         break;
       }
@@ -2726,7 +2734,7 @@ static BOOL DirectoryChangeTime(PCWSTR Path, PCWSTR Name, PLONGLONG Time) {
   return Found;
 }
 
-static BOOL ExactChangeTime(PCWSTR Path, PCWSTR Name, PLONGLONG Time) {
+static BOOL ExactDirectoryRecord(PCWSTR Path, PCWSTR Name, PLONGLONG Time, PLONGLONG Allocation) {
   HANDLE H = CreateFileW(Path, FILE_LIST_DIRECTORY, OVL_SHARE, NULL, OPEN_EXISTING,
                           FILE_FLAG_BACKUP_SEMANTICS, NULL);
   if (H == INVALID_HANDLE_VALUE)
@@ -2742,15 +2750,18 @@ static BOOL ExactChangeTime(PCWSTR Path, PCWSTR Name, PLONGLONG Time) {
   if (!NT_SUCCESS(R) || Io.Information < FIELD_OFFSET(FILE_FULL_DIR_INFO, FileName) + Length ||
       Entry->FileNameLength != Length || memcmp(Entry->FileName, Name, Length))
     return FALSE;
-  *Time = Entry->ChangeTime.QuadPart;
+  if (Time)
+    *Time = Entry->ChangeTime.QuadPart;
+  if (Allocation)
+    *Allocation = Entry->AllocationSize.QuadPart;
   return TRUE;
 }
 
 static int TestExactChangeTime(PCWSTR Mounted, PCWSTR Upper) {
   static const WCHAR Name[] = L"change-time-upper-only.txt";
   LONGLONG Native = 0, Overlay = 0;
-  BOOL Found = ExactChangeTime(Upper, Name, &Native) &&
-      ExactChangeTime(Mounted, Name, &Overlay);
+  BOOL Found = ExactDirectoryRecord(Upper, Name, &Native, NULL) &&
+      ExactDirectoryRecord(Mounted, Name, &Overlay, NULL);
   printf("Exact-name ChangeTime native=%lld mounted=%lld\n", Native, Overlay);
   return Found && Native == TEST_FINAL_CHANGE && Overlay == Native ? 0 : 237;
 }
@@ -2758,10 +2769,24 @@ static int TestExactChangeTime(PCWSTR Mounted, PCWSTR Upper) {
 static int TestEnumeratedChangeTime(PCWSTR Mounted, PCWSTR Upper) {
   static const WCHAR Name[] = L"change-time-upper-only.txt";
   LONGLONG Native = 0, Overlay = 0;
-  BOOL Found = DirectoryChangeTime(Upper, Name, &Native) &&
-      DirectoryChangeTime(Mounted, Name, &Overlay);
+  BOOL Found = DirectoryRecord(Upper, Name, &Native, NULL) &&
+      DirectoryRecord(Mounted, Name, &Overlay, NULL);
   printf("Directory ChangeTime native=%lld mounted=%lld\n", Native, Overlay);
   return Found && Native == TEST_FINAL_CHANGE && Overlay == Native ? 0 : 236;
+}
+
+static BOOL TestDirectoryAllocation(PCWSTR Mounted, PCWSTR Upper, LONGLONG Expected) {
+  static const WCHAR Name[] = L"preallocate-probe.bin";
+  /* Query while the creator still holds the reservation, before NTFS can trim it. */
+  LONGLONG NativeBulk = 0, NativeExact = 0, MountedBulk = 0, MountedExact = 0;
+  BOOL Listed = DirectoryRecord(Upper, Name, NULL, &NativeBulk) &&
+      ExactDirectoryRecord(Upper, Name, NULL, &NativeExact) &&
+      DirectoryRecord(Mounted, Name, NULL, &MountedBulk) &&
+      ExactDirectoryRecord(Mounted, Name, NULL, &MountedExact);
+  printf("Directory allocation: handle=%lld native=%lld/%lld mounted=%lld/%lld\n",
+         Expected, NativeBulk, NativeExact, MountedBulk, MountedExact);
+  return Listed && Expected >= 65536 && NativeBulk == Expected && NativeExact == NativeBulk &&
+      MountedBulk == NativeBulk && MountedExact == NativeExact;
 }
 
 int wmain(int argc, wchar_t **argv) {
@@ -2815,8 +2840,8 @@ int wmain(int argc, wchar_t **argv) {
   if (argc == 6 && !wcscmp(argv[1], L"--stream-cache"))
     return TestMountedStreamCache(!wcscmp(argv[2], L"directory"), argv[3], argv[4],
                                   wcstoul(argv[5], NULL, 10));
-  if (argc == 4 && !wcscmp(argv[1], L"--create-preallocated"))
-    return TestPreallocatedCreate(argv[2], !wcscmp(argv[3], L"limit"));
+  if (argc == 5 && !wcscmp(argv[1], L"--create-preallocated"))
+    return TestPreallocatedCreate(argv[2], !wcscmp(argv[3], L"limit"), argv[4]);
   if (argc == 3 && !wcscmp(argv[1], L"--ea-mounted-overwrite"))
     return TestMountedEaOverwrite(argv[2]);
   if (argc == 4 && !wcscmp(argv[1], L"--create-with-ea"))

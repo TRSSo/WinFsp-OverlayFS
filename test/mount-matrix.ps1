@@ -166,9 +166,9 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             if ($phase -eq 'write') {
 
                 $allocationMode = if ($Label -eq 'dwarfs-memfs-live') { 'limit' } else { 'normal' }
-                & $copyProbe '--create-preallocated' $mount $allocationMode
+                & $copyProbe '--create-preallocated' $mount $allocationMode $Upper
                 if ($LASTEXITCODE -ne 0) { throw "Initial preallocation regression: $LASTEXITCODE" }
-                Write-Host "PASS file, file stream and directory stream preallocation / $Label / $allocationMode"
+                Write-Host "PASS native directory allocation and file, file stream and directory stream preallocation / $Label / $allocationMode"
                 & $copyProbe '--ea-mounted-overwrite' $mount
                 if ($LASTEXITCODE -ne 0) { throw "Mounted EA overwrite regression: $LASTEXITCODE" }
                 Write-Host "PASS EA overwrite delegates EA replacement and truncation to upper / $Label"

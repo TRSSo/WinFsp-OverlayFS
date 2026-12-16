@@ -1536,8 +1536,10 @@ static NTSTATUS CopySparseBytes(HANDLE Src, HANDLE Dst, PVOID Buffer) {
       return !Sparse && SparseControlUnsupported(Error) ?
              CopyStreamBytes(Src, Dst, Buffer) : W32Err(Error);
     }
-    if (Bytes > sizeof Ranges || Bytes % sizeof Ranges)
+    if (Bytes > sizeof Ranges || Bytes % sizeof Ranges) {
+      fprintf(stderr, "Sparse query returned %lu bytes for [%lld, %lld)\n", Bytes, Cursor, End);
       return STATUS_UNEXPECTED_IO_ERROR;
+    }
 
     if (!Sparse) {
       DWORD Ignored;
@@ -1552,8 +1554,13 @@ static NTSTATUS CopySparseBytes(HANDLE Src, HANDLE Dst, PVOID Buffer) {
     for (DWORD I = 0; I < Bytes / sizeof Ranges[0]; ++I) {
       LONGLONG Offset = Ranges[I].FileOffset.QuadPart;
       LONGLONG Length = Ranges[I].Length.QuadPart;
-      if (Offset < 0 || Length <= 0)
+      if (Offset < 0 || Length < 0) {
+        fprintf(stderr, "Sparse query returned offset=%lld length=%lld for [%lld, %lld)\n",
+                Offset, Length, Cursor, End);
         return STATUS_UNEXPECTED_IO_ERROR;
+      }
+      if (!Length)
+        continue;
       if (Offset >= End)
         break;
       LONGLONG Limit = Length < End - Offset ? Offset + Length : End;

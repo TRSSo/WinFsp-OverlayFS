@@ -21,6 +21,9 @@ static void SparseProbeNativeRanges(HANDLE File) {
   BOOL Ok = DeviceIoControl(File, FSCTL_QUERY_ALLOCATED_RANGES, &Query, sizeof Query,
                              Ranges, sizeof Ranges, &Bytes, NULL);
   printf("Native sparse range probe: error=%lu bytes=%lu\n", Ok ? 0 : GetLastError(), Bytes);
+  for (DWORD I = 0; I < Bytes / sizeof Ranges[0] && I < ARRAYSIZE(Ranges); ++I)
+    if (!Ranges[I].Length.QuadPart)
+      printf("Native sparse range probe: record %lu is zero-length\n", I);
 }
 
 static BOOL SparseProbeContents(HANDLE File, BOOL HasExtents, BOOL Modified) {

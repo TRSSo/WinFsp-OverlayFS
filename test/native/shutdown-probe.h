@@ -89,3 +89,36 @@ Exit:
   CloseHandle(ReadPipe);
   return Passed ? 0 : 1;
 }
+
+static DWORD WINAPI InvokeCloseHandler(LPVOID Unused) {
+  (void)Unused;
+  return CtrlHandler(CTRL_CLOSE_EVENT);
+}
+
+/* Exercise the real handler without closing the runner's console. */
+static int TestCloseHandlerWait(void) {
+  BOOL Passed = FALSE;
+  HANDLE Thread = NULL;
+  g_StopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+  g_StopCompleteEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+  if (g_StopEvent && g_StopCompleteEvent) {
+    Thread = CreateThread(NULL, 0, InvokeCloseHandler, NULL, 0, NULL);
+    if (Thread && WaitForSingleObject(g_StopEvent, 1000) == WAIT_OBJECT_0 &&
+        WaitForSingleObject(Thread, 100) == WAIT_TIMEOUT) {
+      SetEvent(g_StopCompleteEvent);
+      DWORD Result;
+      Passed = WaitForSingleObject(Thread, 1000) == WAIT_OBJECT_0 &&
+               GetExitCodeThread(Thread, &Result) && Result == TRUE;
+    }
+  }
+  if (Thread) {
+    SetEvent(g_StopCompleteEvent);
+    WaitForSingleObject(Thread, INFINITE);
+    CloseHandle(Thread);
+  }
+  if (g_StopCompleteEvent)
+    CloseHandle(g_StopCompleteEvent);
+  if (g_StopEvent)
+    CloseHandle(g_StopEvent);
+  return Passed ? 0 : 1;
+}

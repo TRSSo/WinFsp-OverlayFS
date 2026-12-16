@@ -400,6 +400,8 @@ static BOOL SetDirectoryProbeEa(PCWSTR Path) {
 #include "shutdown-probe.h"
 
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 2 && !wcscmp(argv[1], L"--console-close-handler"))
+    return TestCloseHandlerWait();
   if (argc == 6 && !wcscmp(argv[1], L"--graceful-shutdown"))
     return TestGracefulShutdown(argv[2], argv[3], argv[4], argv[5]);
   if (argc == 6 && !wcscmp(argv[1], L"--directory-copy-up-ids"))

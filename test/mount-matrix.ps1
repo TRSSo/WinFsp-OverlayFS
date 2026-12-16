@@ -647,6 +647,10 @@ try {
     Expand-Archive -LiteralPath $winfspZip -DestinationPath $winfspSuite
     $env:PATH = "$bin;$env:PATH"
 
+    & $copyProbe '--console-close-handler'
+    if ($LASTEXITCODE -ne 0) { throw 'Console close handler did not wait for unmount completion' }
+    Write-Host 'PASS CTRL_CLOSE handler waits for unmount completion'
+
     $shutdownLower = [IO.Directory]::CreateDirectory((Join-Path $root 'shutdown-lower')).FullName
     $shutdownUpper = [IO.Directory]::CreateDirectory((Join-Path $root 'shutdown-upper')).FullName
     [IO.File]::WriteAllText((Join-Path $shutdownLower 'shutdown-seed.txt'), 'ready')

@@ -70,15 +70,22 @@ static VOID OvlDispatcherStopped(FSP_FILE_SYSTEM *Fs, BOOLEAN Normally) {
 /* 主程序                                                             */
 /* ------------------------------------------------------------------ */
 
+static HANDLE g_StopCompleteEvent;
+
 /* 控制台控制事件处理函数 (处理 Ctrl+C、关闭控制台等事件) */
 static BOOL WINAPI CtrlHandler(DWORD Type) {
   switch (Type) {
   case CTRL_C_EVENT:
   case CTRL_BREAK_EVENT:
-  case CTRL_CLOSE_EVENT:
   case CTRL_LOGOFF_EVENT:
   case CTRL_SHUTDOWN_EVENT:
     SetEvent(g_StopEvent);
+    return TRUE;
+  case CTRL_CLOSE_EVENT:
+    /* Windows can terminate the process as soon as this handler returns.
+       Allow the main thread to unmount, with a bounded wait. */
+    SetEvent(g_StopEvent);
+    WaitForSingleObject(g_StopCompleteEvent, 4000);
     return TRUE;
   }
   return FALSE;
@@ -264,6 +271,12 @@ int wmain(int argc, wchar_t **argv) {
     fprintf(stderr, "无法创建停止事件: %lu\n", GetLastError());
     return 1;
   }
+  g_StopCompleteEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+  if (!g_StopCompleteEvent) {
+    fprintf(stderr, "无法创建卸载完成事件: %lu\n", GetLastError());
+    CloseHandle(g_StopEvent);
+    return 1;
+  }
   InitializeCriticalSection(&g_CopyUpCs);
 
   /* WinFsp 卷参数 */
@@ -373,9 +386,13 @@ Exit:
   }
   SetConsoleCtrlHandler(CtrlHandler, FALSE);
   free(g_MountRoot);
-  CloseHandle(g_StopEvent);
   DeleteCriticalSection(&g_CopyUpCs);
-  if (!ExitCode)
+  if (!ExitCode) {
     printf(OVL_NAME " 已卸载\n");
+    fflush(stdout);
+  }
+  /* The console callback can still be using these events. Windows closes
+     both process-owned handles on exit. */
+  SetEvent(g_StopCompleteEvent);
   return ExitCode;
 }

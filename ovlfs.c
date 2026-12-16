@@ -4553,14 +4553,14 @@ static NTSTATUS EnumLegacyLayer(PCWSTR DirPath, BOOLEAN IsUpper, PBOOLEAN HasMar
 
 /* The two full-directory classes share the prefix through EaSize. IDs
    remain the backing volume's IDs, just like GetFileInfoFromHandle. */
-C_ASSERT(FIELD_OFFSET(FILE_FULL_DIR_INFO, EaSize) == FIELD_OFFSET(FILE_ID_FULL_DIR_INFO, EaSize));
+C_ASSERT(FIELD_OFFSET(FILE_FULL_DIR_INFO, EaSize) == FIELD_OFFSET(FILE_ID_BOTH_DIR_INFO, EaSize));
 
 static VOID GetFileInfoFromFullDir(const FILE_FULL_DIR_INFO *Entry, BOOLEAN WithId,
                                   FSP_FSCTL_FILE_INFO *Info) {
   memset(Info, 0, sizeof *Info);
   Info->FileAttributes = Entry->FileAttributes;
   if (WithId)
-    Info->IndexNumber = ((const FILE_ID_FULL_DIR_INFO *)Entry)->FileId.QuadPart;
+    Info->IndexNumber = ((const FILE_ID_BOTH_DIR_INFO *)Entry)->FileId.QuadPart;
   /* Full-directory information uses EaSize for a reparse tag. */
   if (Info->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
     Info->ReparseTag = VisibleLinkTag(Entry->EaSize);
@@ -4593,7 +4593,7 @@ static NTSTATUS EnumBulkLayer(PCWSTR DirPath, BOOLEAN IsUpper, PBOOLEAN HasMarke
   BOOLEAN WithId = TRUE, Restart = TRUE;
   while (NT_SUCCESS(R)) {
     FILE_INFO_BY_HANDLE_CLASS Class = WithId
-        ? (Restart ? FileIdFullDirectoryRestartInfo : FileIdFullDirectoryInfo)
+        ? (Restart ? FileIdBothDirectoryRestartInfo : FileIdBothDirectoryInfo)
         : (Restart ? FileFullDirectoryRestartInfo : FileFullDirectoryInfo);
     if (!GetFileInformationByHandleEx(H, Class, Buffer, Capacity)) {
       DWORD Error = GetLastError();
@@ -4610,7 +4610,7 @@ static NTSTATUS EnumBulkLayer(PCWSTR DirPath, BOOLEAN IsUpper, PBOOLEAN HasMarke
       break;
     }
     Restart = FALSE;
-    const DWORD Header = WithId ? FIELD_OFFSET(FILE_ID_FULL_DIR_INFO, FileName)
+    const DWORD Header = WithId ? FIELD_OFFSET(FILE_ID_BOTH_DIR_INFO, FileName)
                                 : FIELD_OFFSET(FILE_FULL_DIR_INFO, FileName);
     for (DWORD Offset = 0;;) {
       DWORD Remaining = Capacity - Offset;
@@ -4755,12 +4755,12 @@ static NTSTATUS QueryExactLayer(PCWSTR Root, PCWSTR ParentName, PCWSTR FileName,
     }
     UNICODE_STRING Exact = {(USHORT)Bytes, (USHORT)(Bytes + sizeof(WCHAR)), (PWSTR)FileName};
     FILE_FULL_DIR_INFO *Entry;
-    UINT64 Buffer[(FIELD_OFFSET(FILE_ID_FULL_DIR_INFO, FileName) + MAX_PATH * sizeof(WCHAR) + 7) / 8];
+    UINT64 Buffer[(FIELD_OFFSET(FILE_ID_BOTH_DIR_INFO, FileName) + MAX_PATH * sizeof(WCHAR) + 7) / 8];
     Entry = (PVOID)Buffer;
     IO_STATUS_BLOCK Io = {0};
     BOOLEAN WithId = TRUE;
     R = g_QueryDirectory(H, NULL, NULL, NULL, &Io, Buffer, sizeof Buffer,
-                          (FILE_INFORMATION_CLASS)38 /* FileIdFullDirectoryInformation */,
+                          (FILE_INFORMATION_CLASS)37 /* FileIdBothDirectoryInformation */,
                           TRUE, &Exact, TRUE);
     if (FullDirClassUnsupported(R)) {
       WithId = FALSE;
@@ -4771,7 +4771,7 @@ static NTSTATUS QueryExactLayer(PCWSTR Root, PCWSTR ParentName, PCWSTR FileName,
     }
     CloseHandle(H);
     if (NT_SUCCESS(R)) {
-      DWORD Header = WithId ? FIELD_OFFSET(FILE_ID_FULL_DIR_INFO, FileName)
+      DWORD Header = WithId ? FIELD_OFFSET(FILE_ID_BOTH_DIR_INFO, FileName)
                             : FIELD_OFFSET(FILE_FULL_DIR_INFO, FileName);
       if (Io.Information < Header || !Entry->FileNameLength ||
           Entry->FileNameLength % sizeof(WCHAR) ||

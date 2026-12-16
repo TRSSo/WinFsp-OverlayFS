@@ -162,7 +162,7 @@ static DWORD WINAPI TestGetFileAttributes(PCWSTR Path) {
 
 static BOOL WINAPI TestDirectoryInfoByHandle(HANDLE H, FILE_INFO_BY_HANDLE_CLASS Class,
                                                LPVOID Info, DWORD Length) {
-  if ((Class == FileFullDirectoryInfo || Class == FileIdFullDirectoryInfo) && FailFindNext && !ProbeDelete) {
+  if ((Class == FileFullDirectoryInfo || Class == FileIdBothDirectoryInfo) && FailFindNext && !ProbeDelete) {
     FailFindNext = FALSE;
     SetLastError(ERROR_READ_FAULT);
     return FALSE;
@@ -3001,18 +3001,18 @@ static BOOL QueryDirectoryId(PCWSTR Root, PCWSTR Name, BOOL Exact, ULONGLONG *Id
   UNICODE_STRING Filter = {(USHORT)Bytes, (USHORT)(Bytes + sizeof(WCHAR)), (PWSTR)Name};
   IO_STATUS_BLOCK Io = {0};
   BOOL Found = FALSE;
-  FILE_INFO_BY_HANDLE_CLASS Class = FileIdFullDirectoryRestartInfo;
+  FILE_INFO_BY_HANDLE_CLASS Class = FileIdBothDirectoryRestartInfo;
   for (;;) {
     if (Exact) {
       NTSTATUS R = g_QueryDirectory(H, NULL, NULL, NULL, &Io, Buffer, sizeof Buffer,
-                                   (FILE_INFORMATION_CLASS)38, TRUE, &Filter, TRUE);
-      if (!NT_SUCCESS(R) || Io.Information < FIELD_OFFSET(FILE_ID_FULL_DIR_INFO, FileName) + Bytes)
+                                   (FILE_INFORMATION_CLASS)37, TRUE, &Filter, TRUE);
+      if (!NT_SUCCESS(R) || Io.Information < FIELD_OFFSET(FILE_ID_BOTH_DIR_INFO, FileName) + Bytes)
         break;
     } else if (!GetFileInformationByHandleEx(H, Class, Buffer, sizeof Buffer)) {
       break;
     }
-    Class = FileIdFullDirectoryInfo;
-    const FILE_ID_FULL_DIR_INFO *Entry = (PVOID)Buffer;
+    Class = FileIdBothDirectoryInfo;
+    const FILE_ID_BOTH_DIR_INFO *Entry = (PVOID)Buffer;
     for (;;) {
       if (Entry->FileNameLength == Bytes &&
           CompareStringOrdinal(Entry->FileName, (int)(Bytes / sizeof(WCHAR)),

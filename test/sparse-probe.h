@@ -40,13 +40,35 @@ static BOOL SparseProbeContents(HANDLE File, BOOL HasExtents, BOOL Modified) {
   return TRUE;
 }
 
+static BOOL SparseProbeLayout(HANDLE Source, HANDLE Upper, BOOL HasExtents) {
+  FILE_ALLOCATED_RANGE_BUFFER Query = {0}, A[128], B[128];
+  Query.Length.QuadPart = SPARSE_TEST_SIZE;
+  DWORD LowerBytes = 0, UpperBytes = 0;
+  if (!DeviceIoControl(Source, FSCTL_QUERY_ALLOCATED_RANGES, &Query, sizeof Query,
+                       A, sizeof A, &LowerBytes, NULL) ||
+      !DeviceIoControl(Upper, FSCTL_QUERY_ALLOCATED_RANGES, &Query, sizeof Query,
+                       B, sizeof B, &UpperBytes, NULL) ||
+      LowerBytes > sizeof A || LowerBytes % sizeof A[0] || LowerBytes != UpperBytes)
+    return FALSE;
+  LONGLONG Bytes = 0;
+  for (DWORD I = 0; I < LowerBytes / sizeof A[0]; ++I) {
+    if (A[I].FileOffset.QuadPart != B[I].FileOffset.QuadPart ||
+        A[I].Length.QuadPart != B[I].Length.QuadPart)
+      return FALSE;
+    Bytes += A[I].Length.QuadPart;
+  }
+  printf("Sparse copy-up layout: %lu matching ranges, %lld allocated-range bytes, EOF=%lld\n",
+         LowerBytes / (DWORD)sizeof A[0], Bytes, SPARSE_TEST_SIZE);
+  return HasExtents ? LowerBytes >= SPARSE_TEST_EXTENTS * sizeof A[0] &&
+                      Bytes > 0 && Bytes < SPARSE_TEST_SIZE : !LowerBytes;
+}
+
 static int TestSparseCopyOne(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
                              BOOL Seed, BOOL HasExtents) {
   PCWSTR Leaf = HasExtents ? L"\\sparse-copy-ranges.bin" : L"\\sparse-copy-empty.bin";
   PWSTR L = StrCat2(Lower, Leaf), U = StrCat2(Upper, Leaf), M = StrCat2(Mounted, Leaf);
   HANDLE Source = INVALID_HANDLE_VALUE, Writer = INVALID_HANDLE_VALUE, Copy = INVALID_HANDLE_VALUE;
   FILE_END_OF_FILE_INFO End = {0};
-  FILE_STANDARD_INFO SourceInfo = {0}, UpperInfo = {0};
   BY_HANDLE_FILE_INFORMATION Attributes;
   int Step = 1;
   if (!L || !U || !M)
@@ -87,16 +109,10 @@ static int TestSparseCopyOne(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
   Copy = CreateFileW(U, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
   if (Copy == INVALID_HANDLE_VALUE || !SparseProbeContents(Copy, HasExtents, HasExtents) ||
       !SparseProbeContents(Source, HasExtents, FALSE) ||
-      !GetFileInformationByHandle(Copy, &Attributes) ||
-      !GetFileInformationByHandleEx(Source, FileStandardInfo, &SourceInfo, sizeof SourceInfo) ||
-      !GetFileInformationByHandleEx(Copy, FileStandardInfo, &UpperInfo, sizeof UpperInfo))
+      !GetFileInformationByHandle(Copy, &Attributes))
     goto Done;
-  printf("Sparse copy-up %ls: native allocation lower=%lld upper=%lld EOF=%lld\n", Leaf,
-         SourceInfo.AllocationSize.QuadPart, UpperInfo.AllocationSize.QuadPart,
-         UpperInfo.EndOfFile.QuadPart);
   if ((Attributes.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE) &&
-      UpperInfo.AllocationSize.QuadPart == SourceInfo.AllocationSize.QuadPart &&
-      UpperInfo.AllocationSize.QuadPart < SPARSE_TEST_SIZE)
+      SparseProbeLayout(Source, Copy, HasExtents))
     Step = 0;
 Done:
   if (Step)

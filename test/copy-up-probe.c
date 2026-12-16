@@ -6,7 +6,15 @@
 
 static HANDLE Ready, Resume;
 static LONG Writes;
-static BOOL FailSecondWrite, PauseDirectoryPublish;
+static BOOL FailSecondWrite, PauseDirectoryPublish, PauseDirectoryCreation;
+
+static BOOL PauseDirectoryWorker(void) {
+  SetEvent(Ready);
+  if (WaitForSingleObject(Resume, 15000) == WAIT_OBJECT_0)
+    return TRUE;
+  SetLastError(ERROR_TIMEOUT);
+  return FALSE;
+}
 static PCWSTR ExpectedMoveMarker;
 static BOOL SawMoveMarker;
 static PCWSTR SourceOpenPath, DestinationOpenPath;
@@ -31,7 +39,10 @@ static BOOL WINAPI TestCreateDirectory(PCWSTR Path, LPSECURITY_ATTRIBUTES Sa) {
       SetFileAttributesW(Path, FILE_ATTRIBUTE_HIDDEN);
     }
   }
-  return CreateDirectoryW(Path, Sa);
+  BOOL Created = CreateDirectoryW(Path, Sa);
+  if (Created && PauseDirectoryCreation && wcsstr(Path, L"\\\uF03Acopy-up\uF02E\\"))
+    return PauseDirectoryWorker();
+  return Created;
 }
 
 static BOOL WINAPI TestGetFileTime(HANDLE File, LPFILETIME Created,
@@ -75,13 +86,8 @@ static BOOL SawDeleteMarker, KeepStagedMarkers;
 
 static BOOL WINAPI TestSetFileInfo(HANDLE File, FILE_INFO_BY_HANDLE_CLASS Class,
                                    LPVOID Info, DWORD Size) {
-  if (Class == FileRenameInfo && PauseDirectoryPublish) {
-    SetEvent(Ready);
-    if (WaitForSingleObject(Resume, 15000) != WAIT_OBJECT_0) {
-      SetLastError(ERROR_TIMEOUT);
-      return FALSE;
-    }
-  }
+  if (Class == FileRenameInfo && PauseDirectoryPublish && !PauseDirectoryWorker())
+    return FALSE;
   if (Class == FileRenameInfo && DirectoryCollisionPath &&
       Size >= FIELD_OFFSET(FILE_RENAME_INFO, FileName)) {
     FILE_RENAME_INFO *Rename = Info;
@@ -205,7 +211,7 @@ static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
       return FALSE;
     }
   }
-  if (!Ready || PauseDirectoryPublish)
+  if (!Ready || PauseDirectoryPublish || PauseDirectoryCreation)
     return WriteFile(File, Buffer, Length, Written, Overlapped);
   LONG Number = InterlockedIncrement(&Writes);
   if (FailSecondWrite && Number == 2) {
@@ -2431,12 +2437,13 @@ int wmain(int argc, wchar_t **argv) {
     return 4;
   FailSecondWrite = wcscmp(argv[6], L"error") == 0;
   PauseDirectoryPublish = wcscmp(argv[6], L"directory-pause") == 0;
+  PauseDirectoryCreation = wcscmp(argv[6], L"directory-create") == 0;
   PWSTR Src = StrCat3(g_LowerRoot, L"\\", argv[3]);
   PWSTR Dst = StrCat3(g_UpperRoot, L"\\", argv[3]);
   if (!Src || !Dst)
     return 5;
   DWORD Attributes = GetFileAttributesW(Src);
-  NTSTATUS Status = PauseDirectoryPublish ? CopyUpperDirectory(Src, Attributes, Dst) :
+  NTSTATUS Status = (PauseDirectoryPublish || PauseDirectoryCreation) ? CopyUpperDirectory(Src, Attributes, Dst) :
       CopyFileRaw(Src, Attributes, Dst);
   free(Src);
   free(Dst);

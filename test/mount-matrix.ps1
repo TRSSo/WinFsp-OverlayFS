@@ -119,6 +119,9 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             }
             if ($phase -eq 'remount') { Test-LegacyCaseRemount $mount $Label }
             Test-OverlayState $mount $Upper $Lower $phase
+            if ($Label -in @('dwarfs-ntfs', 'dwarfs-memfs-live', 'dwarfs-memfs-restarted')) {
+                Test-PackagedAppFixture $mount $Lower $Upper $Label $phase
+            }
             if ($Label -eq 'ntfs-ntfs') {
                 $eaMount = Join-Path $mount 'ea-mounted.bin'
                 if ($phase -eq 'write') {
@@ -826,6 +829,7 @@ public static class MatrixWinFsp {
 
     New-RelativeLinkFixture $seed
     New-LowerLinkSecurityFixture $seed
+    New-PackagedAppFixture $seed (Join-Path $root 'app-fixture-build')
     $image = Join-Path $root 'fixture.dwarfs'
     & $mkdwarfsExe[0].FullName -i $seed -o $image "--set-owner=$owner" "--set-group=$group" '--chmod=u+w'
     if ($LASTEXITCODE -ne 0) { throw 'mkdwarfs failed' }

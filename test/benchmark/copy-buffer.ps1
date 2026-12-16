@@ -15,7 +15,10 @@ $root = [IO.Directory]::CreateDirectory($WorkDir).FullName
 $sourceDir = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../../src')).Path
 $entry = Get-Content -LiteralPath (Join-Path $sourceDir 'ovlfs.c') -Raw
 $define = [regex]'(?m)^#define COPY_BUF_SIZE [^\r\n]+'
-if ($define.Matches($entry).Count -ne 1) { throw 'Expected one production copy buffer definition' }
+if ($define.Matches($entry).Count -ne 1 -or
+    $define.Match($entry).Value -ne '#define COPY_BUF_SIZE (1024 * 1024)') {
+    throw 'Update the benchmark baseline arm to match the production copy buffer'
+}
 
 $buffers = @(256, 1024, 4096, 8192)
 $binaries = @{ 1024 = $OverlayPath }

@@ -93,6 +93,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                           [switch] $FreshOnly, [switch] $DeniedOnly, [switch] $NtfsFixtures) {
     $phases = if ($DeniedOnly) { @('denied') } elseif ($FreshOnly) { @('fresh') } else { @('write', 'remount') }
     $errors = [Collections.Generic.List[string]]::new()
+    $aclEdits = @{}
     foreach ($phase in $phases) {
         # Exercise normal file operations through a real directory mount.
         # Remount the same upper on O: for tests that assume a volume root.
@@ -141,6 +142,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Write-Host "PASS DwarFS EA bytes preserved / $Label / $phase"
             }
             if ($phase -in @('write','remount')) {
+                Test-MountedAclEdit $mount $Upper $Lower $Label $phase $aclEdits $copyProbe
                 foreach ($kind in @('file','directory')) {
                     $name = "ea-new-$kind"
                     $path = Join-Path $mount $name
@@ -505,6 +507,9 @@ try {
         $null = [IO.Directory]::CreateDirectory($dir)
         [IO.File]::WriteAllText((Join-Path $dir 'child.txt'), 'lower child')
     }
+    [IO.File]::WriteAllText((Join-Path $seed 'acl-edit.txt'), 'file data unchanged')
+    $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'acl-edit-dir'))
+    [IO.File]::WriteAllText((Join-Path $seed 'acl-edit-dir\child.txt'), 'lower child unchanged')
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'directory-ads'))
     [IO.File]::WriteAllText((Join-Path $seed 'directory-ads\seed.txt'), 'directory seed')
     [IO.File]::WriteAllText((Join-Path $seed 'rooted-target.txt'), 'rooted lower target')
@@ -622,7 +627,7 @@ try {
     }
     $eaDirProbe = [IO.Directory]::CreateDirectory((Join-Path $ntfsLower 'ea-copy-dir-probe')).FullName
     Assert-NativeEa 'set' $eaDirProbe
-    foreach ($name in @('directory-ads', 'dir-copy-abort', 'dir-copy-published')) {
+    foreach ($name in @('directory-ads', 'dir-copy-abort', 'dir-copy-published', 'acl-edit-dir')) {
         Assert-NativeEa 'set' (Join-Path $ntfsLower $name)
     }
     # An explicit inheritable deny, distinct from the runner's inherited ACL.

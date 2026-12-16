@@ -16,6 +16,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'overlayfs.ps1')
 . (Join-Path $PSScriptRoot 'posix.ps1')
 . (Join-Path $PSScriptRoot 'restricted-upper.ps1')
+. (Join-Path $PSScriptRoot 'stage-recovery.ps1')
 if (!$WinFspVersion -or !$WinFspArchive -or !$WinFspSha256 -or
     !$DwarfsVersion -or !$DwarfsArchive -or !$DwarfsSha256) {
     throw 'The pinned WinFsp test and DwarFS release inputs are required'
@@ -321,6 +322,8 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 if ($LASTEXITCODE -ne 0) { throw "Staged directory removal failed its checks: $LASTEXITCODE" }
             }
             if ($phase -eq 'remount') {
+                Test-RecoveryBoundary $Upper $copyProbe $phase
+                Write-Host "PASS stage recovery preserves foreign entries and link targets / $Label"
                 Test-CopyStageRecovered $Upper $Label
                 if ([IO.Directory]::Exists((Join-Path $Upper 'dir-copy-abort'))) {
                     throw 'Remount published an interrupted directory copy'
@@ -420,10 +423,12 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 $null = [IO.Directory]::CreateDirectory($work)
                 & (Join-Path $PSScriptRoot 'winfsp-tests.ps1') -Mount $mount -WorkDir $work -TestExe $winfspTestExe -Mode $mode -Inventory:($Label -eq 'ntfs-ntfs' -and !$drive)
                 if ($drive -and $NtfsFixtures) { Test-NtfsFixtures $mount $Upper $Lower }
-                if ($phase -eq 'write' -and
-                    (@([IO.Directory]::GetDirectories($stageDir, '*.dir')).Count -ne 2 -or
-                     @([IO.Directory]::GetFiles($stageDir, '*.tmp')).Count -ne 1)) {
-                    throw 'An inline recovery probe removed crash residues before unmount'
+                if ($phase -eq 'write') {
+                    if (@([IO.Directory]::GetDirectories($stageDir, '*.dir')).Count -ne 2 -or
+                        @([IO.Directory]::GetFiles($stageDir, '*.tmp')).Count -ne 1) {
+                        throw 'An inline recovery probe removed crash residues before unmount'
+                    }
+                    Test-RecoveryBoundary $Upper $copyProbe $phase
                 }
             }
         } catch {

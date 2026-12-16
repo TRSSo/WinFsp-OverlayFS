@@ -287,5 +287,13 @@ function Test-RetainedDirectoryRename($Mount, $Lower, $Probe, $Phase, $Label) {
         }
         if ($kind -eq 'merged') { Assert-Content (Join-Path $Lower $leaf) 'first.txt' 'first' }
         Write-Host "PASS restarted enumeration follows the directory handle, not the reused name / $Label / $Phase / $kind"
+        Assert-Content $to 'arrived.txt' 'moved-child'
+        Assert-Content $to 'root-relative.txt' 'new-child'
+        foreach ($name in @('arrived.txt', 'root-relative.txt')) {
+            if (Test-Path -LiteralPath (Join-Path $from $name)) {
+                throw "Handle-relative write reached the reused pathname / $Label / $Phase / $kind"
+            }
+        }
+        Write-Host "PASS handle-relative child read, write and create stay in the moved directory / $Label / $Phase / $kind"
     }
 }

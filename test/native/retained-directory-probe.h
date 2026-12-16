@@ -1,5 +1,5 @@
 static HANDLE OpenRetainedDirectory(PCWSTR Path) {
-  return CreateFileW(Path, FILE_LIST_DIRECTORY, OVL_SHARE, NULL, OPEN_EXISTING,
+  return CreateFileW(Path, FILE_LIST_DIRECTORY | FILE_TRAVERSE, OVL_SHARE, NULL, OPEN_EXISTING,
                      FILE_FLAG_BACKUP_SEMANTICS, NULL);
 }
 
@@ -59,11 +59,68 @@ static BOOL CreateRetainedDirectoryEntry(PCWSTR Parent, PCWSTR Name) {
   return File != INVALID_HANDLE_VALUE && CloseHandle(File);
 }
 
+static NTSTATUS OpenRelativeProbeChild(HANDLE Directory, PCWSTR Leaf, ACCESS_MASK Access,
+                                       ULONG Disposition, PHANDLE Child) {
+  USHORT Bytes = (USHORT)(wcslen(Leaf) * sizeof(WCHAR));
+  UNICODE_STRING Name = {Bytes, Bytes, (PWSTR)Leaf};
+  OBJECT_ATTRIBUTES Obj;
+  InitializeObjectAttributes(&Obj, &Name, OBJ_CASE_INSENSITIVE, Directory, NULL);
+  IO_STATUS_BLOCK Io = {0};
+  *Child = INVALID_HANDLE_VALUE;
+  return g_NtCreate(Child, Access | SYNCHRONIZE, &Obj, &Io, NULL, FILE_ATTRIBUTE_NORMAL,
+                    OVL_SHARE, Disposition, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+                    NULL, 0);
+}
+
+static BOOL ReadRelativeProbeChild(HANDLE Directory, PCWSTR Leaf, const char *Expected) {
+  HANDLE H;
+  NTSTATUS Status = OpenRelativeProbeChild(Directory, Leaf, FILE_READ_DATA, FILE_OPEN, &H);
+  if (!NT_SUCCESS(Status)) {
+    fprintf(stderr, "Relative open for %ls returned NTSTATUS 0x%08lX\n", Leaf, (ULONG)Status);
+    return FALSE;
+  }
+  char Bytes[32];
+  DWORD Count;
+  BOOL Ok = ReadFile(H, Bytes, sizeof Bytes, &Count, NULL) &&
+            Count == strlen(Expected) && !memcmp(Bytes, Expected, Count);
+  CloseHandle(H);
+  return Ok;
+}
+
+static BOOL WriteRelativeProbeChild(HANDLE Directory, PCWSTR Leaf, ULONG Disposition, const char *Content) {
+  HANDLE H;
+  NTSTATUS Status = OpenRelativeProbeChild(Directory, Leaf, FILE_WRITE_DATA, Disposition, &H);
+  if (!NT_SUCCESS(Status)) {
+    fprintf(stderr, "Relative write-open for %ls returned NTSTATUS 0x%08lX\n", Leaf, (ULONG)Status);
+    return FALSE;
+  }
+  DWORD Count, Length = (DWORD)strlen(Content);
+  BOOL Ok = WriteFile(H, Content, Length, &Count, NULL) && Count == Length;
+  CloseHandle(H);
+  return Ok;
+}
+
+static BOOL TestRetainedRelativeChildren(HANDLE Held) {
+  HANDLE H;
+  NTSTATUS Status = OpenRelativeProbeChild(Held, L"replacement.txt", FILE_READ_DATA, FILE_OPEN, &H);
+  if (NT_SUCCESS(Status))
+    CloseHandle(H);
+  if (Status != STATUS_OBJECT_NAME_NOT_FOUND && Status != STATUS_OBJECT_PATH_NOT_FOUND) {
+    fprintf(stderr, "Relative open of replacement-only child: NTSTATUS 0x%08lX\n", (ULONG)Status);
+    return FALSE;
+  }
+
+  return ReadRelativeProbeChild(Held, L"first.txt", "first") &&
+         WriteRelativeProbeChild(Held, L"arrived.txt", FILE_OPEN, "moved-child") &&
+         WriteRelativeProbeChild(Held, L"root-relative.txt", FILE_CREATE, "new-child");
+}
+
 static int TestRetainedDirectoryRename(PCWSTR Source, PCWSTR Destination) {
   HANDLE Held = OpenRetainedDirectory(Source);
   HANDLE FreshSource = INVALID_HANDLE_VALUE, FreshDestination = INVALID_HANDLE_VALUE;
   int Step = 1;
-  if (Held == INVALID_HANDLE_VALUE || !DirectoryContentsMatch(Held, 3, "initial"))
+  if (!LoadEaFunctions() || Held == INVALID_HANDLE_VALUE ||
+      !DirectoryContentsMatch(Held, 3, "initial") || !ReadRelativeProbeChild(Held, L"first.txt", "first"))
     goto Done;
   Step = 2;
   if (!MoveFileExW(Source, Destination, MOVEFILE_WRITE_THROUGH) ||
@@ -80,7 +137,10 @@ static int TestRetainedDirectoryRename(PCWSTR Source, PCWSTR Destination) {
     goto Done;
   Step = 4;
   /* The new child was added after the first enumeration, so cached old results cannot pass. */
-  if (DirectoryContentsMatch(Held, 7, "retained after rename"))
+  if (!DirectoryContentsMatch(Held, 7, "retained after rename"))
+    goto Done;
+  Step = 5;
+  if (TestRetainedRelativeChildren(Held))
     Step = 0;
 Done:
   if (Step)

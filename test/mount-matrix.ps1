@@ -168,8 +168,16 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             }
             Write-Host "PASS $Label / $phase (lower preserved)"
             if ($phase -eq 'write') {
-                Test-AtomicCopyUp $mount $Upper $Lower $copyProbe $Label
+                # Run inline recovery probes before creating residues for the next mount.
+                & $copyProbe $Lower $Upper 'lower-link-rollback'
+                if ($LASTEXITCODE -ne 0) { throw "Lower link recovery and rollback failed: $LASTEXITCODE" }
+                Write-Host "PASS startup recovery preserves active file and directory link stages / $Label"
+                $null = [IO.Directory]::CreateDirectory((Join-Path $Upper 'delete-staged-recovered'))
+                & $copyProbe $Lower $Upper 'delete-staged-recovered'
+                if ($LASTEXITCODE -ne 0) { throw "Recovery of a detached directory failed: $LASTEXITCODE" }
+                Write-Host "PASS startup recovery finishes already-detached directory removal / $Label"
                 Test-PausedDirectoryCopy $mount $Upper $Lower $copyProbe $Label
+                Test-AtomicCopyUp $mount $Upper $Lower $copyProbe $Label
                 Test-PausedDirectoryCopy $mount $Upper $Lower $copyProbe $Label -Abort
                 & $copyProbe '--guid-identity' (Join-Path $mount 'guid-identity-probe')
                 if ($LASTEXITCODE -ne 0) { throw "GUID reparse identity test failed: $LASTEXITCODE" }
@@ -328,17 +336,19 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 $stageDir = Join-Path $Upper (Get-CopyStageName)
                 $staged = @(Get-ChildItem -LiteralPath $stageDir -Directory -Force -Filter '*.dir')
                 if ($staged.Count -ne (2 * [int]($phase -eq 'write')) -or
-                    [IO.Directory]::Exists((Join-Path $mount 'delete-staged'))) {
+                    [IO.Directory]::Exists((Join-Path $mount 'delete-staged')) -or
+                    [IO.Directory]::Exists((Join-Path $mount 'delete-staged-recovered'))) {
                     throw "Unexpected staged directory state during $phase"
                 }
                 Assert-Content $Lower 'delete-staged\child.txt' 'hidden lower child'
+                Assert-Content $Lower 'delete-staged-recovered\child.txt' 'hidden lower child'
                 Write-Host "PASS staged directory removal / $Label / $phase"
             }
             if ($phase -in @('write', 'remount')) {
                 Test-RecreatedDirectory $mount $Lower $phase
                 Test-RelativeLinks $mount $Upper $Lower $phase
                 Test-UpperLinkMutation $mount $copyProbe $phase
-                Test-LowerLinkMove $mount $Lower $Upper $copyProbe $phase
+                Test-LowerLinkMove $mount $Lower $phase
                 Test-VolumeAbsoluteLinks $mount $Lower $copyProbe $phase
                 Test-OpaqueReparseData $mount (Join-Path $root "$Label-host-targets") $Upper $copyProbe $phase
                 Test-MountedStreams $mount $Lower $Upper $Label $phase
@@ -410,6 +420,11 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 $null = [IO.Directory]::CreateDirectory($work)
                 & (Join-Path $PSScriptRoot 'winfsp-tests.ps1') -Mount $mount -WorkDir $work -TestExe $winfspTestExe -Mode $mode -Inventory:($Label -eq 'ntfs-ntfs' -and !$drive)
                 if ($drive -and $NtfsFixtures) { Test-NtfsFixtures $mount $Upper $Lower }
+                if ($phase -eq 'write' -and
+                    (@([IO.Directory]::GetDirectories($stageDir, '*.dir')).Count -ne 2 -or
+                     @([IO.Directory]::GetFiles($stageDir, '*.tmp')).Count -ne 1)) {
+                    throw 'An inline recovery probe removed crash residues before unmount'
+                }
             }
         } catch {
             $errors.Add(('{0}: {1}' -f $phase, $_.Exception.GetBaseException().Message))
@@ -522,8 +537,10 @@ try {
     [IO.File]::WriteAllText((Join-Path $seed 'delete-upper-file-link'), 'lower file')
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'delete-upper-dir-link'))
     [IO.File]::WriteAllText((Join-Path $seed 'delete-upper-dir-link\value.txt'), 'lower directory')
-    $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'delete-staged'))
-    [IO.File]::WriteAllText((Join-Path $seed 'delete-staged\child.txt'), 'hidden lower child')
+    foreach ($name in @('delete-staged', 'delete-staged-recovered')) {
+        $null = [IO.Directory]::CreateDirectory((Join-Path $seed $name))
+        [IO.File]::WriteAllText((Join-Path $seed "$name\child.txt"), 'hidden lower child')
+    }
     $data = [byte[]]::new(1MB + 17)
     $data[0] = 37
     $data[$data.Length - 1] = 99

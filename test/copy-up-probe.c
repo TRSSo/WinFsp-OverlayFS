@@ -82,6 +82,8 @@ static BOOL FailLinkPublication, SawSafeLinkRecovery;
 static BOOL TestLinkRecovery(HANDLE Stage);
 static PCWSTR BlockedMarker, BlockedDelete, ExpectedDeleteMarker;
 static BOOL SawDeleteMarker, KeepStagedMarkers;
+static BOOL RecoverAfterDeleteMove, RecoveredDeleteStage;
+static BOOL RecoverMovedDeleteStage(PCWSTR Staged);
 
 static BOOL WINAPI TestSetFileInfo(HANDLE File, FILE_INFO_BY_HANDLE_CLASS Class,
                                    LPVOID Info, DWORD Size) {
@@ -191,7 +193,10 @@ static HANDLE WINAPI TestCreateFile(PCWSTR Path, DWORD Access, DWORD Share,
 static BOOL WINAPI TestMoveFileEx(PCWSTR OldName, PCWSTR NewName, DWORD Flags) {
   if (ShouldFailDelete(OldName))
     return FALSE;
-  return MoveFileExW(OldName, NewName, Flags);
+  BOOL Moved = MoveFileExW(OldName, NewName, Flags);
+  if (Moved && RecoverAfterDeleteMove)
+    RecoveredDeleteStage = RecoverMovedDeleteStage(NewName);
+  return Moved;
 }
 
 static HANDLE AppendProbeFile, InterleavedWriter;
@@ -727,9 +732,27 @@ static int TestDeletePublication(BOOL Directory, BOOL Link) {
   return 0;
 }
 
-static int TestStagedDirectoryDelete(void) {
-  static WCHAR Name[] = L"\\delete-staged";
-  static WCHAR Child[] = L"\\delete-staged\\child.txt";
+static BOOL RecoverMovedDeleteStage(PCWSTR Staged) {
+  PWSTR Child = StrCat2(Staged, L"\\" WHITEOUT_DIR L"\\child.txt");
+  if (!Child)
+    return FALSE;
+  BOOL Committed = GetFileAttributesW(ExpectedDeleteMarker) != INVALID_FILE_ATTRIBUTES &&
+      GetFileAttributesW(Child) != INVALID_FILE_ATTRIBUTES;
+  free(Child);
+  if (!Committed)
+    return FALSE;
+  CleanCopyStages();
+  return GetFileAttributesW(Staged) == INVALID_FILE_ATTRIBUTES &&
+      GetLastError() == ERROR_FILE_NOT_FOUND &&
+      GetFileAttributesW(ExpectedDeleteMarker) != INVALID_FILE_ATTRIBUTES;
+}
+
+static int TestStagedDirectoryDelete(BOOL Recover) {
+  static WCHAR Normal[] = L"\\delete-staged", RecoverName[] = L"\\delete-staged-recovered";
+  PWSTR Name = Recover ? RecoverName : Normal;
+  PWSTR Child = StrCat2(Name, L"\\child.txt");
+  if (!Child)
+    return 48;
   OVL_DESC Desc = {0};
   Desc.RelName = Name;
   Desc.UpperPath = StrCat2(g_UpperRoot, Name);
@@ -738,8 +761,10 @@ static int TestStagedDirectoryDelete(void) {
   Desc.IsDirectory = TRUE;
   PWSTR Marker = WhiteoutPathOf(Name);
   PWSTR ChildMarker = WhiteoutPathOf(Child);
+  NTSTATUS ChildStatus = MakeWhiteout(Child);
+  free(Child);
   if (!Desc.UpperPath || !Desc.LowerPath || !Marker || !ChildMarker ||
-      !NT_SUCCESS(MakeWhiteout(Child)))
+      !NT_SUCCESS(ChildStatus))
     return 48;
 
   BlockedDelete = Desc.UpperPath;
@@ -755,9 +780,17 @@ static int TestStagedDirectoryDelete(void) {
     return 49;
   }
 
-  KeepStagedMarkers = TRUE;
+  ExpectedDeleteMarker = Marker;
+  RecoveredDeleteStage = FALSE;
+  RecoverAfterDeleteMove = Recover;
+  KeepStagedMarkers = !Recover;
   OvlCleanup(NULL, &Desc, Name, FspCleanupDelete);
-  KeepStagedMarkers = FALSE;
+  KeepStagedMarkers = RecoverAfterDeleteMove = FALSE;
+  ExpectedDeleteMarker = NULL;
+  if (Recover && !RecoveredDeleteStage) {
+    fprintf(stderr, "Startup cleanup did not finish the already detached directory\n");
+    return 50;
+  }
   if (GetFileAttributesW(Desc.UpperPath) != INVALID_FILE_ATTRIBUTES ||
       GetFileAttributesW(Desc.LowerPath) == INVALID_FILE_ATTRIBUTES ||
       GetFileAttributesW(Marker) == INVALID_FILE_ATTRIBUTES)
@@ -2458,8 +2491,9 @@ int wmain(int argc, wchar_t **argv) {
       Result = TestDeletePublication(FALSE, TRUE);
       if (!Result)
         Result = TestDeletePublication(TRUE, TRUE);
-    } else if (!wcscmp(argv[3], L"delete-staged")) {
-      Result = TestStagedDirectoryDelete();
+    } else if (!wcscmp(argv[3], L"delete-staged") ||
+               !wcscmp(argv[3], L"delete-staged-recovered")) {
+      Result = TestStagedDirectoryDelete(!wcscmp(argv[3], L"delete-staged-recovered"));
     } else if (!wcscmp(argv[3], L"replace-lookup")) {
       Result = TestReplacementLowerLookup();
     } else if (!wcscmp(argv[3], L"rename-unknown")) {

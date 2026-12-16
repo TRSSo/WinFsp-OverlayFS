@@ -746,16 +746,12 @@ function Test-OpaqueReparseData([string] $Mount, [string] $Outside, [string] $Up
     Write-Host "PASS opaque symlink and junction data / $Phase"
 }
 
-function Test-LowerLinkMove([string] $Mount, [string] $Lower, [string] $Upper,
-                            [string] $Probe, [string] $Phase) {
+function Test-LowerLinkMove([string] $Mount, [string] $Lower, [string] $Phase) {
     $file = Join-Path $Mount 'lower-move-file'
     $dir = Join-Path $Mount 'lower-move-dir'
     $newFile = Join-Path $Mount 'lower-move-file-dest'
     $newDir = Join-Path $Mount 'lower-move-dir-dest'
     if ($Phase -eq 'write') {
-        & $Probe $Lower $Upper 'lower-link-rollback'
-        if ($LASTEXITCODE -ne 0) { throw "Lower link recovery and rollback failed: $LASTEXITCODE" }
-        Write-Host "PASS startup recovery preserves active file and directory link stages / $Lower"
         Assert-Content $Mount 'lower-move-file' 'recreated'
         Assert-Content $Mount 'lower-move-dir\value.txt' 'recreated'
         [IO.File]::Move($file, $newFile)

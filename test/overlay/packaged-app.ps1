@@ -18,6 +18,7 @@ function New-PackagedAppFixture([string] $Seed, [string] $BuildDir) {
     [IO.File]::WriteAllText((Join-Path $assets.FullName 'message.txt'), 'dwarfs asset')
     [IO.File]::WriteAllText((Join-Path $folder 'settings.ini'), 'factory')
     [IO.File]::WriteAllText((Join-Path $folder 'settings-atomic.ini'), 'factory')
+    [IO.File]::WriteAllText((Join-Path $folder 'settings-replaced.ini'), 'factory')
 }
 
 function Test-PackagedAppFixture([string] $Mount, [string] $Lower, [string] $Upper,
@@ -42,14 +43,20 @@ function Test-PackagedAppFixture([string] $Mount, [string] $Lower, [string] $Upp
     if ($upperValue) {
         Assert-Content $upperFolder 'settings.ini' $upperValue
         Assert-Content $upperFolder 'settings-atomic.ini' $upperValue
-        if ([IO.File]::Exists((Join-Path $upperFolder 'settings-atomic.tmp'))) {
-            throw 'Atomic save left a temporary file in the upper'
+        Assert-Content $upperFolder 'settings-replaced.ini' $upperValue
+        Assert-Content $upperFolder 'settings-replaced.bak' 'factory'
+        foreach ($temp in @('settings-atomic.tmp', 'settings-replaced.tmp')) {
+            if ([IO.File]::Exists((Join-Path $upperFolder $temp))) { throw "Save left a temporary file in the upper: $temp" }
         }
     } elseif ([IO.Directory]::Exists($upperFolder)) {
         throw 'Reading the factory app unexpectedly created an upper directory'
     }
     Assert-Content (Join-Path $Lower 'packaged-app') 'settings.ini' 'factory'
     Assert-Content (Join-Path $Lower 'packaged-app') 'settings-atomic.ini' 'factory'
+    Assert-Content (Join-Path $Lower 'packaged-app') 'settings-replaced.ini' 'factory'
+    if ([IO.File]::Exists((Join-Path $Lower 'packaged-app\settings-replaced.bak'))) {
+        throw 'Application save created a backup in the read-only image'
+    }
     Write-Host "PASS packaged application DLL, resource and configuration / $Label / $Phase"
 }
 

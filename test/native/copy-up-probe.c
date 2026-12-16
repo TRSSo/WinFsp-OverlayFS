@@ -433,7 +433,8 @@ int wmain(int argc, wchar_t **argv) {
   if (argc == 5 && !wcscmp(argv[1], L"--ntfs-copy-up-map-control"))
     return TestNtfsCopyUpMappedControl(argv[2], argv[3], argv[4]);
   if (argc == 6 && !wcscmp(argv[1], L"--dwarfs-large-write"))
-    return TestDwarfsLargeWrite(argv[2], argv[3], argv[4], !wcscmp(argv[5], L"write"));
+    return TestDwarfsLargeWrite(argv[2], argv[3], argv[4],
+                               !!wcscmp(argv[5], L"remount"), !wcscmp(argv[5], L"write"));
   if (argc == 6 && !wcscmp(argv[1], L"--large-sparse-offset"))
     return TestLargeSparseOffset(argv[2], argv[3], argv[4],
                                  !wcscmp(argv[5], L"write") || !wcscmp(argv[5], L"ads-write"),

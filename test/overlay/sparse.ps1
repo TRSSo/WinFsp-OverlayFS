@@ -152,6 +152,22 @@ function Test-DwarfsLargeFile($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $CopyProbe
             & $checkRead $Upper 'memfs'
         }
 
+        $coldUpper = [IO.Directory]::CreateDirectory((Join-Path $Root 'dwarfs-large-cold-upper')).FullName
+        & $CopyProbe '--compressed-upper-setup' $coldUpper
+        if ($LASTEXITCODE -ne 0) { throw 'Could not enable compression for the cold DwarFS control' }
+        $coldMount = Join-Path $Root 'dwarfs-large-cold-view'
+        $coldFile = Join-Path $coldMount $largeFileLeaf
+        $coldProcess = Start-Filesystem $OverlayExe @('-l', $lower, '-u', $coldUpper, '-m', $coldMount)
+        try {
+            Wait-Path $coldFile $coldProcess
+            & $CopyProbe '--dwarfs-large-write' $coldFile $lowerFile (Join-Path $coldUpper $largeFileLeaf) 'cold'
+            if ($LASTEXITCODE -ne 0) { throw "Cold DwarFS copy-up mapping control failed: $LASTEXITCODE" }
+            Write-Host 'PASS DwarFS copy-up without a prior mapped page returns the newly written byte'
+        } finally {
+            Stop-Filesystem $coldProcess
+        }
+        Wait-Path $coldFile $null -Unmounted
+
         foreach ($phase in @('write', 'remount')) {
             $mount = if ($phase -eq 'write') { Join-Path $Root 'dwarfs-large-write-view' } else { 'O:' }
             $file = if ($phase -eq 'write') { Join-Path $mount $largeFileLeaf } else { "O:\$largeFileLeaf" }

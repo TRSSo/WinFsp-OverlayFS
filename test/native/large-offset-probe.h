@@ -293,9 +293,9 @@ static int TestNtfsCopyUpMappedControl(PCWSTR Mounted, PCWSTR Lower, PCWSTR Back
   return 0;
 }
 
-static int TestDwarfsLargeWrite(PCWSTR Mounted, PCWSTR Lower, PCWSTR Backing, BOOL Write) {
+static int TestDwarfsLargeWrite(PCWSTR Mounted, PCWSTR Lower, PCWSTR Backing, BOOL Write, BOOL Warm) {
   if (!CheckDwarfsLargeView(Lower, 'H', NULL) ||
-      !CheckDwarfsLargeView(Mounted, Write ? 'H' : 'W', NULL))
+      ((!Write || Warm) && !CheckDwarfsLargeView(Mounted, Write ? 'H' : 'W', NULL)))
     return 1;
   if (Write && !WriteLargeMappedControl(Mounted))
     return 3;
@@ -303,7 +303,7 @@ static int TestDwarfsLargeWrite(PCWSTR Mounted, PCWSTR Lower, PCWSTR Backing, BO
   BOOL MountedOk = CheckDwarfsLargeView(Mounted, 'W', &Mapped);
   BOOL BackingOk = CheckDwarfsLargeView(Backing, 'W', NULL);
   BOOL LowerOk = CheckDwarfsLargeView(Lower, 'H', NULL);
-  if (!MountedOk || !BackingOk || !LowerOk || (Mapped != 'W' && (!Write || Mapped != 'H')))
+  if (!MountedOk || !BackingOk || !LowerOk || (Mapped != 'W' && (!Write || !Warm || Mapped != 'H')))
     return 4;
   if (Mapped != 'W') {
     /* The WinFsp view can retain the page from before copy-up. Only this

@@ -41,8 +41,8 @@ function Test-PackagedAppFixture([string] $Mount, [string] $Lower, [string] $Upp
 
     $appDbUpper = Join-Path $Upper 'packaged-app\saved.sqlite3'
     if ($Phase -eq 'remount') {
-        Invoke-PackagedSqlite $Mount @('read', 'factory,saved,cross-process')
-        Write-Host "PASS packaged SQLite committed data reopens after remount / $Label"
+        Invoke-PackagedSqlite $Mount @('recover')
+        Write-Host "PASS packaged SQLite recovers committed WAL but not uncommitted rows after remount / $Label"
     } else {
         Invoke-PackagedSqlite $Mount @('read', 'factory')
         foreach ($related in @($appDbUpper, "$appDbUpper-wal", "$appDbUpper-shm")) {
@@ -55,6 +55,11 @@ function Test-PackagedAppFixture([string] $Mount, [string] $Lower, [string] $Upp
             Invoke-PackagedSqlite $Lower @('read', 'factory')
             Write-Host "PASS packaged SQLite WAL, writer contention and checkpoint / $Label"
             Test-PackagedSqliteChild $Mount $Label
+            Test-PackagedSqliteChild $Mount $Label -Crash
+            if (!(Test-Path -LiteralPath "$appDbUpper-wal" -PathType Leaf) -or
+                (Get-Item -LiteralPath "$appDbUpper-wal").Length -eq 0) {
+                throw "SQLite crash fixture did not leave a non-empty WAL / $Label"
+            }
         }
     }
 
@@ -90,7 +95,7 @@ function Invoke-PackagedSqlite([string] $Mount, [string[]] $DbArguments) {
     if ($LASTEXITCODE -ne 0) { throw "SQLite fixture failed: $Mount $DbArguments ($LASTEXITCODE)" }
 }
 
-function Test-PackagedSqliteChild([string] $Mount, [string] $Label) {
+function Test-PackagedSqliteChild([string] $Mount, [string] $Label, [switch] $Crash) {
     $eventKey = 'Local\OverlaySqlite-' + [guid]::NewGuid()
     $readyName = "$eventKey-ready"
     $releaseName = "$eventKey-release"
@@ -102,9 +107,16 @@ function Test-PackagedSqliteChild([string] $Mount, [string] $Label) {
         $info = [Diagnostics.ProcessStartInfo]::new($path)
         $info.UseShellExecute = $false
         $info.WorkingDirectory = $root
-        foreach ($arg in @('hold', $readyName, $releaseName)) { $info.ArgumentList.Add($arg) }
+        $mode = if ($Crash) { 'crash' } else { 'hold' }
+        foreach ($arg in @($mode, $readyName, $releaseName)) { $info.ArgumentList.Add($arg) }
         $child = [Diagnostics.Process]::Start($info)
         if (!$ready.WaitOne(10000)) { throw "SQLite child never reached its lock barrier / $Label" }
+
+        if ($Crash) {
+            $child.Kill()
+            if (!$child.WaitForExit(10000)) { throw "Could not stop the SQLite crash fixture / $Label" }
+            return
+        }
 
         Invoke-PackagedSqlite $Mount @('peer')
         $null = $release.Set()

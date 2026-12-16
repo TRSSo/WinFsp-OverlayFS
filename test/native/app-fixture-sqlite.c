@@ -74,14 +74,18 @@ Done:
 
 /* Named events live outside the mounted filesystem. The parent runs a
    distinct SQLite process only after this process holds the WAL write lock. */
-static BOOL HoldWriter(sqlite3 *Db, const char *ReadyName, const char *ReleaseName) {
+static BOOL HoldWriter(sqlite3 *Db, const char *ReadyName, const char *ReleaseName, BOOL Crash) {
     HANDLE Ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, ReadyName);
     HANDLE Release = OpenEventA(SYNCHRONIZE, FALSE, ReleaseName);
-    BOOL Ok = Ready && Release &&
-              QueryText(Db, "PRAGMA journal_mode;", "wal") &&
-              RunSql(Db, "BEGIN IMMEDIATE; INSERT INTO settings VALUES('cross-process');") == SQLITE_OK &&
-              SetEvent(Ready) && WaitForSingleObject(Release, 20000) == WAIT_OBJECT_0 &&
-              RunSql(Db, "COMMIT;") == SQLITE_OK;
+    const char *Sql = Crash ?
+        "PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=0; BEGIN IMMEDIATE; "
+        "INSERT INTO settings VALUES('crash-committed'); COMMIT; BEGIN IMMEDIATE; "
+        "INSERT INTO settings VALUES('not-committed');" :
+        "BEGIN IMMEDIATE; INSERT INTO settings VALUES('cross-process');";
+    BOOL Ok = Ready && Release && QueryText(Db, "PRAGMA journal_mode;", "wal") &&
+              RunSql(Db, Sql) == SQLITE_OK && SetEvent(Ready) &&
+              WaitForSingleObject(Release, 20000) == WAIT_OBJECT_0 &&
+              RunSql(Db, Crash ? "ROLLBACK;" : "COMMIT;") == SQLITE_OK;
     if (Release)
         CloseHandle(Release);
     if (Ready)
@@ -107,11 +111,13 @@ int main(int argc, char **argv) {
         return 2;
     BOOL Seed = !strcmp(argv[1], "seed");
     BOOL Wal = !strcmp(argv[1], "wal");
+    BOOL Crash = argc == 4 && !strcmp(argv[1], "crash");
     BOOL Hold = argc == 4 && !strcmp(argv[1], "hold");
+    BOOL Recover = !strcmp(argv[1], "recover");
     BOOL Peer = !strcmp(argv[1], "peer");
     sqlite3 *Db = NULL;
     int OpenFlags = Seed ? SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE :
-                    (Wal || Hold || Peer) ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY;
+                    (Wal || Hold || Peer || Crash || Recover) ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY;
     int Result = sqlite3_open_v2(Path, &Db, OpenFlags, NULL);
     BOOL Ok = FALSE;
     if (Result != SQLITE_OK) {
@@ -121,10 +127,15 @@ int main(int argc, char **argv) {
              == SQLITE_OK;
     } else if (Wal) {
         Ok = TestWal(Db, Path);
-    } else if (Hold) {
-        Ok = HoldWriter(Db, argv[2], argv[3]);
+    } else if (Hold || Crash) {
+        Ok = HoldWriter(Db, argv[2], argv[3], Crash);
     } else if (Peer) {
         Ok = ProbeCompetingProcess(Db);
+    } else if (Recover) {
+        Ok = QueryText(Db, "SELECT group_concat(value, ',') FROM (SELECT value FROM settings ORDER BY rowid);",
+                       "factory,saved,cross-process,crash-committed") &&
+             sqlite3_wal_checkpoint_v2(Db, NULL, SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL) == SQLITE_OK &&
+             QueryText(Db, "PRAGMA integrity_check;", "ok");
     } else if (argc == 3 && !strcmp(argv[1], "read")) {
         Ok = QueryText(Db, "SELECT group_concat(value, ',') FROM (SELECT value FROM settings ORDER BY rowid);", argv[2]) &&
              QueryText(Db, "PRAGMA integrity_check;", "ok");

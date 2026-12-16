@@ -41,7 +41,7 @@ function Test-PackagedAppFixture([string] $Mount, [string] $Lower, [string] $Upp
 
     $appDbUpper = Join-Path $Upper 'packaged-app\saved.sqlite3'
     if ($Phase -eq 'remount') {
-        Invoke-PackagedSqlite $Mount @('read', 'factory,saved')
+        Invoke-PackagedSqlite $Mount @('read', 'factory,saved,cross-process')
         Write-Host "PASS packaged SQLite committed data reopens after remount / $Label"
     } else {
         Invoke-PackagedSqlite $Mount @('read', 'factory')
@@ -54,6 +54,7 @@ function Test-PackagedAppFixture([string] $Mount, [string] $Lower, [string] $Upp
             if (![IO.File]::Exists($appDbUpper)) { throw 'SQLite WAL write did not copy up the database' }
             Invoke-PackagedSqlite $Lower @('read', 'factory')
             Write-Host "PASS packaged SQLite WAL, writer contention and checkpoint / $Label"
+            Test-PackagedSqliteChild $Mount $Label
         }
     }
 
@@ -87,6 +88,42 @@ function Invoke-PackagedSqlite([string] $Mount, [string[]] $DbArguments) {
     $exe = Join-Path $Mount 'packaged-app\ovl-fixture-sqlite.exe'
     & $exe @DbArguments
     if ($LASTEXITCODE -ne 0) { throw "SQLite fixture failed: $Mount $DbArguments ($LASTEXITCODE)" }
+}
+
+function Test-PackagedSqliteChild([string] $Mount, [string] $Label) {
+    $eventKey = 'Local\OverlaySqlite-' + [guid]::NewGuid()
+    $readyName = "$eventKey-ready"
+    $releaseName = "$eventKey-release"
+    $ready = [Threading.EventWaitHandle]::new($false, 'ManualReset', $readyName)
+    $release = [Threading.EventWaitHandle]::new($false, 'ManualReset', $releaseName)
+    $child = $null
+    try {
+        $path = Join-Path $Mount 'packaged-app\ovl-fixture-sqlite.exe'
+        $info = [Diagnostics.ProcessStartInfo]::new($path)
+        $info.UseShellExecute = $false
+        $info.WorkingDirectory = $root
+        foreach ($arg in @('hold', $readyName, $releaseName)) { $info.ArgumentList.Add($arg) }
+        $child = [Diagnostics.Process]::Start($info)
+        if (!$ready.WaitOne(10000)) { throw "SQLite child never reached its lock barrier / $Label" }
+
+        Invoke-PackagedSqlite $Mount @('peer')
+        $null = $release.Set()
+        if (!$child.WaitForExit(10000) -or $child.ExitCode -ne 0) {
+            throw "SQLite child failed to commit after releasing the barrier / $Label"
+        }
+        Invoke-PackagedSqlite $Mount @('read', 'factory,saved,cross-process')
+        Write-Host "PASS second SQLite process sees committed data only and cannot compete for the write lock / $Label"
+    } finally {
+        if ($child) {
+            if (!$child.HasExited) {
+                $child.Kill()
+                $child.WaitForExit()
+            }
+            $child.Dispose()
+        }
+        $release.Dispose()
+        $ready.Dispose()
+    }
 }
 
 function Invoke-PackagedApp([string] $Mount, [string] $expected, [string] $replacement, [string] $Label) {

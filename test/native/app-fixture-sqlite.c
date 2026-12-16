@@ -72,6 +72,33 @@ Done:
     return Ok;
 }
 
+/* Named events live outside the mounted filesystem. The parent runs a
+   distinct SQLite process only after this process holds the WAL write lock. */
+static BOOL HoldWriter(sqlite3 *Db, const char *ReadyName, const char *ReleaseName) {
+    HANDLE Ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, ReadyName);
+    HANDLE Release = OpenEventA(SYNCHRONIZE, FALSE, ReleaseName);
+    BOOL Ok = Ready && Release &&
+              QueryText(Db, "PRAGMA journal_mode;", "wal") &&
+              RunSql(Db, "BEGIN IMMEDIATE; INSERT INTO settings VALUES('cross-process');") == SQLITE_OK &&
+              SetEvent(Ready) && WaitForSingleObject(Release, 20000) == WAIT_OBJECT_0 &&
+              RunSql(Db, "COMMIT;") == SQLITE_OK;
+    if (Release)
+        CloseHandle(Release);
+    if (Ready)
+        CloseHandle(Ready);
+    return Ok;
+}
+
+static BOOL ProbeCompetingProcess(sqlite3 *Db) {
+    if (!QueryText(Db, "SELECT group_concat(value, ',') FROM (SELECT value FROM settings ORDER BY rowid);", "factory,saved"))
+        return FALSE;
+    int Result = sqlite3_exec(Db, "BEGIN IMMEDIATE;", NULL, NULL, NULL);
+    if (Result == SQLITE_BUSY)
+        return TRUE;
+    fprintf(stderr, "SQLite writer in a second process expected BUSY, got %d\n", Result);
+    return FALSE;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2)
         return 1;
@@ -80,9 +107,11 @@ int main(int argc, char **argv) {
         return 2;
     BOOL Seed = !strcmp(argv[1], "seed");
     BOOL Wal = !strcmp(argv[1], "wal");
+    BOOL Hold = argc == 4 && !strcmp(argv[1], "hold");
+    BOOL Peer = !strcmp(argv[1], "peer");
     sqlite3 *Db = NULL;
     int OpenFlags = Seed ? SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE :
-                    Wal ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY;
+                    (Wal || Hold || Peer) ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY;
     int Result = sqlite3_open_v2(Path, &Db, OpenFlags, NULL);
     BOOL Ok = FALSE;
     if (Result != SQLITE_OK) {
@@ -92,6 +121,10 @@ int main(int argc, char **argv) {
              == SQLITE_OK;
     } else if (Wal) {
         Ok = TestWal(Db, Path);
+    } else if (Hold) {
+        Ok = HoldWriter(Db, argv[2], argv[3]);
+    } else if (Peer) {
+        Ok = ProbeCompetingProcess(Db);
     } else if (argc == 3 && !strcmp(argv[1], "read")) {
         Ok = QueryText(Db, "SELECT group_concat(value, ',') FROM (SELECT value FROM settings ORDER BY rowid);", argv[2]) &&
              QueryText(Db, "PRAGMA integrity_check;", "ok");

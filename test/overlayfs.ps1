@@ -21,6 +21,6 @@ function Write-InPlaceText([string] $Path, [string] $Text) {
     } finally { $file.Dispose() }
 }
 
-foreach ($suite in @('namespace', 'copyup', 'metadata', 'streams', 'reparse', 'rename', 'sparse', 'mapped-large')) {
+foreach ($suite in @('namespace', 'copyup', 'metadata', 'streams', 'reparse', 'rename', 'sparse', 'mapped-large', 'packaged-app')) {
     . (Join-Path $PSScriptRoot "overlay/$suite.ps1")
 }

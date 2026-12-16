@@ -823,6 +823,7 @@ public static class MatrixWinFsp {
     }
 
     Test-DwarfsLargeFile $root $overlayExe $dwarfsExe[0].FullName $mkdwarfsExe[0].FullName $copyProbe $owner $group
+    Test-PackagedDwarfsApp $root $overlayExe $dwarfsExe[0].FullName $mkdwarfsExe[0].FullName $owner $group
 
     New-RelativeLinkFixture $seed
     New-LowerLinkSecurityFixture $seed

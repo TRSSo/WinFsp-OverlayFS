@@ -433,8 +433,10 @@ function Test-MountedChangeTime([string] $Mount, [string] $Upper, [string] $Prob
     if ($LASTEXITCODE -ne 0) { throw "$Label mounted metadata ChangeTime differs from native ($LASTEXITCODE)" }
     & $Probe '--enum-change-time' $Mount $Upper
     if ($LASTEXITCODE -ne 0) { throw "$Label bulk directory ChangeTime differs from native ($LASTEXITCODE)" }
+    & $Probe '--exact-change-time' $Mount $Upper
+    if ($LASTEXITCODE -ne 0) { throw "$Label exact-name ChangeTime differs from native ($LASTEXITCODE)" }
     Assert-Content $Mount $name 'unchanged data'
-    Write-Host "PASS handle and bulk directory ChangeTime match native backing / $Label / $Phase"
+    Write-Host "PASS handle, bulk and exact-name ChangeTime match native backing / $Label / $Phase"
 }
 
 function Test-MountedAclEdit([string] $Mount, [string] $Upper, [string] $Lower,

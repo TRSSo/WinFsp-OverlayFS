@@ -730,6 +730,26 @@ try {
     try { Invoke-LayerCase $ntfsLower $ntfsUpper 'ntfs-ntfs' -NtfsFixtures }
     catch { $failures.Add("NTFS / NTFS: $($_.Exception.GetBaseException().Message)") }
 
+    $compressedUpper = Join-Path $root 'ntfs-compressed-upper'
+    $compressedMount = Join-Path $root 'ntfs-compressed-overlay'
+    $null = [IO.Directory]::CreateDirectory($compressedUpper)
+    & $copyProbe '--compressed-upper-setup' $compressedUpper
+    if ($LASTEXITCODE -ne 0) { throw "NTFS compressed inheritance fixture failed: $LASTEXITCODE" }
+    $compressedOverlay = Start-Filesystem $overlayExe @('-l', $ntfsLower, '-u', $compressedUpper, '-m', $compressedMount)
+    try {
+        Wait-Path (Join-Path $compressedMount 'sparse-copy-ranges.bin') $compressedOverlay
+        foreach ($probePhase in @('compressed-write', 'compressed-ads-write')) {
+            & $copyProbe '--sparse-copy-up' $compressedMount $ntfsLower $compressedUpper $probePhase
+            if ($LASTEXITCODE -ne 0) { throw "Compressed NTFS upper sparse copy-up failed ($probePhase): $LASTEXITCODE" }
+        }
+        Write-Host 'PASS compressed NTFS upper preserves sparse main and named streams'
+    } catch {
+        $failures.Add("NTFS compressed upper: $($_.Exception.GetBaseException().Message)")
+    } finally {
+        Stop-Filesystem $compressedOverlay
+    }
+    Wait-Path (Join-Path $compressedMount 'sparse-copy-ranges.bin') $null -Unmounted
+
     # The Windows mkdwarfs default owner can map to no usable Windows SID.
     # Preserve this restrictive case separately; never loosen the runtime ACL.
     $restrictiveImage = Join-Path $root 'restrictive.dwarfs'

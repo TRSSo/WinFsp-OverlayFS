@@ -3925,30 +3925,12 @@ static NTSTATUS OvlGetStreamInfo(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     return STATUS_SUCCESS;
   }
 
-  HANDLE H = Desc->Handle;
-  if (Desc->IsStream) {
-    PCWSTR Path = Desc->UpperExists ? Desc->UpperPath : Desc->LowerPath;
-    PCWSTR Suffix = StreamSuffix(Path);
-    if (!Suffix)
-      return STATUS_OBJECT_NAME_INVALID;
-    SIZE_T Count = Suffix - Path;
-    PWSTR Base = malloc((Count + 1) * sizeof(WCHAR));
-    if (!Base)
-      return STATUS_NO_MEMORY;
-    memcpy(Base, Path, Count * sizeof(WCHAR));
-    Base[Count] = L'\0';
-    H = OpenUnderlying(Base, OnDirectory, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                        FILE_OPEN_REPARSE_POINT);
-    DWORD Error = H == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
-    free(Base);
-    if (Error != ERROR_SUCCESS)
-      return W32Err(Error);
-  }
+  /* FileStreamInfo enumerates the owning file through either its main
+     handle or an ADS handle. A pathname reopen could select a different
+     file after rename or reuse of the old name. */
   PVOID List;
   DWORD Capacity;
-  NTSTATUS R = QueryBackingStreams(H, &List, &Capacity);
-  if (H != Desc->Handle)
-    CloseHandle(H);
+  NTSTATUS R = QueryBackingStreams(Desc->Handle, &List, &Capacity);
   if (!NT_SUCCESS(R))
     return R;
 

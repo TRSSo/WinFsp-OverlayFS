@@ -171,6 +171,27 @@ function Test-LargePurgeDiagnostic($Root, $Lower, $CopyProbe, [switch] $Dwarfs) 
     Wait-Path $file $null -Unmounted
 }
 
+function Test-PrimeCopyUpBeforeMap($Root, $Lower, $OverlayExe, $CopyProbe, [switch] $Dwarfs) {
+    $backend = if ($Dwarfs) { 'dwarfs' } else { 'ntfs' }
+    $upper = [IO.Directory]::CreateDirectory((Join-Path $Root "prime-copy-map-$backend-upper")).FullName
+    if ($Dwarfs) {
+        & $CopyProbe '--compressed-upper-setup' $upper
+        if ($LASTEXITCODE -ne 0) { throw 'Could not compress the DwarFS prime-copy upper' }
+    }
+    $mount = if ($Dwarfs) { 'O:' } else { Join-Path $Root 'prime-copy-map-ntfs-view' }
+    $file = if ($Dwarfs) { 'O:\huge.bin' } else { Join-Path $mount 'huge.bin' }
+    $child = Start-Filesystem $OverlayExe @('-l', $Lower, '-u', $upper, '-m', $mount)
+    try {
+        Wait-Path $file $child
+        & $CopyProbe '--prime-copy-up-before-map' $file (Join-Path $Lower 'huge.bin') (Join-Path $upper 'huge.bin') "prime-before-map-$backend"
+        if ($LASTEXITCODE -ne 0) { throw "Primed copy-up mapping failed / $backend / $LASTEXITCODE" }
+        Write-Host "PASS write-open before mapping keeps held views coherent / $backend"
+    } finally {
+        Stop-Filesystem $child
+    }
+    Wait-Path $file $null -Unmounted
+}
+
 function Test-DwarfsLargeFile($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $CopyProbe, $Owner, $Group) {
     $largeFileLeaf = 'huge.bin'
     $seed = [IO.Directory]::CreateDirectory((Join-Path $Root 'dwarfs-large-seed')).FullName
@@ -203,6 +224,7 @@ function Test-DwarfsLargeFile($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $CopyProbe
     Test-LargePurgeDiagnostic $Root $seed $CopyProbe
     Test-PurgeMappedUnlink $Root $seed $OverlayExe $CopyProbe
     Test-NoMetadataCacheMapping $Root $seed $OverlayExe $CopyProbe
+    Test-PrimeCopyUpBeforeMap $Root $seed $OverlayExe $CopyProbe
     $lower = Join-Path $Root 'dwarfs-large-lower'
     $lowerFile = Join-Path $lower $largeFileLeaf
     $dwarfsProcess = Start-Filesystem $Dwarfs @($image, 'dwarfs-large-lower', '-o', 'case_insensitive')
@@ -254,6 +276,7 @@ function Test-DwarfsLargeFile($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $CopyProbe
         }
         Wait-Path $coldFile $null -Unmounted
         Test-LargePurgeDiagnostic $Root $lower $CopyProbe -Dwarfs
+        Test-PrimeCopyUpBeforeMap $Root $lower $OverlayExe $CopyProbe -Dwarfs
 
         foreach ($phase in @('write', 'remount')) {
             $mount = if ($phase -eq 'write') { Join-Path $Root 'dwarfs-large-write-view' } else { 'O:' }

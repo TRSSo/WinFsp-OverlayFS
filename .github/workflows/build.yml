@@ -52,7 +52,7 @@ jobs:
         name: windows-mount-benchmark
         path: |
           windows-mount-bench.csv
-          windows-mount-bench.profile.csv
+          windows-mount-bench.profile-*.csv
         if-no-files-found: error
 
     - name: Upload artifact

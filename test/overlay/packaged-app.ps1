@@ -281,6 +281,56 @@ function Test-PackagedSqliteMountInterruption($Root, $Lower, $Upper, $OverlayExe
     Wait-Path $ready $null -Unmounted
 }
 
+function Test-PackagedAppProfiles($Root, $Lower, $OverlayExe, $MemfsUpper) {
+    # Two distinct roots on the same NTFS volume also catch sharing by volume identity.
+    $names = @('ntfs-a', 'ntfs-b', 'memfs')
+    $profiles = foreach ($name in $names) {
+        $mount = Join-Path $Root "app-profile-$name"
+        $upper = if ($name -eq 'memfs') { $MemfsUpper } else {
+            [IO.Directory]::CreateDirectory((Join-Path $Root "app-profile-$name-upper")).FullName
+        }
+        [pscustomobject]@{
+            Name = $name
+            Mount = $mount
+            Upper = $upper
+            Ready = Join-Path $mount 'packaged-app\ovl-fixture.exe'
+            Process = $null
+        }
+    }
+    try {
+        foreach ($profile in $profiles) {
+            $profile.Process = Start-Filesystem $OverlayExe @('-l', $Lower, '-u', $profile.Upper, '-m', $profile.Mount)
+            Wait-Path $profile.Ready $profile.Process
+        }
+
+        foreach ($profile in $profiles) {
+            # All three views remain mounted. Each next profile must still see factory data.
+            Invoke-PackagedApp $profile.Mount @('factory', $profile.Name) $profile.Name
+        }
+        foreach ($profile in $profiles) {
+            Invoke-PackagedApp $profile.Mount @($profile.Name, '-') $profile.Name
+            Assert-Content (Join-Path $profile.Upper 'packaged-app') 'settings.ini' $profile.Name
+        }
+
+        $asset = 'packaged-app\assets\message.txt'
+        $deleted = Join-Path $profiles[0].Mount $asset
+        [IO.File]::Delete($deleted)
+        if (Test-Path -LiteralPath $deleted) { throw 'Profile did not mask its deleted lower asset' }
+        foreach ($profile in $profiles[1..2]) {
+            # Loads the same asset and DLL through each unaffected mounted view.
+            Invoke-PackagedApp $profile.Mount @($profile.Name, '-') $profile.Name
+        }
+        Assert-Content $Lower $asset 'dwarfs asset'
+        Invoke-PackagedApp $Lower @('factory', '-') 'direct DwarFS after profile writes'
+        Write-Host 'PASS shared DwarFS application isolates configuration and deletions across two NTFS profiles and live MemFS'
+    } finally {
+        foreach ($profile in $profiles) {
+            if ($profile.Process) { Stop-Filesystem $profile.Process }
+        }
+    }
+    foreach ($profile in $profiles) { Wait-Path $profile.Ready $null -Unmounted }
+}
+
 function Test-PackagedDwarfsApp($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $Owner, $Group) {
     $appSeed = [IO.Directory]::CreateDirectory((Join-Path $Root 'application-seed')).FullName
     New-PackagedAppFixture $appSeed (Join-Path $Root 'app-fixture-build')
@@ -329,6 +379,10 @@ function Test-PackagedDwarfsApp($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $Owner, 
         Invoke-Memfs 'application-memfs-upper' -Body {
             param($Upper)
             & $oneCase $Upper 'memfs-restarted' 'fresh'
+        }
+        Invoke-Memfs 'application-profile-memfs' -Body {
+            param($Upper)
+            Test-PackagedAppProfiles $Root $lower $OverlayExe $Upper
         }
         $interruptedNtfs = [IO.Directory]::CreateDirectory((Join-Path $Root 'application-interruption-ntfs')).FullName
         Test-PackagedSqliteMountInterruption $Root $lower $interruptedNtfs $OverlayExe 'ntfs'

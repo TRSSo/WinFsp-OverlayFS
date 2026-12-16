@@ -434,6 +434,9 @@ static BOOL SetDirectoryProbeEa(PCWSTR Path) {
 #include "notification-probe.h"
 
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 6 && !wcscmp(argv[1], L"--locked-config-save"))
+    return TestLockedSave(argv[2], argv[3], !wcscmp(argv[4], L"-") ? NULL : argv[4],
+                          !wcscmp(argv[5], L"blocked"));
   if (argc == 4 && !wcscmp(argv[1], L"--directory-notifications"))
     return TestDirectoryNotifications(argv[2], argv[3]);
   if (argc == 8 && !wcscmp(argv[1], L"--first-writer"))

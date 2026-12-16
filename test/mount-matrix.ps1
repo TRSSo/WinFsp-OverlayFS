@@ -173,6 +173,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                     (Join-Path $Lower 'ea-directory-view')
                 if ($LASTEXITCODE -ne 0) { throw "Unexpected casing in directory name queries: $LASTEXITCODE" }
                 Write-Host "PASS directory name casing against native backing / $Label / $phase"
+                Test-UnicodeMergeNames $mount $Lower $Upper $Label $phase
                 & $copyProbe '--directory-file-ids' $mount $Lower $Upper
                 if ($LASTEXITCODE -ne 0) { throw "Directory file IDs differ from native handle IDs: $LASTEXITCODE" }
                 Write-Host "PASS native directory and handle file IDs / $Label / $phase"
@@ -580,6 +581,12 @@ try {
     $null = [IO.Directory]::CreateDirectory((Join-Path $eaView 'sub'))
     [IO.File]::WriteAllText((Join-Path $eaView 'file.bin'), 'lower EA size fixture')
     [IO.File]::WriteAllText((Join-Path $eaView 'CaseNeedle.TxT'), 'case preservation fixture')
+    $unicodeMerge = Join-Path $seed 'unicode-merge'
+    $null = [IO.Directory]::CreateDirectory($unicodeMerge)
+    [IO.File]::WriteAllText((Join-Path $unicodeMerge 'Étage.txt'), 'lower Unicode')
+    [IO.File]::WriteAllText((Join-Path $unicodeMerge 'Ömega.txt'), 'hidden lower Unicode')
+    [IO.File]::WriteAllText((Join-Path $unicodeMerge 'Café.txt'), 'composed')
+    [IO.File]::WriteAllText((Join-Path $unicodeMerge "Cafe$([char]0x0301).txt"), 'decomposed')
     [IO.File]::WriteAllText((Join-Path $seed 'id-copy-live.txt'), 'l')
     foreach ($phase in @('write', 'remount')) {
         $cacheDir = Join-Path $seed "dir-cache-$phase"

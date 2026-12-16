@@ -19,6 +19,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'restricted-upper.ps1')
 . (Join-Path $PSScriptRoot 'stage-recovery.ps1')
 . (Join-Path $PSScriptRoot 'link-security.ps1')
+. (Join-Path $PSScriptRoot 'mount-process.ps1')
 if (!$WinFspVersion -or !$WinFspArchive -or !$WinFspSha256 -or
     !$DwarfsVersion -or !$DwarfsArchive -or !$DwarfsSha256) {
     throw 'The pinned WinFsp test and DwarFS release inputs are required'
@@ -36,35 +37,6 @@ function Get-PinnedFile([string] $Url, [string] $Path, [string] $Sha256) {
     Invoke-WebRequest -Uri $Url -OutFile $Path
     if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Sha256) {
         throw "SHA256 mismatch: $Url"
-    }
-}
-
-function Start-Filesystem([string] $Exe, [string[]] $Arguments) {
-    $info = [Diagnostics.ProcessStartInfo]::new($Exe)
-    $info.UseShellExecute = $false
-    $info.WorkingDirectory = $root
-    foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
-    [Diagnostics.Process]::Start($info)
-}
-
-function Wait-Path([string] $Path, $Process, [switch] $Unmounted) {
-    $deadline = (Get-Date).AddSeconds(15)
-    while ([IO.File]::Exists($Path) -eq $Unmounted.IsPresent) {
-        if (!$Unmounted -and $Process.HasExited) { throw "Mount process exited $($Process.ExitCode): $Path" }
-        if ((Get-Date) -ge $deadline) { throw "Mount state did not change: $Path (unmount=$Unmounted)" }
-        Start-Sleep -Milliseconds 150
-    }
-}
-
-function Stop-Filesystem($Process) {
-    if (!$Process) { return }
-    try {
-        if (!$Process.HasExited) {
-            $Process.Kill($true)
-            if (!$Process.WaitForExit(5000)) { throw 'Filesystem process did not exit' }
-        }
-    } finally {
-        $Process.Dispose()
     }
 }
 

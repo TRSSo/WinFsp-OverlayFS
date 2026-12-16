@@ -174,23 +174,6 @@ int wmain(int argc, wchar_t **argv) {
     return 2;
   }
 
-  if (DebugLogFile) {
-    HANDLE LogHandle = INVALID_HANDLE_VALUE;
-    if (wcscmp(DebugLogFile, L"-") == 0)
-      LogHandle = GetStdHandle(STD_ERROR_HANDLE);
-    else
-      LogHandle = CreateFileW(DebugLogFile, GENERIC_WRITE, FILE_SHARE_READ, 0,
-                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
-
-    if (LogHandle != INVALID_HANDLE_VALUE && LogHandle != NULL) {
-      FspDebugLogSetHandle(LogHandle);
-    } else {
-      fprintf(stderr, "无法打开日志文件: %ls (错误码: %lu)\n", DebugLogFile,
-              GetLastError());
-      return 1;
-    }
-  }
-
   g_UpperRoot = NormalizeRootDir(UpperArg);
   if (!g_UpperRoot) {
     fprintf(stderr, "无效的顶层目录\n");
@@ -249,6 +232,23 @@ int wmain(int argc, wchar_t **argv) {
     if (!QueryVolumeFlags(g_UpperRoot, &Flags) || !(Flags & 0x400u)) {
       /* FILE_SUPPORTS_POSIX_UNLINK_RENAME */
       fprintf(stderr, "--posix requires POSIX unlink/rename support on the upper volume\n");
+      return 1;
+    }
+  }
+
+  if (DebugLogFile) {
+    HANDLE LogHandle = INVALID_HANDLE_VALUE;
+    if (wcscmp(DebugLogFile, L"-") == 0)
+      LogHandle = GetStdHandle(STD_ERROR_HANDLE);
+    else
+      LogHandle = CreateFileW(DebugLogFile, GENERIC_WRITE, FILE_SHARE_READ, 0,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+
+    if (LogHandle != INVALID_HANDLE_VALUE && LogHandle != NULL) {
+      FspDebugLogSetHandle(LogHandle);
+    } else {
+      fprintf(stderr, "无法打开日志文件: %ls (错误码: %lu)\n", DebugLogFile,
+              GetLastError());
       return 1;
     }
   }

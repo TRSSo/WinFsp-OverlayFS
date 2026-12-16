@@ -19,11 +19,13 @@ function Assert-OverlayUsage([int] $ExpectedExitCode, [string[]] $Arguments) {
     }
 }
 
-function Assert-OverlayRootRejected([string] $Upper, [string] $Lower, [string] $Mount, [int] $ErrorCode) {
+function Assert-OverlayRootRejected([string] $Upper, [string] $Lower, [string] $Mount, [int] $ErrorCode, [string] $DebugLog) {
     $info = [Diagnostics.ProcessStartInfo]::new($overlay)
     $info.UseShellExecute = $false
     $info.RedirectStandardError = $true
-    foreach ($arg in @('-u', $Upper, '-l', $Lower, '-m', $Mount)) {
+    $mountArgs = @('-u', $Upper, '-l', $Lower, '-m', $Mount)
+    if ($DebugLog) { $mountArgs += @('-D', $DebugLog) }
+    foreach ($arg in $mountArgs) {
         $info.ArgumentList.Add($arg)
     }
     $child = [Diagnostics.Process]::Start($info)
@@ -113,6 +115,12 @@ try {
             [IO.Directory]::Delete($junction)
         }
         Write-Host 'PASS startup rejects nested backing roots and a nested NTFS junction target (3 cases)'
+
+        $debugLog = Join-Path $root 'debug.log'
+        [IO.File]::WriteAllText($debugLog, 'previous run')
+        Assert-OverlayRootRejected -Upper $directory -Lower $file -Mount $mount -ErrorCode 267 -DebugLog $debugLog
+        if ([IO.File]::ReadAllText($debugLog) -cne 'previous run') { throw 'Invalid backing root truncated the debug log' }
+        Write-Host 'PASS startup leaves the existing debug log intact on invalid backing roots'
     } finally {
         Remove-Item -LiteralPath $root -Recurse -Force
     }

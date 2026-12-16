@@ -437,16 +437,27 @@ function Test-CopyChildSecurity([string] $Mount, [string] $Upper, [string] $Lowe
         Assert-CopySecurity $expected $backing
 
         if ($Label -eq 'ntfs-ntfs') {
+            $lowerControl = Join-Path (Join-Path $Lower $name) "acl-lower-control-$kind"
+            $original = Get-CopySecuritySnapshot $lowerControl
+            Assert-CopySecurity $original $direct
+
             $sidType = [Security.Principal.SecurityIdentifier]
-            foreach ($entry in @($direct, $backing, $mounted)) {
-                $acl = Get-Acl -LiteralPath $entry
-                $deny = @($acl.GetAccessRules($false, $true, $sidType) | Where-Object {
+            $denyCount = {
+                param([string] $Path)
+                $acl = Get-Acl -LiteralPath $Path
+                @($acl.GetAccessRules($false, $true, $sidType) | Where-Object {
                     $_.IdentityReference.Value -eq 'S-1-5-32-546' -and
                     $_.AccessControlType -eq 'Deny' -and
                     ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::CreateFiles)
-                })
-                if ($deny.Count -ne 1) {
-                    throw "Expected one inherited Guests write-deny rule on ${entry}; got $($deny.Count)"
+                }).Count
+            }
+            $nativeDenyCount = & $denyCount $lowerControl
+            if ($kind -eq 'file' -and $nativeDenyCount -ne 1) {
+                throw 'NTFS fixture did not produce the intended inherited file deny'
+            }
+            foreach ($entry in @($direct, $backing, $mounted)) {
+                if ((& $denyCount $entry) -ne $nativeDenyCount) {
+                    throw "Inherited Guests write-deny rules differ from native NTFS on $entry"
                 }
             }
         }

@@ -633,6 +633,8 @@ try {
         $guests, 'CreateFiles', 'ContainerInherit,ObjectInherit', 'None', 'Deny')
     $fixtureAcl.AddAccessRule($rule)
     Set-Acl -LiteralPath $aclFixture -AclObject $fixtureAcl
+    [IO.File]::WriteAllText((Join-Path $aclFixture 'acl-lower-control-file'), 'native lower control')
+    $null = [IO.Directory]::CreateDirectory((Join-Path $aclFixture 'acl-lower-control-directory'))
     & $copyProbe $ntfsLower $ntfsUpper 'copy-ea-failure-retry'
     if ($LASTEXITCODE -ne 0) { throw "NTFS EA failure/retry check failed: $LASTEXITCODE" }
     Write-Host 'PASS File and directory EA errors leave no upper entry; retry preserves EA on NTFS'

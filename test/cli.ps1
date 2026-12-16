@@ -19,7 +19,7 @@ function Assert-OverlayUsage([int] $ExpectedExitCode, [string[]] $Arguments) {
     }
 }
 
-function Assert-OverlayRootRejected([string] $Upper, [string] $Lower, [string] $Mount, [int] $ErrorCode, [string] $DebugLog) {
+function Get-OverlayStartupFailure([string] $Upper, [string] $Lower, [string] $Mount, [string] $DebugLog) {
     $info = [Diagnostics.ProcessStartInfo]::new($overlay)
     $info.UseShellExecute = $false
     $info.RedirectStandardError = $true
@@ -32,19 +32,26 @@ function Assert-OverlayRootRejected([string] $Upper, [string] $Lower, [string] $
     try {
         $stderr = $child.StandardError.ReadToEndAsync()
         if (!$child.WaitForExit(10000)) {
-            throw "OverlayFS did not reject backing roots: $Upper / $Lower"
+            throw "OverlayFS did not reject startup: $Upper / $Lower / $Mount"
         }
         $diagnostic = $stderr.GetAwaiter().GetResult().TrimEnd()
-        if ($child.ExitCode -ne 1 -or !$diagnostic.EndsWith(": $ErrorCode)") -or
-            (Test-Path -LiteralPath $Mount)) {
-            throw "Expected Win32 error $ErrorCode without a mount; exit $($child.ExitCode): $diagnostic"
+        if ($child.ExitCode -ne 1) {
+            throw "Expected startup to fail; exit $($child.ExitCode): $diagnostic"
         }
+        $diagnostic
     } finally {
         if (!$child.HasExited) {
             $child.Kill()
             $child.WaitForExit()
         }
         $child.Dispose()
+    }
+}
+
+function Assert-OverlayRootRejected([string] $Upper, [string] $Lower, [string] $Mount, [int] $ErrorCode, [string] $DebugLog) {
+    $diagnostic = Get-OverlayStartupFailure -Upper $Upper -Lower $Lower -Mount $Mount -DebugLog $DebugLog
+    if (!$diagnostic.EndsWith(": $ErrorCode)") -or (Test-Path -LiteralPath $Mount)) {
+        throw "Expected Win32 error $ErrorCode without a mount: $diagnostic"
     }
 }
 
@@ -121,6 +128,20 @@ try {
         Assert-OverlayRootRejected -Upper $directory -Lower $file -Mount $mount -ErrorCode 267 -DebugLog $debugLog
         if ([IO.File]::ReadAllText($debugLog) -cne 'previous run') { throw 'Invalid backing root truncated the debug log' }
         Write-Host 'PASS startup leaves the existing debug log intact on invalid backing roots'
+
+        $upper = Join-Path $root 'separate-upper'
+        $stage = Join-Path $upper ([string][char]0xF03A + 'copy-up' + [char]0xF02E)
+        $null = [IO.Directory]::CreateDirectory($stage)
+        $closedStage = Join-Path $stage '00000000-0000000000000000-00000002.tmp'
+        [IO.File]::WriteAllText($closedStage, 'closed stage')
+        $failure = Get-OverlayStartupFailure -Upper $upper -Lower $directory -Mount $file -DebugLog $debugLog
+        if (!$failure.EndsWith('C0000035')) { throw "Expected a mount collision: $failure" }
+        if ([IO.File]::ReadAllText($debugLog) -cne 'previous run' -or
+            [IO.File]::ReadAllText($closedStage) -cne 'closed stage' -or
+            [IO.File]::ReadAllText($file) -cne 'unchanged') {
+            throw 'Failed mount preflight changed the log, staging, or mount target'
+        }
+        Write-Host 'PASS occupied mount target leaves the debug log and closed copy-up stage intact'
     } finally {
         Remove-Item -LiteralPath $root -Recurse -Force
     }

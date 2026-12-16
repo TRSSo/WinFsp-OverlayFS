@@ -236,6 +236,12 @@ int wmain(int argc, wchar_t **argv) {
     }
   }
 
+  NTSTATUS R = FspFileSystemPreflight(OVL_DISK_DEVICE_NAME, MountPoint);
+  if (!NT_SUCCESS(R)) {
+    fprintf(stderr, "Preflight 失败: %08lX\n", R);
+    return 1;
+  }
+
   if (DebugLogFile) {
     HANDLE LogHandle = INVALID_HANDLE_VALUE;
     if (wcscmp(DebugLogFile, L"-") == 0)
@@ -325,11 +331,6 @@ int wmain(int argc, wchar_t **argv) {
   Iface.GetDirInfoByName = OvlGetDirInfoByName;
   Iface.DispatcherStopped = OvlDispatcherStopped;
 
-  NTSTATUS R = FspFileSystemPreflight(OVL_DISK_DEVICE_NAME, MountPoint);
-  if (!NT_SUCCESS(R)) {
-    fprintf(stderr, "Preflight 失败: %08lX\n", R);
-    return 1;
-  }
   FSP_FILE_SYSTEM *FileSystem;
   R = FspFileSystemCreate(OVL_DISK_DEVICE_NAME, &Vp, &Iface, &FileSystem);
   if (!NT_SUCCESS(R)) {

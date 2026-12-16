@@ -365,7 +365,7 @@ static NTSTATUS CopyFileRaw(PCWSTR Src, DWORD SrcAttr, PCWSTR Dst) {
   }
   SECURITY_DESCRIPTOR Sd;
   PVOID Backing;
-  R = GetCopySecurity(Src, &Sd, &Backing);
+  R = GetCopySecurity(Src, Sh, &Sd, &Backing);
   if (!NT_SUCCESS(R)) {
     CloseHandle(Sh);
     return R;

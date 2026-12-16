@@ -15,7 +15,6 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot '../scripts/download.ps1')
 . (Join-Path $PSScriptRoot 'overlayfs.ps1')
 . (Join-Path $PSScriptRoot 'posix.ps1')
 . (Join-Path $PSScriptRoot 'restricted-upper.ps1')
@@ -35,6 +34,13 @@ $sdk = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'W
 $bin = Join-Path $sdk 'bin'
 $seed = Join-Path $root 'seed'
 $null = [IO.Directory]::CreateDirectory($seed)
+
+function Get-PinnedFile([string] $Url, [string] $Path, [string] $Sha256) {
+    Invoke-WebRequest -Uri $Url -OutFile $Path
+    if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Sha256) {
+        throw "SHA256 mismatch: $Url"
+    }
+}
 
 function Invoke-Memfs([string] $Name, [scriptblock] $Body, [uint32] $MaxFileBytes = 268435456) {
     $upper = Join-Path $root $Name
@@ -130,6 +136,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             }
             if ($phase -in @('write','remount')) {
                 Test-MountedChangeTime $mount $Upper $copyProbe $Label $phase
+                Test-DataCopySecurity $mount $Upper $Lower $Label $phase $aclEdits
                 Test-MountedAclEdit $mount $Upper $Lower $Label $phase $aclEdits $copyProbe
                 foreach ($kind in @('file','directory')) {
                     $name = "ea-new-$kind"
@@ -582,6 +589,7 @@ try {
         $null = [IO.Directory]::CreateDirectory($dir)
         [IO.File]::WriteAllText((Join-Path $dir 'child.txt'), 'lower child')
     }
+    [IO.File]::WriteAllText((Join-Path $seed 'acl-data-copy.txt'), 'lower')
     [IO.File]::WriteAllText((Join-Path $seed 'acl-edit.txt'), 'file data unchanged')
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'acl-edit-dir'))
     [IO.File]::WriteAllText((Join-Path $seed 'acl-edit-dir\child.txt'), 'lower child unchanged')
@@ -649,7 +657,7 @@ try {
 
     $winfspZip = Join-Path $root $WinFspArchive
     $winfspSuite = Join-Path $root 'winfsp-suite'
-    Get-VerifiedDownload -Uri "https://github.com/winfsp/winfsp/releases/download/$WinFspVersion/$WinFspArchive" -Path $winfspZip -Sha256 $WinFspSha256
+    Get-PinnedFile "https://github.com/winfsp/winfsp/releases/download/$WinFspVersion/$WinFspArchive" $winfspZip $WinFspSha256
     Expand-Archive -LiteralPath $winfspZip -DestinationPath $winfspSuite
     $env:PATH = "$bin;$env:PATH"
 
@@ -721,7 +729,7 @@ try {
     if ($Posix) { Test-NativePosixControl $root $winfspTestExe $copyProbe }
 
     $archive = Join-Path $root $DwarfsArchive
-    Get-VerifiedDownload -Uri "https://github.com/mhx/dwarfs/releases/download/$DwarfsVersion/$DwarfsArchive" -Path $archive -Sha256 $DwarfsSha256
+    Get-PinnedFile "https://github.com/mhx/dwarfs/releases/download/$DwarfsVersion/$DwarfsArchive" $archive $DwarfsSha256
     $dwarfsTools = Join-Path $root 'dwarfs-tools'
     & 7z x $archive "-o$dwarfsTools" -y
     if ($LASTEXITCODE -ne 0) { throw "DwarFS archive extraction failed: $LASTEXITCODE" }

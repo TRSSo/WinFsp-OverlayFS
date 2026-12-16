@@ -25,19 +25,15 @@ static NTSTATUS ReadPathSecurity(PCWSTR Path, PSECURITY_DESCRIPTOR Sd, SIZE_T *S
   return R;
 }
 
-static NTSTATUS ReadLowerSecurity(PCWSTR Path, PSECURITY_DESCRIPTOR Sd, SIZE_T *Size) {
-  return ReadPathSecurity(g_LowerHasAcls ? Path : g_UpperRoot, Sd, Size);
-}
-
-static NTSTATUS GetCopySecurity(PCWSTR Lower, SECURITY_DESCRIPTOR *Sd, PVOID *Backing) {
+static NTSTATUS ReadCopySecurity(HANDLE H, SECURITY_DESCRIPTOR *Sd, PVOID *Backing) {
   SIZE_T Size = 0;
-  NTSTATUS R = ReadLowerSecurity(Lower, NULL, &Size);
+  NTSTATUS R = ReadSecurity(H, NULL, &Size);
   if (R != STATUS_BUFFER_OVERFLOW)
     return R == STATUS_SUCCESS ? STATUS_INVALID_SECURITY_DESCR : R;
   PSECURITY_DESCRIPTOR Original = malloc(Size);
   if (!Original)
     return STATUS_NO_MEMORY;
-  R = ReadLowerSecurity(Lower, Original, &Size);
+  R = ReadSecurity(H, Original, &Size);
   if (NT_SUCCESS(R)) {
     BOOL Present, Defaulted;
     PACL Dacl;
@@ -56,6 +52,21 @@ static NTSTATUS GetCopySecurity(PCWSTR Lower, SECURITY_DESCRIPTOR *Sd, PVOID *Ba
     *Backing = Original;
   else
     free(Original);
+  return R;
+}
+
+/* The data handle already carries READ_CONTROL through GENERIC_READ. If
+   the lower does not advertise ACLs, keep using the upper-root policy. */
+static NTSTATUS GetCopySecurity(PCWSTR Lower, HANDLE Source, SECURITY_DESCRIPTOR *Sd,
+                                PVOID *Backing) {
+  if (g_LowerHasAcls && Source != INVALID_HANDLE_VALUE)
+    return ReadCopySecurity(Source, Sd, Backing);
+  HANDLE H = OpenUnderlying(g_LowerHasAcls ? Lower : g_UpperRoot,
+                             TRUE, READ_CONTROL, FILE_OPEN_REPARSE_POINT);
+  if (H == INVALID_HANDLE_VALUE)
+    return W32Err(GetLastError());
+  NTSTATUS R = ReadCopySecurity(H, Sd, Backing);
+  CloseHandle(H);
   return R;
 }
 

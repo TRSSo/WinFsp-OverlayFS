@@ -209,7 +209,7 @@ static NTSTATUS StageLowerLink(const OVL_DESC *Desc, PVOID Data, DWORD Size,
 
   SECURITY_DESCRIPTOR Sd;
   PVOID Backing;
-  NTSTATUS R = GetCopySecurity(Desc->LowerPath, &Sd, &Backing);
+  NTSTATUS R = GetCopySecurity(Desc->LowerPath, INVALID_HANDLE_VALUE, &Sd, &Backing);
   if (!NT_SUCCESS(R))
     return R;
   SECURITY_ATTRIBUTES Sa = {sizeof Sa, &Sd, FALSE};

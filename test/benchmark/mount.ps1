@@ -209,14 +209,31 @@ try {
 
     # A separate binary records Win32 call timings. Do not mix its
     # instrumented timings into the ordinary startup/batch measurements.
-    $profileExe = Join-Path $WorkDir 'open-profile.exe'
-    & cl.exe /nologo /utf-8 /O2 /W3 /I (Join-Path $Sdk 'inc') (Join-Path $PSScriptRoot 'native/profile-open.c') "/Fo:$(Join-Path $WorkDir 'open-profile.obj')" /link "/LIBPATH:$(Join-Path $Sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$profileExe"
-    if ($LASTEXITCODE -ne 0) { throw 'Profile build failed' }
 
-    foreach ($workload in @('batch', 'deep', 'missing')) {
-        $profileUpper = Join-Path $WorkDir "profile-$workload-upper"
-        $profileMount = Join-Path $WorkDir "profile-$workload-mount"
-        $profilePath = [IO.Path]::ChangeExtension($ResultPath, ".profile-$workload.csv")
+    $sources = @{
+        baseline = Split-Path -Parent $source
+        current = Join-Path $PSScriptRoot '../../src'
+    }
+    $profileBinaries = @{}
+    foreach ($arm in @('baseline', 'current')) {
+        $profileExe = Join-Path $WorkDir "$arm-open-profile.exe"
+        & cl.exe /nologo /utf-8 /O2 /W3 /I (Join-Path $Sdk 'inc') /I $sources[$arm] (Join-Path $PSScriptRoot 'native/profile-open.c') "/Fo:$(Join-Path $WorkDir "$arm-open-profile.obj")" /link "/LIBPATH:$(Join-Path $Sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$profileExe"
+        if ($LASTEXITCODE -ne 0) { throw "Profile build failed: $arm" }
+        $profileBinaries[$arm] = $profileExe
+    }
+
+    $profiles = [ordered]@{
+        batch = @('current', 'batch')
+        deep = @('current', 'deep')
+        missing = @('current', 'missing')
+        'copy-up-baseline' = @('baseline', 'copy-up')
+        'copy-up-current' = @('current', 'copy-up')
+    }
+    foreach ($label in $profiles.Keys) {
+        $arm, $workload = $profiles[$label]
+        $profileUpper = Join-Path $WorkDir "profile-$label-upper"
+        $profileMount = Join-Path $WorkDir "profile-$label-mount"
+        $profilePath = [IO.Path]::ChangeExtension($ResultPath, ".profile-$label.csv")
         $null = [IO.Directory]::CreateDirectory($profileUpper)
         $token = [guid]::NewGuid().ToString('N')
         $commandName = "overlay-profile-command-$token"
@@ -224,23 +241,34 @@ try {
         $command = [Threading.EventWaitHandle]::new($false, 'AutoReset', $commandName)
         $ack = [Threading.EventWaitHandle]::new($false, 'AutoReset', $ackName)
         try {
-            $child = Start-BenchProcess $profileExe @('-l', $mounts.direct, '-u', $profileUpper, '-m', "profile-$workload-mount", $commandName, $ackName, $profilePath) $WorkDir
+            $child = Start-BenchProcess $profileBinaries[$arm] @('-l', $mounts.direct, '-u', $profileUpper, '-m', "profile-$label-mount", $commandName, $ackName, $profilePath) $WorkDir
             $processes.Add($child)
             Wait-BenchMount $child $profileMount
             $null = Get-Sample $workload $profileMount
             $null = $command.Set()
             if (!$ack.WaitOne(5000)) { throw 'Profile did not start' }
-            $traceSamples = @(1..3 | ForEach-Object { Get-Sample $workload $profileMount })
+            $traceSamples = @(1..3 | ForEach-Object { Get-Sample $workload $profileMount $_ })
             $null = $command.Set()
             if (!$ack.WaitOne(5000)) { throw 'Profile did not finish' }
             $profile = Import-Csv -LiteralPath $profilePath
-            $category = if ($workload -eq 'missing') { 'Callback.security_by_name_inclusive' } else { 'CreateFile.lower' }
+            $category = switch ($workload) {
+                'copy-up' { 'Copy.publish_rename' }
+                'missing' { 'Callback.security_by_name_inclusive' }
+                default { 'CreateFile.lower' }
+            }
             # A repeated negative lookup can be cached above the user-mode callbacks.
             $minimum = if ($workload -eq 'missing') { 1 } else { 3 * $workloads[$workload].Units }
             if ([long]($profile | Where-Object category -eq $category).calls -lt $minimum) {
-                throw "Profile did not cover the expected requests: $workload"
+                throw "Profile did not cover the expected requests: $label"
             }
-            Write-Host ("PROFILE {0} warm batches={1} operations_per_batch={2} diagnostic_median_ms={3:F3}" -f $workload, $traceSamples.Count, $workloads[$workload].Units, (Get-Median $traceSamples))
+            if ($workload -eq 'copy-up') {
+                $sample = 'copy\r03\f0063.txt'
+                $data = [IO.File]::ReadAllBytes((Join-Path $profileUpper $sample))
+                if ($data.Length -ne 128 -or $data[0] -ne 63 -or $data[64] -ne 0xA5) {
+                    throw "Copy-up profiling did not publish the expected upper data: $label"
+                }
+            }
+            Write-Host ("PROFILE {0} batches={1} operations_per_batch={2} diagnostic_median_ms={3:F3}" -f $label, $traceSamples.Count, $workloads[$workload].Units, (Get-Median $traceSamples))
             foreach ($row in ($profile | Sort-Object { [long]$_.ticks } -Descending)) {
                 if ([long]$row.calls -eq 0) { continue }
                 $ms = 1000.0 * [long]$row.ticks / [long]$row.frequency

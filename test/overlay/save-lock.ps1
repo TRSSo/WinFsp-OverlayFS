@@ -67,8 +67,8 @@ function Test-ConfigSharedReader($Mount, $Lower, $Upper, $Folder, $Probe, $Label
             # remains open. Rename it away first, without closing the reader.
             Assert-Content $dir 'shared-reader.ini' 'old-config'
             Assert-Content $dir 'shared-reader.ini.tmp' 'published-version'
-            Invoke-PackagedWriteProbe $Probe @('--locked-config-save', $target, $retired, '-', 'retry')
-            Invoke-PackagedWriteProbe $Probe @('--locked-config-save', $temp, $target, '-', 'retry')
+            Invoke-PackagedWriteProbe $Probe @('--locked-config-save', $target, $retired, '-', 'retry') | Out-Host
+            Invoke-PackagedWriteProbe $Probe @('--locked-config-save', $temp, $target, '-', 'retry') | Out-Host
             Assert-Content $dir 'shared-reader.ini.old' 'old-config'
         }
 

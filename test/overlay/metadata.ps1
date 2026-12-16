@@ -1,0 +1,59 @@
+function Test-MountedChangeTime([string] $Mount, [string] $Upper, [string] $Probe,
+                                [string] $Label, [string] $Phase) {
+    $name = 'change-time-upper-only.txt'
+    $visible = Join-Path $Mount $name
+    $backing = Join-Path $Upper $name
+    if ($Phase -eq 'write') {
+        $native = Join-Path $Upper 'change-time-native-control.txt'
+        [IO.File]::WriteAllText($backing, 'unchanged data')
+        [IO.File]::WriteAllText($native, 'unchanged data')
+        & $Probe '--test-change-time' $visible $backing $native
+    } else {
+        & $Probe '--check-change-time' $visible $backing
+    }
+    if ($LASTEXITCODE -ne 0) { throw "$Label mounted metadata ChangeTime differs from native ($LASTEXITCODE)" }
+    & $Probe '--enum-change-time' $Mount $Upper
+    if ($LASTEXITCODE -ne 0) { throw "$Label bulk directory ChangeTime differs from native ($LASTEXITCODE)" }
+    & $Probe '--exact-change-time' $Mount $Upper
+    if ($LASTEXITCODE -ne 0) { throw "$Label exact-name ChangeTime differs from native ($LASTEXITCODE)" }
+    Assert-Content $Mount $name 'unchanged data'
+    Write-Host "PASS handle, bulk and exact-name ChangeTime match native backing / $Label / $Phase"
+}
+
+function Test-MountedDirectoryCache($Mount, $Upper, $Probe, $Label, $Phase, $TimeoutMs) {
+    $leaf = "dir-cache-$Phase"
+    & $Probe '--directory-cache' (Join-Path $Mount $leaf) (Join-Path $Upper $leaf) $TimeoutMs
+    if ($LASTEXITCODE -ne 0) { throw "Mounted directory cache regression: $LASTEXITCODE" }
+    Write-Host "PASS mounted directory cache / $Label / $Phase"
+}
+
+function Test-WarmDirectoryEa($Mount, $Upper, $Probe, $Label, $Phase, $TimeoutMs) {
+    $native = Join-Path $Upper "warm-ea-native-$Phase"
+    $leaf = "warm-ea-mounted-$Phase"
+    Write-Host "Native warm directory EA / $Label / $Phase"
+    $parent = if ($Label -like '*memfs*') { 'release' } else { 'hold' }
+    & $Probe '--warm-directory-ea' $native $native $TimeoutMs $parent
+    if ($LASTEXITCODE -ne 0) { throw "Native directory EA baseline failed: $LASTEXITCODE" }
+    Write-Host "Mounted warm directory EA / $Label / $Phase"
+    & $Probe '--warm-directory-ea' (Join-Path $Mount $leaf) (Join-Path $Upper $leaf) $TimeoutMs $parent
+    if ($LASTEXITCODE -ne 0) { throw "Mounted directory EA failed to refresh: $LASTEXITCODE" }
+}
+
+function Test-MountedWriteMode($Mount, $Lower, $Upper, $CopyProbe, $Phase) {
+    if ($phase -eq 'write') {
+        & $copyProbe $Lower $Upper 'write-through-rebind'
+        if ($LASTEXITCODE -ne 0) { throw "Write-through rename rebind failed: $LASTEXITCODE" }
+        [IO.File]::WriteAllText((Join-Path $Upper 'write-mode-ads-base'), 'original main stream')
+        & $copyProbe $Lower $Upper 'write-through-overwrite'
+        if ($LASTEXITCODE -ne 0) { throw "Write-through create/overwrite failed: $LASTEXITCODE" }
+    }
+    foreach ($writeMode in 0,1) {
+        Assert-Content $mount "write-mode-file-$writeMode-moved" 'lower mode file'
+        Assert-Content $mount "write-mode-dir-$writeMode-moved\child.txt" 'lower mode child'
+        foreach ($preallocated in 0,1) {
+            Assert-Content $mount "write-mode-overwrite-p$preallocated-w$writeMode" 'w'
+            Invoke-DirectoryStreamProbe $copyProbe check (Join-Path $mount 'write-mode-ads-base') "p$preallocated-w$writeMode" 'w'
+        }
+    }
+    Assert-Content $mount 'write-mode-ads-base' 'original main stream'
+}

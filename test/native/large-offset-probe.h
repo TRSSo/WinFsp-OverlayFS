@@ -84,6 +84,27 @@ static BOOL LargeSparseShrinkRegrow(PCWSTR Path, HANDLE View, HANDLE Copy) {
          LargeSparseLayout(Copy, FALSE, LARGE_SPARSE_EOF + 1);
 }
 
+static PBYTE LargeSparseMapView(HANDLE Section, DWORD Access, LONGLONG Offset, SIZE_T *Index) {
+  SYSTEM_INFO System;
+  GetSystemInfo(&System);
+  UINT64 Start = (UINT64)Offset - (UINT64)Offset % System.dwAllocationGranularity;
+  *Index = (SIZE_T)((UINT64)Offset - Start);
+  return MapViewOfFile(Section, Access, (DWORD)(Start >> 32), (DWORD)Start, *Index + 1);
+}
+
+static BOOL LargeSparseMappedRead(HANDLE File, BYTE HighByte) {
+  HANDLE Section = CreateFileMappingW(File, NULL, PAGE_READONLY, 0, 0, NULL);
+  if (!Section)
+    return FALSE;
+  SIZE_T Index;
+  PBYTE High = LargeSparseMapView(Section, FILE_MAP_READ, LARGE_SPARSE_HIGH, &Index);
+  BOOL Ok = High && High[Index] == HighByte;
+  if (High)
+    UnmapViewOfFile(High);
+  CloseHandle(Section);
+  return Ok;
+}
+
 static int TestLargeSparseOffset(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
                                  BOOL Write, BOOL Named) {
   PCWSTR Leaf = Named ? L"\\sparse-high-offset-ads.bin" : L"\\sparse-high-offset.bin";
@@ -118,9 +139,14 @@ static int TestLargeSparseOffset(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
     goto Exit;
   View = CreateFileW(M, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
   Step = 4;
-  if (View == INVALID_HANDLE_VALUE || !LargeSparseContents(View, Write ? 'H' : 'W'))
+  if (View == INVALID_HANDLE_VALUE || !LargeSparseContents(View, Write ? 'H' : 'W') ||
+      !LargeSparseMappedRead(View, Write ? 'H' : 'W'))
     goto Exit;
   if (Write) {
+    /* A read-only mapped view of lower data must not publish an upper object. */
+    if (GetFileAttributesW(Named ? UpperMain : U) != INVALID_FILE_ATTRIBUTES ||
+        !MissingPath(GetLastError()))
+      goto Exit;
     CloseHandle(View);
     View = CreateFileW(M, GENERIC_READ | GENERIC_WRITE, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
     Step = 5;

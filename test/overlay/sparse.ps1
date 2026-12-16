@@ -9,6 +9,9 @@ function Test-MountedSparseCopy($Mount, $Lower, $Upper, $CopyProbe, $Label, $Pha
         & $copyProbe '--large-sparse-offset' $mount $Lower $Upper "ads-$phase"
         if ($LASTEXITCODE -ne 0) { throw "NTFS >4 GiB sparse ADS regression: $LASTEXITCODE" }
         Write-Host "PASS >4 GiB sparse ADS copy-up and high-offset writes / $Label / $phase"
+        if ($phase -eq 'remount') {
+            Write-Host 'PASS append-only handles use the 64-bit EOF of the file and ADS'
+        }
         & $copyProbe '--sparse-copy-up' $mount $Lower $Upper "ads-$phase"
         if ($LASTEXITCODE -ne 0) { throw "NTFS sparse named-stream copy-up regression: $LASTEXITCODE" }
         Write-Host "PASS sparse named stream retains holes without changing the main stream / $Label / $phase"

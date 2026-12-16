@@ -32,6 +32,33 @@ static BOOL LargeSparseLayout(HANDLE File) {
   return Low && High && Allocated < (1LL << 20);
 }
 
+static BOOL LargeSparseEnd(HANDLE File, LONGLONG Expected) {
+  LARGE_INTEGER Size;
+  return GetFileSizeEx(File, &Size) && Size.QuadPart == Expected;
+}
+
+static BOOL LargeSparseAppended(HANDLE File) {
+  return LargeSparseEnd(File, LARGE_SPARSE_EOF + 1) &&
+         SparseProbeByte(File, LARGE_SPARSE_LOW, FALSE, 'L') &&
+         SparseProbeByte(File, LARGE_SPARSE_HIGH, FALSE, 'W') &&
+         SparseProbeByte(File, LARGE_SPARSE_EOF - 1, FALSE, 0) &&
+         SparseProbeByte(File, LARGE_SPARSE_EOF, FALSE, 'A');
+}
+
+static BOOL LargeSparseAppend(PCWSTR Path, HANDLE View, HANDLE Copy) {
+  /* No FILE_WRITE_DATA. WinFsp and the backing file must resolve append
+     to the real 64-bit EOF rather than the current file position. */
+  HANDLE Append = CreateFileW(Path, FILE_APPEND_DATA | SYNCHRONIZE, OVL_SHARE,
+                              NULL, OPEN_EXISTING, 0, NULL);
+  if (Append == INVALID_HANDLE_VALUE)
+    return FALSE;
+  const BYTE Value = 'A';
+  DWORD Bytes;
+  BOOL Written = WriteFile(Append, &Value, 1, &Bytes, NULL) && Bytes == 1;
+  CloseHandle(Append);
+  return Written && LargeSparseAppended(View) && LargeSparseAppended(Copy);
+}
+
 static int TestLargeSparseOffset(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
                                  BOOL Write, BOOL Named) {
   PCWSTR Leaf = Named ? L"\\sparse-high-offset-ads.bin" : L"\\sparse-high-offset.bin";
@@ -81,6 +108,10 @@ static int TestLargeSparseOffset(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
   if (Copy == INVALID_HANDLE_VALUE || !LargeSparseContents(Copy, 'W') ||
       !LargeSparseLayout(Copy) || !LargeSparseContents(Source, 'H') ||
       (Named && !SparseProbePlainMain(UpperMain, FALSE)))
+    goto Exit;
+  Step = 7;
+  if (!Write && (!LargeSparseAppend(M, View, Copy) || !LargeSparseContents(Source, 'H') ||
+                  (Named && !SparseProbePlainMain(UpperMain, FALSE))))
     goto Exit;
   Step = 0;
 

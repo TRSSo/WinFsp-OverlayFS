@@ -3152,7 +3152,13 @@ static int TestFileIdsAfterCopy(PCWSTR Mount, PCWSTR Lower, PCWSTR Upper, BOOL F
       goto Done;
     printf("Copy-up with open handles: lower=%llx upper=%llx old=%llx writer=%llx\n",
            LowerId, UpperId, OldAfter, WriterId);
-    LiveIdsMatch = OldAfter == LowerId && WriterId == UpperId;
+    /* WinFsp can reuse the live name's file node and thus its lower ID.
+       Still require distinct backing data and validate both directory queries. */
+    LiveIdsMatch = OldAfter == LowerId && (WriterId == LowerId || WriterId == UpperId);
+    if (!QueryDirectoryId(Mount, Name, TRUE, &Exact) ||
+        !QueryDirectoryId(Mount, Name, FALSE, &Bulk) || UpperId != Exact || UpperId != Bulk)
+      goto Done;
+    printf("Copy-up directory IDs with handles held: bulk/exact=%llx/%llx\n", Bulk, Exact);
     CloseHandle(Writer);
     CloseHandle(Old);
     Writer = Old = INVALID_HANDLE_VALUE;

@@ -276,6 +276,8 @@ static int TestPosixMountedRename(PCWSTR Src, PCWSTR Dst, BOOL LowerTarget, BOOL
   DWORD ReadWrite = GENERIC_READ | GENERIC_WRITE;
   CHAR Before = LowerTarget ? 'l' : 't';
   CHAR SourceByte = LowerSource ? 's' : 'a';
+  BOOL CheckIds = !LowerTarget && !LowerSource;
+  ULONGLONG OldTargetId = 0, SourceId = 0;
   NTSTATUS R = STATUS_UNSUCCESSFUL;
   int Step = 1;
   OldTarget = OpenPosixProbeFile(Dst, LowerTarget ? GENERIC_READ : ReadWrite, OPEN_EXISTING);
@@ -285,6 +287,9 @@ static int TestPosixMountedRename(PCWSTR Src, PCWSTR Dst, BOOL LowerTarget, BOOL
   Source = OpenPosixProbeFile(Src, (LowerSource ? GENERIC_READ : ReadWrite) | DELETE, OPEN_EXISTING);
   if (!ReadPosixProbeByte(OldTarget, Before) || !ReadPosixProbeByte(Source, SourceByte) ||
       (LowerSource && !ReadPosixProbeByte(OldSource, SourceByte)))
+    goto End;
+  if (CheckIds && (!ProbeHandleId(OldTarget, &OldTargetId) ||
+                   !ProbeHandleId(Source, &SourceId) || OldTargetId == SourceId))
     goto End;
 
   Step = 2;
@@ -300,6 +305,18 @@ static int TestPosixMountedRename(PCWSTR Src, PCWSTR Dst, BOOL LowerTarget, BOOL
   if (!NT_SUCCESS(R) || !PosixPathIs(Src, 0) ||
       !PosixPathIs(Dst, SourceByte) || !ReadPosixProbeByte(OldTarget, Before))
     goto End;
+  if (CheckIds) {
+    HANDLE Current = OpenPosixProbeFile(Dst, GENERIC_READ, OPEN_EXISTING);
+    ULONGLONG OldAfter = 0, CurrentId = 0;
+    BOOL Match = ProbeHandleId(OldTarget, &OldAfter) && ProbeHandleId(Current, &CurrentId) &&
+        OldAfter == OldTargetId && CurrentId == SourceId;
+    if (Current != INVALID_HANDLE_VALUE)
+      CloseHandle(Current);
+    printf("Mounted POSIX replacement IDs: old=%llx source=%llx reopened=%llx\n",
+           OldAfter, SourceId, CurrentId);
+    if (!Match)
+      goto End;
+  }
 
   Step = 3;
   HANDLE Writer = Source;

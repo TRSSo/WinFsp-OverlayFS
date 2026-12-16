@@ -1257,7 +1257,9 @@ static BOOL TestLinkRecovery(HANDLE Stage) {
   return Ok;
 }
 
-static int TestLowerLinkRollback(BOOL Directory) {
+static NTSTATUS NTAPI DenyEaWrite(HANDLE H, PIO_STATUS_BLOCK Io, PVOID B, ULONG L);
+
+static int TestLowerLinkRollback(BOOL Directory, BOOL EaFailure) {
   static WCHAR OldFile[] = L"\\lower-move-file", NewFile[] = L"\\lower-move-file-dest";
   static WCHAR OldDir[] = L"\\lower-move-dir", NewDir[] = L"\\lower-move-dir-dest";
   PWSTR Old = Directory ? OldDir : OldFile, New = Directory ? NewDir : NewFile;
@@ -1275,16 +1277,21 @@ static int TestLowerLinkRollback(BOOL Directory) {
   if (!Marker || !Destination)
     return 108;
 
-  FailLinkPublication = TRUE;
+  OVL_SET_EA SetEa = g_SetEa;
+  if (EaFailure)
+    g_SetEa = DenyEaWrite;
+  else
+    FailLinkPublication = TRUE;
   SawSafeLinkRecovery = FALSE;
   R = OvlRename(NULL, Desc, Old, New, FALSE);
   FailLinkPublication = FALSE;
-  if (!SawSafeLinkRecovery) {
+  g_SetEa = SetEa;
+  if (!EaFailure && !SawSafeLinkRecovery) {
     fprintf(stderr, "Startup cleanup did not preserve the active lower %s link stage\n",
             Directory ? "directory" : "file");
     return 109;
   }
-  if (R != W32Err(ERROR_SHARING_VIOLATION) || Desc->UpperExists ||
+  if (R != (EaFailure ? STATUS_ACCESS_DENIED : W32Err(ERROR_SHARING_VIOLATION)) || Desc->UpperExists ||
       GetFileAttributesW(Marker) != INVALID_FILE_ATTRIBUTES ||
       GetFileAttributesW(Destination) != INVALID_FILE_ATTRIBUTES) {
     fprintf(stderr, "Failed lower link rename lost rollback state: 0x%08lX\n", (ULONG)R);
@@ -1618,20 +1625,16 @@ static int TestNativeLinkEa(PCWSTR Path) {
       Tag.ReparseTag == IO_REPARSE_TAG_SYMLINK;
   printf("Native NTFS link EA: set=%08lX query=%08lX bytes=%llu\n",
          (ULONG)Set, (ULONG)Query, (unsigned long long)Io.Information);
-  /* Leave the link fixture unchanged for the independent DACL move check. */
-  Entry[6] = 0;
-  Set = g_SetEa(H, &Io, Entry, sizeof Entry - 1);
   CloseHandle(H);
-  return Good && NT_SUCCESS(Set) ? 0 : 226;
+  return Good ? 0 : 226;
 }
 
 /* The DwarFS fixture has one or more real entries. Match the full list
    length and bytes, using zeroed buffers for backing alignment padding. */
-static int MatchBackingEas(PCWSTR Source, PCWSTR Copy) {
-  HANDLE L = CreateFileW(Source, FILE_READ_EA, OVL_SHARE, NULL, OPEN_EXISTING,
-                          FILE_FLAG_BACKUP_SEMANTICS, NULL);
-  HANDLE U = CreateFileW(Copy, FILE_READ_EA, OVL_SHARE, NULL, OPEN_EXISTING,
-                          FILE_FLAG_BACKUP_SEMANTICS, NULL);
+static int MatchBackingEas(PCWSTR Source, PCWSTR Copy, BOOL Link) {
+  DWORD Flags = FILE_FLAG_BACKUP_SEMANTICS | (Link ? FILE_FLAG_OPEN_REPARSE_POINT : 0);
+  HANDLE L = CreateFileW(Source, FILE_READ_EA, OVL_SHARE, NULL, OPEN_EXISTING, Flags, NULL);
+  HANDLE U = CreateFileW(Copy, FILE_READ_EA, OVL_SHARE, NULL, OPEN_EXISTING, Flags, NULL);
   BOOL Same = FALSE;
   if (L != INVALID_HANDLE_VALUE && U != INVALID_HANDLE_VALUE) {
     IO_STATUS_BLOCK A = {0}, B = {0};
@@ -2505,8 +2508,8 @@ int wmain(int argc, wchar_t **argv) {
     return LoadEaFunctions() ? TestNativeLinkEa(argv[2]) : 150;
   if (argc == 4 && !wcscmp(argv[1], L"--native-ea"))
     return LoadEaFunctions() ? NativeEaProbe(argv[2], argv[3]) : 150;
-  if (argc == 4 && !wcscmp(argv[1], L"--match-eas"))
-    return LoadEaFunctions() ? MatchBackingEas(argv[2], argv[3]) : 150;
+  if (argc == 4 && (!wcscmp(argv[1], L"--match-eas") || !wcscmp(argv[1], L"--match-link-eas")))
+    return LoadEaFunctions() ? MatchBackingEas(argv[2], argv[3], !wcscmp(argv[1], L"--match-link-eas")) : 150;
   if (argc == 6 && !wcscmp(argv[1], L"--directory-stream"))
     return DirectoryStreamProbe(argv[2], argv[3], argv[4], argv[5]);
   if (argc == 3 && !wcscmp(argv[1], L"--guid-identity"))
@@ -2554,9 +2557,13 @@ int wmain(int argc, wchar_t **argv) {
     } else if (!wcscmp(argv[3], L"copy-source-time")) {
       Result = TestCopySourceTimeError();
     } else if (!wcscmp(argv[3], L"lower-link-rollback")) {
-      Result = TestLowerLinkRollback(FALSE);
+      Result = TestLowerLinkRollback(FALSE, FALSE);
       if (!Result)
-        Result = TestLowerLinkRollback(TRUE);
+        Result = TestLowerLinkRollback(TRUE, FALSE);
+    } else if (!wcscmp(argv[3], L"lower-link-ea-rollback")) {
+      Result = TestLowerLinkRollback(FALSE, TRUE);
+      if (!Result)
+        Result = TestLowerLinkRollback(TRUE, TRUE);
     } else if (!wcscmp(argv[3], L"append-interleaving")) {
       Result = TestAppendInterleaving(FALSE);
       if (!Result)

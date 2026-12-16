@@ -2749,9 +2749,17 @@ static BOOL ExactDirectoryRecord(PCWSTR Path, PCWSTR Name, PLONGLONG Time, PLONG
                                (FILE_INFORMATION_CLASS)2, TRUE, &Exact, TRUE);
   CloseHandle(H);
   const FILE_FULL_DIR_INFO *Entry = (PVOID)Buffer;
+  /* These probes compare metadata through case-insensitive mounts;
+     exact queries can return a different spelling of the same name. */
   if (!NT_SUCCESS(R) || Io.Information < FIELD_OFFSET(FILE_FULL_DIR_INFO, FileName) + Length ||
-      Entry->FileNameLength != Length || memcmp(Entry->FileName, Name, Length))
+      Entry->FileNameLength != Length ||
+      CompareStringOrdinal(Entry->FileName, (int)(Length / sizeof(WCHAR)),
+                           Name, (int)(Length / sizeof(WCHAR)), TRUE) != CSTR_EQUAL) {
+    if (EaSize)
+      fprintf(stderr, "Exact directory EA %ls [%ls]: status=%08lX bytes=%llu\n",
+              Path, Name, (ULONG)R, (unsigned long long)Io.Information);
     return FALSE;
+  }
   if (Time)
     *Time = Entry->ChangeTime.QuadPart;
   if (Allocation)
@@ -2875,7 +2883,87 @@ Done:
   return Result;
 }
 
+static BOOL ReadDirectoryEaPair(PCWSTR Root, PCWSTR Name, DWORD Size[2]) {
+  BOOL Bulk = DirectoryRecord(Root, Name, NULL, NULL, Size);
+  DWORD BulkError = Bulk ? 0 : GetLastError();
+  BOOL Exact = ExactDirectoryRecord(Root, Name, NULL, NULL, Size + 1);
+  if (!Bulk || !Exact)
+    fprintf(stderr, "Directory EA %ls [%ls]: bulk=%d (Win32 %lu) exact=%d\n",
+            Root, Name, Bulk, BulkError, Exact);
+  return Bulk && Exact;
+}
+
+static BOOL ReadEaSizeFromHandle(PCWSTR Path, DWORD *Size) {
+  HANDLE H = CreateFileW(Path, FILE_READ_EA | SYNCHRONIZE, OVL_SHARE, NULL, OPEN_EXISTING,
+                         FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (H == INVALID_HANDLE_VALUE)
+    return FALSE;
+  IO_STATUS_BLOCK Io = {0};
+  NTSTATUS R = g_QueryInfo(H, &Io, Size, sizeof *Size, (FILE_INFORMATION_CLASS)7);
+  CloseHandle(H);
+  return NT_SUCCESS(R);
+}
+
+static BOOL SetDirectoryProbeEa(PCWSTR Path) {
+  BYTE Entry[] = {0,0,0,0, 0,6,1,0, 'S','I','Z','E','U','P',0, 42};
+  HANDLE H = CreateFileW(Path, FILE_WRITE_EA | SYNCHRONIZE, OVL_SHARE, NULL, OPEN_EXISTING,
+                         FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (H == INVALID_HANDLE_VALUE) {
+    fprintf(stderr, "Cannot open %ls for EA: %lu\n", Path, GetLastError());
+    return FALSE;
+  }
+  IO_STATUS_BLOCK Io = {0};
+  NTSTATUS R = g_SetEa(H, &Io, Entry, sizeof Entry);
+  CloseHandle(H);
+  if (!NT_SUCCESS(R))
+    fprintf(stderr, "Cannot set EA on %ls: %08lX\n", Path, (ULONG)R);
+  return NT_SUCCESS(R);
+}
+
+static int TestLowerDirectoryEaSizes(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper, BOOL FirstMount) {
+  BOOL Good = TRUE;
+  const PCWSTR Names[] = {L"file.bin", L"sub"};
+  for (SIZE_T I = 0; I < ARRAYSIZE(Names); ++I) {
+    PCWSTR Name = Names[I];
+    PWSTR UpperPath = StrCat3(Upper, L"\\", Name);
+    PWSTR MountedPath = StrCat3(Mounted, L"\\", Name);
+    DWORD LowerSize[2] = {0}, Before[2] = {0}, UpperSize[2] = {0}, After[2] = {0}, Original[2] = {0};
+    DWORD CurrentSize = 0;
+    BOOL Ok = UpperPath && MountedPath && ReadDirectoryEaPair(Lower, Name, LowerSize);
+    if (Ok && FirstMount) {
+      BOOL Listed = ReadDirectoryEaPair(Mounted, Name, Before);
+      DWORD UpperAttributes = GetFileAttributesW(UpperPath);
+      DWORD UpperError = UpperAttributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0;
+      Ok = Listed && !memcmp(LowerSize, Before, sizeof Before) && MissingPath(UpperError);
+      if (!Ok)
+        fprintf(stderr, "Lower EA fixture %ls: mounted listed=%d upper attr=%08lX Win32=%lu\n",
+                Name, Listed, UpperAttributes, UpperError);
+      printf("Lower directory EA %ls: native=%lu/%lu mounted=%lu/%lu\n",
+             Name, LowerSize[0], LowerSize[1], Before[0], Before[1]);
+      Ok = Ok && SetDirectoryProbeEa(MountedPath);
+    }
+    /* NTFS bulk enumeration can report the pre-edit size for a just
+       copied directory. Use a fresh backing handle as the reference, and
+       independently require both mounted query paths to be current. */
+    Ok = Ok && ReadEaSizeFromHandle(UpperPath, &CurrentSize) && CurrentSize &&
+        ReadDirectoryEaPair(Upper, Name, UpperSize) && UpperSize[1] == CurrentSize &&
+        (!FirstMount || CurrentSize != Before[1]) &&
+        ReadDirectoryEaPair(Mounted, Name, After) &&
+        After[0] == CurrentSize && After[1] == CurrentSize &&
+        ReadDirectoryEaPair(Lower, Name, Original) && !memcmp(LowerSize, Original, sizeof Original);
+    printf("Copied directory EA %ls: upper handle=%lu bulk/exact=%lu/%lu mounted=%lu/%lu lower=%lu/%lu\n",
+           Name, CurrentSize, UpperSize[0], UpperSize[1], After[0], After[1], Original[0], Original[1]);
+    Good = Good && Ok;
+    free(MountedPath);
+    free(UpperPath);
+  }
+  return Good ? 0 : 239;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 6 && !wcscmp(argv[1], L"--lower-directory-ea-sizes"))
+    return LoadEaFunctions() && g_QueryDirectory ?
+        TestLowerDirectoryEaSizes(argv[2], argv[3], argv[4], !wcscmp(argv[5], L"write")) : 150;
   if (argc == 5 && !wcscmp(argv[1], L"--sparse-allocation"))
     return LoadEaFunctions() && g_QueryDirectory ?
         TestSparseAllocation(argv[2], argv[3], !wcscmp(argv[4], L"write")) : 150;

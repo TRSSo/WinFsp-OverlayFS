@@ -370,6 +370,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-RelativeLinks $mount $Upper $Lower $phase
                 Test-UpperLinkMutation $mount $copyProbe $phase
                 Test-MountedLinkSecurity $mount $Upper $copyProbe $Label $phase $linkAclEdits
+                Test-LowerLinkSecurity $mount $Upper $Lower $copyProbe $Label $phase
                 Test-LowerLinkMove $mount $Lower $phase
                 Test-VolumeAbsoluteLinks $mount $Lower $copyProbe $phase
                 Test-OpaqueReparseData $mount (Join-Path $root "$Label-host-targets") $Upper $copyProbe $phase
@@ -614,6 +615,7 @@ try {
     $ntfsLower = Join-Path $root 'ntfs-lower'
     Copy-Item -LiteralPath $seed -Destination $ntfsLower -Recurse
     New-RelativeLinkFixture $ntfsLower
+    New-LowerLinkSecurityFixture $ntfsLower
     New-PosixNtfsFixture $ntfsLower
     Invoke-DirectoryStreamProbe $copyProbe set (Join-Path $ntfsLower 'directory-ads') Preserved 'lower directory stream'
     $adsDeleteLower = Join-Path $ntfsLower 'ads-delete-lower.txt'
@@ -709,6 +711,7 @@ public static class MatrixWinFsp {
     }
 
     New-RelativeLinkFixture $seed
+    New-LowerLinkSecurityFixture $seed
     $image = Join-Path $root 'fixture.dwarfs'
     & $mkdwarfsExe[0].FullName -i $seed -o $image "--set-owner=$owner" "--set-group=$group" '--chmod=u+w'
     if ($LASTEXITCODE -ne 0) { throw 'mkdwarfs failed' }

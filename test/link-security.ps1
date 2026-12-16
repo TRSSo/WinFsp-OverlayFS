@@ -55,3 +55,50 @@ function Test-MountedLinkSecurity([string] $Mount, [string] $Upper, [string] $Pr
     }
     Write-Host "PASS upper link ACL edits do not follow symlinks / $Label / $Phase"
 }
+
+function New-LowerLinkSecurityFixture([string] $Root) {
+    [IO.File]::WriteAllText((Join-Path $Root 'acl-lower-target.txt'), 'lower file target')
+    $directory = Join-Path $Root 'acl-lower-target-dir'
+    $null = [IO.Directory]::CreateDirectory($directory)
+    [IO.File]::WriteAllText((Join-Path $directory 'value.txt'), 'lower directory target')
+
+    $null = [IO.File]::CreateSymbolicLink((Join-Path $Root 'acl-lower-link-file'), 'acl-lower-target.txt')
+    $null = [IO.Directory]::CreateSymbolicLink((Join-Path $Root 'acl-lower-link-dir'), 'acl-lower-target-dir')
+}
+
+function Test-LowerLinkSecurity([string] $Mount, [string] $Upper, [string] $Lower,
+                                [string] $Probe, [string] $Label, [string] $Phase) {
+    foreach ($kind in @('file', 'dir')) {
+        $name = "acl-lower-link-$kind"
+        $targetName = if ($kind -eq 'dir') { 'acl-lower-target-dir' } else { 'acl-lower-target.txt' }
+        $target = Join-Path $Lower $targetName
+        $link = Join-Path $Mount $name
+        $source = Join-Path $Lower $name
+        $sourceDacl = Get-LinkDacl $Probe $source
+        $targetDacl = Get-LinkDacl $Probe $target
+        $mountedDacl = Get-LinkDacl $Probe $link
+
+        $acl = if ($kind -eq 'dir') {
+            [Security.AccessControl.DirectorySecurity]::new()
+        } else {
+            [Security.AccessControl.FileSecurity]::new()
+        }
+        $access = [Security.AccessControl.AccessControlSections]::Access
+        $acl.SetSecurityDescriptorSddlForm($mountedDacl, $access)
+        $acl.SetAccessRuleProtection($true, $true)
+        $guests = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-546')
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($guests, 'WriteData', 'Deny'))
+        & $Probe '--deny-lower-link-dacl' $link ($acl.GetSecurityDescriptorSddlForm($access))
+        if ($LASTEXITCODE -ne 0) { throw "$Label did not refuse an edit to lower link object $name" }
+        if (@(Get-ChildItem -LiteralPath $Upper -Name -Force -Filter $name).Count -or
+            @(Get-ChildItem -LiteralPath $Upper -Name -Force -Filter $targetName).Count -or
+            (Get-LinkDacl $Probe $source) -ne $sourceDacl -or
+            (Get-LinkDacl $Probe $target) -ne $targetDacl -or
+            (Get-LinkDacl $Probe $link) -ne $mountedDacl) {
+            throw "$Label rejected edit changed a lower link, its target or the upper namespace"
+        }
+    }
+    Assert-Content $Mount 'acl-lower-link-file' 'lower file target'
+    Assert-Content $Mount 'acl-lower-link-dir\value.txt' 'lower directory target'
+    Write-Host "PASS lower link ACL edits are rejected without copy-up / $Label / $Phase"
+}

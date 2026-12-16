@@ -96,7 +96,7 @@ Done:
   return Result;
 }
 
-static int TestLockedSave(PCWSTR Temp, PCWSTR Target, PCWSTR Backup, BOOL ExpectSharingViolation) {
+static int TestLockedSave(PCWSTR Temp, PCWSTR Target, PCWSTR Backup, PCWSTR Mode) {
   BOOL Ok = Backup ?
       ReplaceFileW(Target, Temp, Backup, 0, NULL, NULL) :
       MoveFileExW(Temp, Target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
@@ -104,6 +104,8 @@ static int TestLockedSave(PCWSTR Temp, PCWSTR Target, PCWSTR Backup, BOOL Expect
   printf("Config publication via %s: Win32 %lu\n", Backup ? "ReplaceFileW" : "MoveFileExW", Error);
   /* MoveFileExW can translate a busy destination into ACCESS_DENIED (including on NTFS).
    * The caller verifies no publication before retrying without the conflicting handle. */
-  return ExpectSharingViolation ?
+  if (!wcscmp(Mode, L"observe"))
+    return (int)Error;
+  return !wcscmp(Mode, L"blocked") ?
       (Error != ERROR_SHARING_VIOLATION && Error != ERROR_ACCESS_DENIED) : !Ok;
 }

@@ -2327,6 +2327,7 @@ static BOOL ProbeHandleId(HANDLE H, ULONGLONG *Id) {
 
 #include "posix-probe.h"
 #include "volume-probe.h"
+#include "write-through-probe.h"
 
 static int TestLegacyUpperRename(PCWSTR Src, PCWSTR Dst, PCWSTR UpperSrc, PCWSTR Moved,
                                  BOOL Replace, BOOL Directory) {
@@ -3401,6 +3402,8 @@ int wmain(int argc, wchar_t **argv) {
         Result = TestAllocationCleanup(TRUE, TRUE);
     } else if (!wcscmp(argv[3], L"lookup")) {
       Result = TestNamedLookup();
+    } else if (!wcscmp(argv[3], L"write-through-rebind")) {
+      Result = TestWriteThroughRebind();
     } else if (!wcscmp(argv[3], L"rename-lookup")) {
       Result = TestRenameLookupError();
     } else if (!wcscmp(argv[3], L"rename-late-lower-directory")) {

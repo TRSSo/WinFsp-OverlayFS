@@ -131,6 +131,21 @@ function Test-PurgeMappedUnlink($Root, $Lower, $OverlayExe, $CopyProbe) {
     }
 }
 
+function Test-NoMetadataCacheMapping($Root, $Lower, $OverlayExe, $CopyProbe) {
+    $upper = [IO.Directory]::CreateDirectory((Join-Path $Root 'mapped-no-metadata-cache-upper')).FullName
+    $mount = Join-Path $Root 'mapped-no-metadata-cache-view'
+    $mounted = Join-Path $mount 'held-map.bin'
+    $child = Start-Filesystem $OverlayExe @('-l', $Lower, '-u', $upper, '-m', $mount, '-i', '0')
+    try {
+        Wait-Path $mounted $child
+        & $CopyProbe '--held-mapping-control' $mounted (Join-Path $Lower 'held-map.bin') (Join-Path $upper 'held-map.bin') 'metadata-cache-off'
+        if ($LASTEXITCODE -ne 0) { throw 'Copy-up with metadata cache disabled failed' }
+    } finally {
+        Stop-Filesystem $child
+    }
+    Wait-Path $mounted $null -Unmounted
+}
+
 function Test-LargePurgeDiagnostic($Root, $Lower, $CopyProbe, [switch] $Dwarfs) {
     $label = if ($Dwarfs) { 'dwarfs' } else { 'ntfs' }
     $leaf = 'huge.bin'
@@ -187,6 +202,7 @@ function Test-DwarfsLargeFile($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $CopyProbe
     Wait-Path $controlFile $null -Unmounted
     Test-LargePurgeDiagnostic $Root $seed $CopyProbe
     Test-PurgeMappedUnlink $Root $seed $OverlayExe $CopyProbe
+    Test-NoMetadataCacheMapping $Root $seed $OverlayExe $CopyProbe
     $lower = Join-Path $Root 'dwarfs-large-lower'
     $lowerFile = Join-Path $lower $largeFileLeaf
     $dwarfsProcess = Start-Filesystem $Dwarfs @($image, 'dwarfs-large-lower', '-o', 'case_insensitive')

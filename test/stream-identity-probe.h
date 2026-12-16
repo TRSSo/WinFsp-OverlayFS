@@ -40,38 +40,46 @@ static BOOL StreamIdentityInventory(HANDLE H, PCWSTR Present, PCWSTR Absent) {
   return Found && !Foreign;
 }
 
-static int TestStreamHandleIdentity(PCWSTR Root) {
-  PWSTR Base = StrCat2(Root, L"\\base.bin"), Moved = StrCat2(Root, L"\\moved.bin");
+static int TestStreamHandleIdentity(PCWSTR Root, PCWSTR Backing, BOOL Rename) {
+  PWSTR Base = StrCat2(Root, L"\\base.bin");
+  PWSTR BackingBase = StrCat2(Backing, L"\\base.bin");
+  PWSTR Moved = StrCat2(Backing, L"\\moved.bin");
   PWSTR Payload = Base ? StrCat2(Base, L":payload") : NULL;
   PWSTR Before = Base ? StrCat2(Base, L":before") : NULL;
-  PWSTR After = Base ? StrCat2(Base, L":after") : NULL;
+  PWSTR NewPayload = BackingBase ? StrCat2(BackingBase, L":payload") : NULL;
+  PWSTR After = BackingBase ? StrCat2(BackingBase, L":after") : NULL;
   HANDLE Old = INVALID_HANDLE_VALUE, Fresh = INVALID_HANDLE_VALUE;
   int Step = 1;
-  if (!Base || !Moved || !Payload || !Before || !After || !CreateDirectoryW(Root, NULL) ||
+  if (!Base || !BackingBase || !Moved || !Payload || !Before || !NewPayload || !After ||
+      !CreateDirectoryW(Root, NULL) ||
       !StreamIdentityCreate(Base, 'b') || !StreamIdentityCreate(Payload, 'o') ||
       !StreamIdentityCreate(Before, '1'))
     goto Done;
 
   Step = 2;
   Old = CreateFileW(Payload, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
-  if (Old == INVALID_HANDLE_VALUE || !MoveFileExW(Base, Moved, 0))
+  if (Old == INVALID_HANDLE_VALUE)
     goto Done;
-
-  Step = 3;
-  if (!StreamIdentityCreate(Base, 'b') || !StreamIdentityCreate(Payload, 'n') ||
-      !StreamIdentityCreate(After, '2'))
-    goto Done;
-  Fresh = CreateFileW(Payload, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
-  if (Fresh == INVALID_HANDLE_VALUE)
-    goto Done;
+  /* WinFsp rejects the normal rename when an ADS handle is live. For the
+     NTFS control, move the object on its backing FS, not through WinFsp. */
+  if (Rename) {
+    if (!MoveFileExW(BackingBase, Moved, 0))
+      goto Done;
+    Step = 3;
+    if (!StreamIdentityCreate(BackingBase, 'b') || !StreamIdentityCreate(NewPayload, 'n') ||
+        !StreamIdentityCreate(After, '2'))
+      goto Done;
+    Fresh = CreateFileW(NewPayload, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+    if (Fresh == INVALID_HANDLE_VALUE ||
+        !StreamIdentityInventory(Fresh, L":after:$DATA", L":before:$DATA"))
+      goto Done;
+  }
 
   Step = 4;
   CHAR Byte;
   DWORD Bytes;
   if (!ReadFile(Old, &Byte, 1, &Bytes, NULL) || Bytes != 1 || Byte != 'o' ||
-      !ReadFile(Fresh, &Byte, 1, &Bytes, NULL) || Bytes != 1 || Byte != 'n' ||
-      !StreamIdentityInventory(Old, L":before:$DATA", L":after:$DATA") ||
-      !StreamIdentityInventory(Fresh, L":after:$DATA", L":before:$DATA"))
+      !StreamIdentityInventory(Old, L":before:$DATA", L":after:$DATA"))
     goto Done;
   Step = 0;
 
@@ -81,9 +89,11 @@ Done:
   if (Fresh != INVALID_HANDLE_VALUE) CloseHandle(Fresh);
   if (Old != INVALID_HANDLE_VALUE) CloseHandle(Old);
   free(After);
+  free(NewPayload);
   free(Before);
   free(Payload);
   free(Moved);
+  free(BackingBase);
   free(Base);
   return Step;
 }

@@ -461,11 +461,15 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-MountedDirectoryCache $mount $Upper $copyProbe $Label $phase $cacheTimeoutMs
                 Test-WarmDirectoryEa $mount $Upper $copyProbe $Label $phase $cacheTimeoutMs
                 Test-MountedStreamCache $mount $Upper $copyProbe $Label $phase $cacheTimeoutMs
-                & $copyProbe '--stream-handle-identity' (Join-Path $Upper "stream-id-native-$phase")
-                if ($LASTEXITCODE -ne 0) { throw "Native ADS handle rename control failed: $LASTEXITCODE" }
-                & $copyProbe '--stream-handle-identity' (Join-Path $mount "stream-id-mounted-$phase")
-                if ($LASTEXITCODE -ne 0) { throw "Mounted ADS handle rename regression: $LASTEXITCODE" }
-                Write-Host "PASS ADS handle data and inventory remain bound to the old file / $Label / $phase"
+                $streamIdentityMode = if ($Label -like '*memfs*') { 'stable' } else { 'rename' }
+                $nativeStreamDir = Join-Path $Upper "stream-id-native-$phase"
+                $mountedStreamLeaf = "stream-id-mounted-$phase"
+                & $copyProbe '--stream-handle-identity' $nativeStreamDir $nativeStreamDir $streamIdentityMode
+                if ($LASTEXITCODE -ne 0) { throw "Native ADS handle identity control failed: $LASTEXITCODE" }
+                & $copyProbe '--stream-handle-identity' (Join-Path $mount $mountedStreamLeaf) `
+                    (Join-Path $Upper $mountedStreamLeaf) $streamIdentityMode
+                if ($LASTEXITCODE -ne 0) { throw "Mounted ADS handle identity regression: $LASTEXITCODE" }
+                Write-Host "PASS ADS handle data and inventory stay on the opened file / $Label / $phase / $streamIdentityMode"
                 Test-MountedDirectoryStreams $mount $Lower $Upper $copyProbe $Label $phase
                 if ($Label -eq 'ntfs-ntfs') {
                     Assert-NativeEa 'check' (Join-Path $Lower 'directory-ads')

@@ -3345,8 +3345,8 @@ int wmain(int argc, wchar_t **argv) {
                             !wcscmp(argv[5], L"release")) : 150;
   if (argc == 5 && !wcscmp(argv[1], L"--directory-cache"))
     return TestMountedDirectoryCache(argv[2], argv[3], wcstoul(argv[4], NULL, 10));
-  if (argc == 3 && !wcscmp(argv[1], L"--stream-handle-identity"))
-    return TestStreamHandleIdentity(argv[2]);
+  if (argc == 5 && !wcscmp(argv[1], L"--stream-handle-identity"))
+    return TestStreamHandleIdentity(argv[2], argv[3], !wcscmp(argv[4], L"rename"));
   if (argc == 6 && !wcscmp(argv[1], L"--stream-cache"))
     return TestMountedStreamCache(!wcscmp(argv[2], L"directory"), argv[3], argv[4],
                                   wcstoul(argv[5], NULL, 10));

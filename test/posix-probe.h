@@ -38,12 +38,17 @@ static int TestPosixBoundary(PCWSTR Dir, BOOL Supported) {
   HANDLE Old = INVALID_HANDLE_VALUE, Source = INVALID_HANDLE_VALUE;
   HANDLE Current = INVALID_HANDLE_VALUE, Replacement = INVALID_HANDLE_VALUE;
   NTSTATUS Rename = STATUS_UNSUCCESSFUL, Unlink = STATUS_UNSUCCESSFUL;
+  ULONGLONG OldId = 0, SourceId = 0, OldAfter = 0, CurrentId = 0, ReplacementId = 0;
   int Result = 180;
   if (!SetInfo || !Live || !Incoming)
     goto End;
   Old = OpenPosixProbeFile(Live, GENERIC_READ | GENERIC_WRITE, CREATE_NEW);
   Source = OpenPosixProbeFile(Incoming, GENERIC_READ | GENERIC_WRITE | DELETE, CREATE_NEW);
   if (!WritePosixProbeByte(Old, 'a') || !WritePosixProbeByte(Source, 'b'))
+    goto End;
+
+  if (Supported && (!ProbeHandleId(Old, &OldId) ||
+                    !ProbeHandleId(Source, &SourceId) || OldId == SourceId))
     goto End;
 
   PROBE_RENAME Info = {0};
@@ -73,7 +78,8 @@ static int TestPosixBoundary(PCWSTR Dir, BOOL Supported) {
       GetLastError() != ERROR_FILE_NOT_FOUND)
     goto End;
   Current = OpenPosixProbeFile(Live, GENERIC_READ, OPEN_EXISTING);
-  if (!ReadPosixProbeByte(Current, 'b'))
+  if (!ReadPosixProbeByte(Current, 'b') || !ProbeHandleId(Old, &OldAfter) ||
+      !ProbeHandleId(Current, &CurrentId) || OldAfter != OldId || CurrentId != SourceId)
     goto End;
   Unlink = SetInfo(Source, &Io, &Disposition, sizeof Disposition,
                    (FILE_INFORMATION_CLASS)DispositionEx);
@@ -86,8 +92,12 @@ static int TestPosixBoundary(PCWSTR Dir, BOOL Supported) {
     goto End;
   Replacement = OpenPosixProbeFile(Live, GENERIC_READ | GENERIC_WRITE, CREATE_NEW);
   if (WritePosixProbeByte(Replacement, 'c') && ReadPosixProbeByte(Replacement, 'c') &&
-      ReadPosixProbeByte(Current, 'b') && ReadPosixProbeByte(Old, 'a'))
+      ReadPosixProbeByte(Current, 'b') && ReadPosixProbeByte(Old, 'a') &&
+      ProbeHandleId(Replacement, &ReplacementId) &&
+      ReplacementId != SourceId && ReplacementId != OldId)
     Result = 0;
+  printf("POSIX replacement IDs: old=%llx source=%llx reopened=%llx recreated=%llx\n",
+         OldId, SourceId, CurrentId, ReplacementId);
 
 End:
   if (Replacement != INVALID_HANDLE_VALUE) CloseHandle(Replacement);

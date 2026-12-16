@@ -100,6 +100,9 @@ Done:
 }
 
 static int TestWriteThroughCreateAndOverwrite(void) {
+  BOOLEAN UpperHasAcls;
+  if (!QueryVolumeFeatures(g_UpperRoot, &UpperHasAcls, &g_UpperHasStreams, &g_UpperHasEas))
+    return 1;
   for (int Stream = 0; Stream < 2; ++Stream)
     for (int Preallocate = 0; Preallocate < 2; ++Preallocate)
       for (int WriteThrough = 0; WriteThrough < 2; ++WriteThrough) {

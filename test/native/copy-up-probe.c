@@ -432,8 +432,13 @@ static BOOL SetDirectoryProbeEa(PCWSTR Path) {
 #include "shutdown-probe.h"
 #include "packaged-write-probe.h"
 #include "notification-probe.h"
+#include "range-lock-probe.h"
 
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 5 && !wcscmp(argv[1], L"--hold-shared-range"))
+    return TestHoldSharedFileRange(argv[2], argv[3], argv[4]);
+  if (argc == 4 && !wcscmp(argv[1], L"--write-shared-range"))
+    return TestWriteAgainstSharedRange(argv[2], !wcscmp(argv[3], L"held"));
   if (argc == 6 && !wcscmp(argv[1], L"--locked-config-save"))
     return TestLockedSave(argv[2], argv[3], !wcscmp(argv[4], L"-") ? NULL : argv[4], argv[5]);
   if (argc == 4 && !wcscmp(argv[1], L"--directory-notifications"))

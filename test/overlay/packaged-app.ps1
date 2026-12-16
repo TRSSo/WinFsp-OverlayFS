@@ -17,6 +17,8 @@ function New-PackagedAppFixture([string] $Seed, [string] $BuildDir) {
         if ($LASTEXITCODE -ne 0) { throw 'Could not build SQLite application fixture' }
         & $sqlite 'seed'
         if ($LASTEXITCODE -ne 0) { throw 'Could not initialize SQLite database fixture' }
+        & $sqlite 'rollback-seed'
+        if ($LASTEXITCODE -ne 0) { throw 'Could not initialize SQLite rollback fixture' }
     } finally {
         Pop-Location
     }
@@ -42,6 +44,8 @@ function Test-PackagedAppFixture([string] $Mount, [string] $Lower, [string] $Upp
     $appDbUpper = Join-Path $Upper 'packaged-app\saved.sqlite3'
     if ($Phase -eq 'remount') {
         Invoke-PackagedSqlite $Mount @('recover')
+        Test-PackagedSqliteRollbackRecovery $Mount $Upper $Label
+        Invoke-PackagedSqlite $Lower @('rollback-read')
         Write-Host "PASS packaged SQLite recovers committed WAL but not uncommitted rows after remount / $Label"
     } else {
         Invoke-PackagedSqlite $Mount @('read', 'factory')
@@ -56,6 +60,8 @@ function Test-PackagedAppFixture([string] $Mount, [string] $Lower, [string] $Upp
             Write-Host "PASS packaged SQLite WAL, writer contention and checkpoint / $Label"
             Test-PackagedSqliteChild $Mount $Label
             Test-PackagedSqliteChild $Mount $Label -Crash
+            $rollbackDigest = (Get-FileHash -LiteralPath (Join-Path $Lower 'packaged-app\rollback.sqlite3')).Hash
+            Test-PackagedSqliteRollbackCrash $Mount $Upper $rollbackDigest $Label
             if (!(Test-Path -LiteralPath "$appDbUpper-wal" -PathType Leaf) -or
                 (Get-Item -LiteralPath "$appDbUpper-wal").Length -eq 0) {
                 throw "SQLite crash fixture did not leave a non-empty WAL / $Label"
@@ -96,7 +102,7 @@ function Invoke-PackagedSqlite([string] $Mount, [string[]] $DbArguments) {
 }
 
 function Test-PackagedSqliteChild([string] $Mount, [string] $Label, [switch] $Crash,
-                                  [Diagnostics.Process] $InterruptOverlay) {
+                                  [Diagnostics.Process] $InterruptOverlay, [switch] $RollbackJournal) {
     $eventKey = 'Local\OverlaySqlite-' + [guid]::NewGuid()
     $readyName = "$eventKey-ready"
     $releaseName = "$eventKey-release"
@@ -108,7 +114,7 @@ function Test-PackagedSqliteChild([string] $Mount, [string] $Label, [switch] $Cr
         $info = [Diagnostics.ProcessStartInfo]::new($path)
         $info.UseShellExecute = $false
         $info.WorkingDirectory = $root
-        $mode = if ($Crash) { 'crash' } else { 'hold' }
+        $mode = if ($RollbackJournal) { 'rollback-crash' } elseif ($Crash) { 'crash' } else { 'hold' }
         foreach ($arg in @($mode, $readyName, $releaseName)) { $info.ArgumentList.Add($arg) }
         $child = [Diagnostics.Process]::Start($info)
         if (!$ready.WaitOne(10000)) { throw "SQLite child never reached its lock barrier / $Label" }
@@ -148,6 +154,24 @@ function Test-PackagedSqliteChild([string] $Mount, [string] $Label, [switch] $Cr
         $release.Dispose()
         $ready.Dispose()
     }
+}
+
+function Test-PackagedSqliteRollbackCrash($Mount, $Backing, $OriginalHash, $Label) {
+    Test-PackagedSqliteChild $Mount $Label -Crash -RollbackJournal
+    $db = Join-Path $Backing 'packaged-app\rollback.sqlite3'
+    $journal = "$db-journal"
+    # An interrupted transaction with no dirty page written would not test recovery.
+    if (!(Test-Path -LiteralPath $journal -PathType Leaf) -or (Get-Item -LiteralPath $journal).Length -le 512 -or
+        (Get-FileHash -LiteralPath $db).Hash -eq $OriginalHash) {
+        throw "SQLite rollback crash did not leave a changed database and journal / $Label"
+    }
+}
+
+function Test-PackagedSqliteRollbackRecovery($Mount, $Backing, $Label) {
+    Invoke-PackagedSqlite $Mount @('rollback-recover')
+    $journal = Join-Path $Backing 'packaged-app\rollback.sqlite3-journal'
+    if (Test-Path -LiteralPath $journal) { throw "SQLite did not remove its recovered journal / $Label" }
+    Write-Host "PASS SQLite rollback restores all committed rows and deletes its journal / $Label"
 }
 
 function Invoke-PackagedApp([string] $Mount, [string] $expected, [string] $replacement, [string] $Label) {
@@ -215,6 +239,9 @@ function Test-PackagedDwarfsApp($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $Owner, 
     & $MkDwarfs -i $appSeed -o $image "--set-owner=$Owner" "--set-group=$Group" '--chmod=u+w,a+x'
     if ($LASTEXITCODE -ne 0) { throw 'Could not create packaged application image' }
     $hash = (Get-FileHash -LiteralPath $image).Hash
+    $rollbackDigest = (Get-FileHash -LiteralPath (Join-Path $appSeed 'packaged-app\rollback.sqlite3')).Hash
+    Test-PackagedSqliteRollbackCrash $appSeed $appSeed $rollbackDigest 'direct NTFS'
+    Test-PackagedSqliteRollbackRecovery $appSeed $appSeed 'direct NTFS'
     $lower = Join-Path $Root 'application-lower'
     $leaf = 'packaged-app\ovl-fixture.exe'
     $lowerReady = Join-Path $lower $leaf

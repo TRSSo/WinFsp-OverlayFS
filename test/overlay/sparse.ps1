@@ -87,3 +87,53 @@ function Test-CompressedSparseUpper($Root, $OverlayExe, $NtfsLower, $CopyProbe) 
     }
     Wait-Path (Join-Path $compressedMount 'sparse-copy-ranges.bin') $null -Unmounted
 }
+
+function Test-DwarfsLargeReadOnly($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $CopyProbe, $Owner, $Group) {
+    $name = 'huge.bin'
+    $seed = [IO.Directory]::CreateDirectory((Join-Path $Root 'dwarfs-large-seed')).FullName
+    & $CopyProbe '--dwarfs-large-seed' (Join-Path $seed $name)
+    if ($LASTEXITCODE -ne 0) { throw "Could not seed sparse DwarFS file: $LASTEXITCODE" }
+
+    $image = Join-Path $Root 'dwarfs-large.dwarfs'
+    & $MkDwarfs -i $seed -o $image "--set-owner=$Owner" "--set-group=$Group" '--chmod=u+w'
+    if ($LASTEXITCODE -ne 0) { throw "Could not create large-file DwarFS image: $LASTEXITCODE" }
+    if ((Get-Item -LiteralPath $image).Length -gt 16MB) { throw 'Large-file DwarFS fixture is unexpectedly large' }
+    $hash = (Get-FileHash -LiteralPath $image).Hash
+    $lower = Join-Path $Root 'dwarfs-large-lower'
+    $lowerFile = Join-Path $lower $name
+    $dwarfsProcess = Start-Filesystem $Dwarfs @($image, 'dwarfs-large-lower', '-o', 'case_insensitive')
+    try {
+        Wait-Path $lowerFile $dwarfsProcess
+        & $CopyProbe '--dwarfs-large-read' $lowerFile
+        if ($LASTEXITCODE -ne 0) { throw 'Direct DwarFS high-offset read or mapping failed' }
+        Write-Host 'PASS >4 GiB read and mapped offset on the real DwarFS mount'
+
+        $ntfs = [IO.Directory]::CreateDirectory((Join-Path $Root 'dwarfs-large-ntfs')).FullName
+        $checkRead = {
+            param($Backing, $Label)
+            $mount = Join-Path $Root "dwarfs-large-$Label-view"
+            $file = Join-Path $mount $name
+            $overlay = Start-Filesystem $OverlayExe @('-l', $lower, '-u', $Backing, '-m', $mount)
+            try {
+                Wait-Path $file $overlay
+                & $CopyProbe '--dwarfs-large-read' $file
+                if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath (Join-Path $Backing $name))) {
+                    throw "High-offset read or mapping failed or copied up the read-only file / $Label"
+                }
+                Write-Host "PASS >4 GiB DwarFS reads and mapping without copy-up / $Label"
+            } finally {
+                Stop-Filesystem $overlay
+            }
+            Wait-Path $file $null -Unmounted
+        }
+        & $checkRead $ntfs 'ntfs'
+        Invoke-Memfs 'dwarfs-large-memfs-upper' -Body {
+            param($Upper)
+            & $checkRead $Upper 'memfs'
+        }
+    } finally {
+        Stop-Filesystem $dwarfsProcess
+    }
+    Wait-Path $lowerFile $null -Unmounted
+    if ((Get-FileHash -LiteralPath $image).Hash -ne $hash) { throw 'Large-file DwarFS image changed' }
+}

@@ -212,3 +212,28 @@ Exit:
   free(UpperMain);
   return Step;
 }
+
+/* mkdwarfs packs this sparse NTFS seed into a small real DwarFS image. */
+static int SeedDwarfsLargeFile(PCWSTR Path) {
+  HANDLE File = CreateFileW(Path, GENERIC_READ | GENERIC_WRITE, OVL_SHARE,
+                            NULL, CREATE_NEW, 0, NULL);
+  if (File == INVALID_HANDLE_VALUE)
+    return 1;
+  DWORD Bytes;
+  BOOL Ok = DeviceIoControl(File, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &Bytes, NULL) &&
+            LargeSparseSetEnd(File, LARGE_SPARSE_EOF) &&
+            SparseProbeByte(File, LARGE_SPARSE_LOW, TRUE, 'L') &&
+            SparseProbeByte(File, LARGE_SPARSE_HIGH, TRUE, 'H') &&
+            FlushFileBuffers(File) && LargeSparseLayout(File, TRUE, LARGE_SPARSE_EOF);
+  CloseHandle(File);
+  return Ok ? 0 : 2;
+}
+
+static BOOL CheckDwarfsLargeView(PCWSTR Path, BYTE Expected) {
+  HANDLE File = CreateFileW(Path, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  if (File == INVALID_HANDLE_VALUE)
+    return FALSE;
+  BOOL Ok = LargeSparseContents(File, Expected) && LargeSparseMappedRead(File, Expected);
+  CloseHandle(File);
+  return Ok;
+}

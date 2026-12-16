@@ -92,7 +92,7 @@ static int TestSparseCopyOne(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
   BY_HANDLE_FILE_INFORMATION Attributes;
   int Step = 1;
   if (!L || !U || !M || !LowerEntry || !UpperEntry ||
-      (Named && !Directory && Write && !SparseProbePlainMain(LowerEntry, TRUE)))
+      (Named && !Directory && Write && !Dense && !SparseProbePlainMain(LowerEntry, TRUE)))
     goto Done;
   Source = CreateFileW(L, Write && !Dense ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ,
                        OVL_SHARE, NULL, Write && !Dense ? CREATE_NEW : OPEN_EXISTING, Flags, NULL);
@@ -141,8 +141,8 @@ static int TestSparseCopyOne(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
     if (!(Attributes.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE) &&
         GetFileInformationByHandleEx(Copy, FileStandardInfo, &Info, sizeof Info) &&
         Info.AllocationSize.QuadPart >= SPARSE_TEST_SIZE) {
-      printf("Dense sparse-copy fallback %ls: allocation=%lld EOF=%lld\n", Leaf,
-             Info.AllocationSize.QuadPart, Info.EndOfFile.QuadPart);
+      printf("Dense sparse-copy fallback %ls%ls: allocation=%lld EOF=%lld\n",
+             Leaf, Named ? L":payload" : L"", Info.AllocationSize.QuadPart, Info.EndOfFile.QuadPart);
       Step = 0;
     }
   } else if ((Attributes.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE) &&
@@ -164,12 +164,14 @@ Done:
 }
 
 static int TestSparseCopyUp(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper, PCWSTR Phase) {
-  BOOL Dense = !wcscmp(Phase, L"dense-write");
+  BOOL Dense = !wcsncmp(Phase, L"dense-", 6);
+  if (Dense)
+    Phase += 6;
   BOOL Directory = !wcsncmp(Phase, L"dir-", 4);
-  BOOL Write = Dense || !wcscmp(Phase, L"write") || !wcscmp(Phase, L"ads-write") ||
+  BOOL Write = !wcscmp(Phase, L"write") || !wcscmp(Phase, L"ads-write") ||
       !wcscmp(Phase, L"dir-write");
   if (Directory || !wcsncmp(Phase, L"ads-", 4))
-    return TestSparseCopyOne(Mounted, Lower, Upper, Write, FALSE, TRUE, TRUE, Directory);
+    return TestSparseCopyOne(Mounted, Lower, Upper, Write, Dense, TRUE, TRUE, Directory);
   int Result = TestSparseCopyOne(Mounted, Lower, Upper, Write, Dense, TRUE, FALSE, FALSE);
   return Result ? Result : TestSparseCopyOne(Mounted, Lower, Upper, Write, Dense, FALSE, FALSE, FALSE);
 }

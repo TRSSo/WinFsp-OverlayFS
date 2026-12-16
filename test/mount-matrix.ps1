@@ -817,9 +817,13 @@ public static class MatrixWinFsp {
                         $sparseOverlay = Start-Filesystem $overlayExe @('-l', $ntfsLower, '-u', $Upper, '-m', $sparseMount)
                         try {
                             Wait-Path (Join-Path $sparseMount 'sparse-copy-ranges.bin') $sparseOverlay
-                            & $copyProbe '--sparse-copy-up' $sparseMount $ntfsLower $Upper 'dense-write'
-                            if ($LASTEXITCODE -ne 0) { throw "NTFS to MemFS sparse copy-up fallback failed: $LASTEXITCODE" }
-                            Write-Host 'PASS NTFS sparse files fall back to dense copy-up on MemFS'
+                            foreach ($probePhase in @('dense-write', 'dense-ads-write', 'dense-dir-write')) {
+                                & $copyProbe '--sparse-copy-up' $sparseMount $ntfsLower $Upper $probePhase
+                                if ($LASTEXITCODE -ne 0) { throw "NTFS to MemFS sparse copy-up fallback failed ($probePhase): $LASTEXITCODE" }
+                            }
+                            Assert-Content $sparseMount 'sparse-copy-dir\child.txt' 'sparse directory child'
+                            Assert-Content $ntfsLower 'sparse-copy-dir\child.txt' 'sparse directory child'
+                            Write-Host 'PASS NTFS sparse main and named streams fall back to dense copy-up on MemFS'
                         } finally {
                             Stop-Filesystem $sparseOverlay
                         }

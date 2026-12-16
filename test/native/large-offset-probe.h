@@ -280,7 +280,7 @@ static int TestNativeLargeMappedControl(PCWSTR Path) {
 
 /* Record either of the two valid diagnostic outcomes; ordinary reads and
    backing data must be correct regardless of the section-cache result. */
-static int TestNtfsCopyUpMappedControl(PCWSTR Mounted, PCWSTR Lower, PCWSTR Backing) {
+static int TestNtfsCopyUpMappedControl(PCWSTR Mounted, PCWSTR Lower, PCWSTR Backing, BOOL Purge) {
   BYTE Mapped = 0;
   if (!CheckDwarfsLargeView(Mounted, 'H', NULL) ||
       !WriteLargeMappedControl(Mounted) ||
@@ -289,11 +289,12 @@ static int TestNtfsCopyUpMappedControl(PCWSTR Mounted, PCWSTR Lower, PCWSTR Back
       !CheckDwarfsLargeView(Backing, 'W', NULL) ||
       (Mapped != 'W' && Mapped != 'H'))
     return 1;
-  printf("NTFS overlay warmed mapping after copy-up: %s\n", Mapped == 'W' ? "new upper byte" : "old lower byte");
+  printf("NTFS overlay warmed mapping after copy-up (%s): %s\n",
+         Purge ? "purge on cleanup" : "default", Mapped == 'W' ? "new upper byte" : "old lower byte");
   return 0;
 }
 
-static int TestDwarfsLargeWrite(PCWSTR Mounted, PCWSTR Lower, PCWSTR Backing, BOOL Write, BOOL Warm) {
+static int TestDwarfsLargeWrite(PCWSTR Mounted, PCWSTR Lower, PCWSTR Backing, BOOL Write, BOOL Warm, BOOL Purge) {
   if (!CheckDwarfsLargeView(Lower, 'H', NULL) ||
       ((!Write || Warm) && !CheckDwarfsLargeView(Mounted, Write ? 'H' : 'W', NULL)))
     return 1;
@@ -305,7 +306,10 @@ static int TestDwarfsLargeWrite(PCWSTR Mounted, PCWSTR Lower, PCWSTR Backing, BO
   BOOL LowerOk = CheckDwarfsLargeView(Lower, 'H', NULL);
   if (!MountedOk || !BackingOk || !LowerOk || (Mapped != 'W' && (!Write || !Warm || Mapped != 'H')))
     return 4;
-  if (Mapped != 'W') {
+  if (Purge)
+    printf("DwarFS overlay warmed mapping after copy-up (purge on cleanup): %s\n",
+           Mapped == 'W' ? "new upper byte" : "old lower byte");
+  if (!Purge && Mapped != 'W') {
     /* The WinFsp view can retain the page from before copy-up. Only this
        exact old byte is reported as a warning; a new mount must read W. */
     puts("::warning::DwarFS live mapping retained the old lower byte after copy-up; regular and native upper reads are correct");

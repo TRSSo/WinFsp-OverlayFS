@@ -5,6 +5,7 @@
 #include <sddl.h>
 #include <wchar.h>
 #include <stdlib.h>
+#include <winfsp/winfsp.h>
 
 static HANDLE Ready, Resume;
 static LONG Writes;
@@ -284,6 +285,16 @@ static BOOL WINAPI TestDeviceIoControl(HANDLE Handle, DWORD Code, LPVOID Input, 
   return DeviceIoControl(Handle, Code, Input, InputSize, Output, OutputSize, Bytes, Overlapped);
 }
 
+/* Only the diagnostic executable's mount command uses this wrapper. */
+static NTSTATUS TestCreatePurgeFilesystem(PWSTR Device,
+    const FSP_FSCTL_VOLUME_PARAMS *Params, const FSP_FILE_SYSTEM_INTERFACE *Interface,
+    FSP_FILE_SYSTEM **Out) {
+  FSP_FSCTL_VOLUME_PARAMS Diagnostic = *Params;
+  Diagnostic.FlushAndPurgeOnCleanup = 1;
+  return FspFileSystemCreate(Device, &Diagnostic, Interface, Out);
+}
+
+#define FspFileSystemCreate TestCreatePurgeFilesystem
 #define DeviceIoControl TestDeviceIoControl
 #define wmain OverlayProductionMain
 #define WriteFile TestWriteFile
@@ -303,6 +314,7 @@ static BOOL WINAPI TestDeviceIoControl(HANDLE Handle, DWORD Code, LPVOID Input, 
 #define FindFirstFileExW TestFindFirstFileEx
 #define GetFileAttributesW TestGetFileAttributes
 #include "../../src/ovlfs.c"
+#undef FspFileSystemCreate
 #undef DeviceIoControl
 #undef GetFileAttributesW
 #undef FindFirstFileExW
@@ -355,6 +367,7 @@ static BOOL ProbeHandleId(HANDLE H, ULONGLONG *Id) {
 
 #include "sparse-probe.h"
 #include "large-offset-probe.h"
+#include "purge-mapping-probe.h"
 
 static BOOL ReadDirectoryEaPair(PCWSTR Root, PCWSTR Name, DWORD Size[2]) {
   BOOL Bulk = DirectoryRecord(Root, Name, NULL, NULL, Size);
@@ -401,6 +414,8 @@ static BOOL SetDirectoryProbeEa(PCWSTR Path) {
 #include "shutdown-probe.h"
 
 int wmain(int argc, wchar_t **argv) {
+  if (argc > 2 && !wcscmp(argv[1], L"--mount-purge-diagnostic"))
+    return OverlayProductionMain(argc - 1, argv + 1);
   if (argc == 2 && !wcscmp(argv[1], L"--console-close-handler"))
     return TestCloseHandlerWait();
   if (argc == 8) {
@@ -428,13 +443,19 @@ int wmain(int argc, wchar_t **argv) {
     return SeedDwarfsLargeFile(argv[2]);
   if (argc == 3 && !wcscmp(argv[1], L"--dwarfs-large-read"))
     return CheckDwarfsLargeView(argv[2], 'H', NULL) ? 0 : 1;
+  if (argc == 6 && !wcscmp(argv[1], L"--held-mapping-control"))
+    return TestPurgeHeldMapping(argv[2], argv[3], argv[4], argv[5]);
+  if (argc == 5 && !wcscmp(argv[1], L"--mapped-unlink-control"))
+    return TestPurgeMappedUnlink(argv[2], argv[3], !wcscmp(argv[4], L"dirty"));
   if (argc == 3 && !wcscmp(argv[1], L"--native-large-map-control"))
     return TestNativeLargeMappedControl(argv[2]);
-  if (argc == 5 && !wcscmp(argv[1], L"--ntfs-copy-up-map-control"))
-    return TestNtfsCopyUpMappedControl(argv[2], argv[3], argv[4]);
+  if ((argc == 5 || argc == 6) && !wcscmp(argv[1], L"--ntfs-copy-up-map-control"))
+    return TestNtfsCopyUpMappedControl(argv[2], argv[3], argv[4], argc == 6);
   if (argc == 6 && !wcscmp(argv[1], L"--dwarfs-large-write"))
     return TestDwarfsLargeWrite(argv[2], argv[3], argv[4],
-                               !!wcscmp(argv[5], L"remount"), !wcscmp(argv[5], L"write"));
+                               !!wcscmp(argv[5], L"remount"),
+                               !wcscmp(argv[5], L"write") || !wcscmp(argv[5], L"purge"),
+                               !wcscmp(argv[5], L"purge"));
   if (argc == 6 && !wcscmp(argv[1], L"--large-sparse-offset"))
     return TestLargeSparseOffset(argv[2], argv[3], argv[4],
                                  !wcscmp(argv[5], L"write") || !wcscmp(argv[5], L"ads-write"),

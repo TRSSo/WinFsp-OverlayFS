@@ -88,6 +88,64 @@ function Test-CompressedSparseUpper($Root, $OverlayExe, $NtfsLower, $CopyProbe) 
     Wait-Path (Join-Path $compressedMount 'sparse-copy-ranges.bin') $null -Unmounted
 }
 
+function Test-PurgeMappedUnlink($Root, $Lower, $OverlayExe, $CopyProbe) {
+    $nativeDir = [IO.Directory]::CreateDirectory((Join-Path $Root 'mapped-unlink-native')).FullName
+    foreach ($mapping in @('clean', 'dirty')) {
+        & $CopyProbe '--mapped-unlink-control' (Join-Path $nativeDir "$mapping.bin") 'native' $mapping
+        if ($LASTEXITCODE -ne 0) { throw "Native mapped unlink control failed / $mapping" }
+    }
+    $heldLeaf = 'held-map.bin'
+    $heldLower = Join-Path $Lower $heldLeaf
+    & $CopyProbe '--dwarfs-large-seed' $heldLower
+    if ($LASTEXITCODE -ne 0) { throw 'Could not seed the held mapping control' }
+    foreach ($label in @('default', 'purge')) {
+        $upper = [IO.Directory]::CreateDirectory((Join-Path $Root "mapped-unlink-$label-upper")).FullName
+        $mount = Join-Path $Root "mapped-unlink-$label-view"
+        $exe = if ($label -eq 'purge') { $CopyProbe } else { $OverlayExe }
+        $mountArgs = @('-l', $Lower, '-u', $upper, '-m', $mount, '--posix')
+        if ($label -eq 'purge') { $mountArgs = @('--mount-purge-diagnostic') + $mountArgs }
+        $child = Start-Filesystem $exe $mountArgs
+        $ready = Join-Path $mount 'huge.bin'
+        try {
+            Wait-Path $ready $child
+            foreach ($mapping in @('clean', 'dirty')) {
+                & $CopyProbe '--mapped-unlink-control' (Join-Path $mount "$mapping.bin") $label $mapping
+                if ($LASTEXITCODE -ne 0) { throw "Mounted unlink control failed / $label / $mapping" }
+            }
+            & $CopyProbe '--held-mapping-control' (Join-Path $mount $heldLeaf) $heldLower (Join-Path $upper $heldLeaf) $label
+            if ($LASTEXITCODE -ne 0) { throw "Copy-up with held mapping failed / $label" }
+        } finally {
+            Stop-Filesystem $child
+        }
+        Wait-Path $ready $null -Unmounted
+    }
+}
+
+function Test-LargePurgeDiagnostic($Root, $Lower, $CopyProbe, [switch] $Dwarfs) {
+    $label = if ($Dwarfs) { 'dwarfs' } else { 'ntfs' }
+    $leaf = 'huge.bin'
+    $upper = [IO.Directory]::CreateDirectory((Join-Path $Root "purge-diagnostic-$label-upper")).FullName
+    & $CopyProbe '--compressed-upper-setup' $upper
+    if ($LASTEXITCODE -ne 0) { throw "Could not compress diagnostic upper / $label" }
+    $mount = Join-Path $Root "purge-diagnostic-$label-view"
+    $file = Join-Path $mount $leaf
+    $lowerFile = Join-Path $Lower $leaf
+    $upperFile = Join-Path $upper $leaf
+    $child = Start-Filesystem $CopyProbe @('--mount-purge-diagnostic', '-l', $Lower, '-u', $upper, '-m', $mount)
+    try {
+        Wait-Path $file $child
+        if ($Dwarfs) {
+            & $CopyProbe '--dwarfs-large-write' $file $lowerFile $upperFile 'purge'
+        } else {
+            & $CopyProbe '--ntfs-copy-up-map-control' $file $lowerFile $upperFile 'purge'
+        }
+        if ($LASTEXITCODE -ne 0) { throw "Purge diagnosis failed / $label / $LASTEXITCODE" }
+    } finally {
+        Stop-Filesystem $child
+    }
+    Wait-Path $file $null -Unmounted
+}
+
 function Test-DwarfsLargeFile($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $CopyProbe, $Owner, $Group) {
     $largeFileLeaf = 'huge.bin'
     $seed = [IO.Directory]::CreateDirectory((Join-Path $Root 'dwarfs-large-seed')).FullName
@@ -117,6 +175,8 @@ function Test-DwarfsLargeFile($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $CopyProbe
         Stop-Filesystem $controlProcess
     }
     Wait-Path $controlFile $null -Unmounted
+    Test-LargePurgeDiagnostic $Root $seed $CopyProbe
+    Test-PurgeMappedUnlink $Root $seed $OverlayExe $CopyProbe
     $lower = Join-Path $Root 'dwarfs-large-lower'
     $lowerFile = Join-Path $lower $largeFileLeaf
     $dwarfsProcess = Start-Filesystem $Dwarfs @($image, 'dwarfs-large-lower', '-o', 'case_insensitive')
@@ -167,6 +227,7 @@ function Test-DwarfsLargeFile($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $CopyProbe
             Stop-Filesystem $coldProcess
         }
         Wait-Path $coldFile $null -Unmounted
+        Test-LargePurgeDiagnostic $Root $lower $CopyProbe -Dwarfs
 
         foreach ($phase in @('write', 'remount')) {
             $mount = if ($phase -eq 'write') { Join-Path $Root 'dwarfs-large-write-view' } else { 'O:' }

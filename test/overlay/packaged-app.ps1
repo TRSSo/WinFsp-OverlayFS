@@ -40,11 +40,22 @@ function Test-PackagedAppFixture([string] $Mount, [string] $Lower, [string] $Upp
     }
 
     $appDbUpper = Join-Path $Upper 'packaged-app\saved.sqlite3'
-    Invoke-PackagedSqlite $Mount @('read', 'factory')
-    foreach ($related in @($appDbUpper, "$appDbUpper-wal", "$appDbUpper-shm")) {
-        if (Test-Path -LiteralPath $related) { throw "Read-only database check copied up $related" }
+    if ($Phase -eq 'remount') {
+        Invoke-PackagedSqlite $Mount @('read', 'factory,saved')
+        Write-Host "PASS packaged SQLite committed data reopens after remount / $Label"
+    } else {
+        Invoke-PackagedSqlite $Mount @('read', 'factory')
+        foreach ($related in @($appDbUpper, "$appDbUpper-wal", "$appDbUpper-shm")) {
+            if (Test-Path -LiteralPath $related) { throw "Read-only database check copied up $related" }
+        }
+        Write-Host "PASS packaged SQLite factory read without copy-up / $Label / $Phase"
+        if ($Phase -eq 'write') {
+            Invoke-PackagedSqlite $Mount @('wal')
+            if (![IO.File]::Exists($appDbUpper)) { throw 'SQLite WAL write did not copy up the database' }
+            Invoke-PackagedSqlite $Lower @('read', 'factory')
+            Write-Host "PASS packaged SQLite WAL, writer contention and checkpoint / $Label"
+        }
     }
-    Write-Host "PASS packaged SQLite factory read without copy-up / $Label / $Phase"
 
     Invoke-PackagedApp $Mount $expected $replacement "$Label / $Phase"
 

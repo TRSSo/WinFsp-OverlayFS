@@ -368,13 +368,53 @@ function Test-AtomicCopyUp([string] $Mount, [string] $Upper, [string] $Lower,
     }
 }
 
+function Test-AbortedDirectoryCopy([string] $Mount, [string] $Upper, [string] $Lower,
+                                   [string] $Probe, [string] $Label) {
+    $name = 'dir-copy-abort'
+    $source = Join-Path $Lower $name
+    $stageName = Get-CopyStageName
+    $stage = Join-Path $Upper $stageName
+    $id = [guid]::NewGuid().ToString('N')
+    $readyName = "overlay-dir-ready-$id"
+    $resumeName = "overlay-dir-resume-$id"
+    $ready = [Threading.EventWaitHandle]::new($false, 'ManualReset', $readyName)
+    $resume = [Threading.EventWaitHandle]::new($false, 'ManualReset', $resumeName)
+    $worker = $null
+    try {
+        $worker = Start-Filesystem $Probe @($Lower, $Upper, $name, $readyName, $resumeName, 'directory-abort')
+        if (!$ready.WaitOne(10000)) { throw "$Label did not reach directory publication" }
+        $staged = @([IO.Directory]::GetDirectories($stage, '*.dir'))
+        if ($staged.Count -ne 1 -or
+            [IO.Directory]::Exists((Join-Path $Upper $name)) -or
+            [IO.Directory]::Exists((Join-Path $Mount $stageName))) {
+            throw "$Label exposed a staged directory before publication"
+        }
+        & $Probe '--match-eas' $source $staged[0]
+        if ($LASTEXITCODE -ne 0) { throw "$Label did not reach publication with complete directory EAs" }
+        Assert-Content $Mount "$name\child.txt" 'lower child'
+
+        $worker.Kill()
+        if (!$worker.WaitForExit(10000) -or ![IO.Directory]::Exists($staged[0]) -or
+            [IO.Directory]::Exists((Join-Path $Upper $name))) {
+            throw "$Label did not leave exactly the unpublished staging directory after interruption"
+        }
+    } finally {
+        $null = $resume.Set()
+        Stop-Filesystem $worker
+        $ready.Dispose()
+        $resume.Dispose()
+    }
+    [IO.File]::WriteAllText((Join-Path $Mount 'dir-copy-published\new.txt'), 'upper child')
+    Write-Host "PASS interrupted directory copy before publication / $Label"
+}
+
 function Get-CopyStageName {
     ([string][char]0xF03A) + 'copy-up' + ([string][char]0xF02E)
 }
 
 function Test-CopyStageRecovered([string] $Upper, [string] $Label) {
     $stage = Join-Path $Upper (Get-CopyStageName)
-    if ([IO.Directory]::Exists($stage) -and @([IO.Directory]::GetFiles($stage)).Count) {
+    if ([IO.Directory]::Exists($stage) -and @([IO.Directory]::GetFileSystemEntries($stage)).Count) {
         throw "$Label left an abandoned copy behind after remount"
     }
     Write-Host "PASS $Label / clean interrupted staging on remount"

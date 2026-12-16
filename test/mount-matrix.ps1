@@ -169,6 +169,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             Write-Host "PASS $Label / $phase (lower preserved)"
             if ($phase -eq 'write') {
                 Test-AtomicCopyUp $mount $Upper $Lower $copyProbe $Label
+                Test-AbortedDirectoryCopy $mount $Upper $Lower $copyProbe $Label
                 & $copyProbe '--guid-identity' (Join-Path $mount 'guid-identity-probe')
                 if ($LASTEXITCODE -ne 0) { throw "GUID reparse identity test failed: $LASTEXITCODE" }
                 Write-Host "PASS GUID tag and ownership checks / $Label"
@@ -310,11 +311,22 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 & $copyProbe $Lower $Upper 'delete-staged'
                 if ($LASTEXITCODE -ne 0) { throw "Staged directory removal failed its checks: $LASTEXITCODE" }
             }
-            if ($phase -eq 'remount') { Test-CopyStageRecovered $Upper $Label }
+            if ($phase -eq 'remount') {
+                Test-CopyStageRecovered $Upper $Label
+                if ([IO.Directory]::Exists((Join-Path $Upper 'dir-copy-abort'))) {
+                    throw 'Remount published an interrupted directory copy'
+                }
+                Assert-Content $mount 'dir-copy-abort\child.txt' 'lower child'
+                Assert-Content $mount 'dir-copy-published\new.txt' 'upper child'
+                Assert-Content $lower 'dir-copy-published\child.txt' 'lower child'
+                & $copyProbe '--match-eas' (Join-Path $Lower 'dir-copy-published') (Join-Path $Upper 'dir-copy-published')
+                if ($LASTEXITCODE -ne 0) { throw 'Remount changed EAs on an already-published directory' }
+                Write-Host "PASS directory recovery removes only unpublished staging / $Label"
+            }
             if ($phase -in @('write', 'remount')) {
                 $stageDir = Join-Path $Upper (Get-CopyStageName)
                 $staged = @(Get-ChildItem -LiteralPath $stageDir -Directory -Force -Filter '*.dir')
-                if ($staged.Count -ne [int]($phase -eq 'write') -or
+                if ($staged.Count -ne (2 * [int]($phase -eq 'write')) -or
                     [IO.Directory]::Exists((Join-Path $mount 'delete-staged'))) {
                     throw "Unexpected staged directory state during $phase"
                 }
@@ -453,6 +465,11 @@ try {
             [IO.File]::WriteAllBytes((Join-Path $cacheDir ('cached{0:D2}.txt' -f $i)), [byte[]]::new($i + 1))
         }
     }
+    foreach ($name in @('dir-copy-abort', 'dir-copy-published')) {
+        $dir = Join-Path $seed $name
+        $null = [IO.Directory]::CreateDirectory($dir)
+        [IO.File]::WriteAllText((Join-Path $dir 'child.txt'), 'lower child')
+    }
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'directory-ads'))
     [IO.File]::WriteAllText((Join-Path $seed 'directory-ads\seed.txt'), 'directory seed')
     [IO.File]::WriteAllText((Join-Path $seed 'rooted-target.txt'), 'rooted lower target')
@@ -568,7 +585,9 @@ try {
     }
     $eaDirProbe = [IO.Directory]::CreateDirectory((Join-Path $ntfsLower 'ea-copy-dir-probe')).FullName
     Assert-NativeEa 'set' $eaDirProbe
-    Assert-NativeEa 'set' (Join-Path $ntfsLower 'directory-ads')
+    foreach ($name in @('directory-ads', 'dir-copy-abort', 'dir-copy-published')) {
+        Assert-NativeEa 'set' (Join-Path $ntfsLower $name)
+    }
     & $copyProbe $ntfsLower $ntfsUpper 'copy-ea-failure-retry'
     if ($LASTEXITCODE -ne 0) { throw "NTFS EA failure/retry check failed: $LASTEXITCODE" }
     Write-Host 'PASS File and directory EA errors leave no upper entry; retry preserves EA on NTFS'

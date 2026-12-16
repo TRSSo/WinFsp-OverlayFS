@@ -19,7 +19,7 @@ function Assert-OverlayUsage([int] $ExpectedExitCode, [string[]] $Arguments) {
     }
 }
 
-function Assert-OverlayFileRootRejected([string] $Upper, [string] $Lower, [string] $Mount) {
+function Assert-OverlayRootRejected([string] $Upper, [string] $Lower, [string] $Mount, [int] $ErrorCode) {
     $info = [Diagnostics.ProcessStartInfo]::new($overlay)
     $info.UseShellExecute = $false
     $info.RedirectStandardError = $true
@@ -30,12 +30,12 @@ function Assert-OverlayFileRootRejected([string] $Upper, [string] $Lower, [strin
     try {
         $stderr = $child.StandardError.ReadToEndAsync()
         if (!$child.WaitForExit(10000)) {
-            throw "OverlayFS did not reject a file as backing root: $Upper / $Lower"
+            throw "OverlayFS did not reject backing roots: $Upper / $Lower"
         }
         $diagnostic = $stderr.GetAwaiter().GetResult().TrimEnd()
-        if ($child.ExitCode -ne 1 -or !$diagnostic.EndsWith(': 267)') -or
+        if ($child.ExitCode -ne 1 -or !$diagnostic.EndsWith(": $ErrorCode)") -or
             (Test-Path -LiteralPath $Mount)) {
-            throw "Expected ERROR_DIRECTORY without a mount; exit $($child.ExitCode): $($stderr.GetAwaiter().GetResult())"
+            throw "Expected Win32 error $ErrorCode without a mount; exit $($child.ExitCode): $diagnostic"
         }
     } finally {
         if (!$child.HasExited) {
@@ -78,10 +78,21 @@ try {
         $file = Join-Path $root 'file.txt'
         $mount = Join-Path $root 'mount'
         [IO.File]::WriteAllText($file, 'unchanged')
-        Assert-OverlayFileRootRejected -Upper $file -Lower $directory -Mount $mount
-        Assert-OverlayFileRootRejected -Upper $directory -Lower $file -Mount $mount
+        Assert-OverlayRootRejected -Upper $file -Lower $directory -Mount $mount -ErrorCode 267
+        Assert-OverlayRootRejected -Upper $directory -Lower $file -Mount $mount -ErrorCode 267
         if ([IO.File]::ReadAllText($file) -cne 'unchanged') { throw 'Backing-root file changed' }
         Write-Host 'PASS startup rejects regular files used as either backing root (2 cases)'
+
+        Assert-OverlayRootRejected -Upper $directory -Lower $directory -Mount $mount -ErrorCode 87
+        $junction = Join-Path $root 'directory-alias'
+        $null = New-Item -ItemType Junction -Path $junction -Target $directory
+        try {
+            Assert-OverlayRootRejected -Upper $directory -Lower $junction -Mount $mount -ErrorCode 87
+            Assert-OverlayRootRejected -Upper $junction -Lower $directory -Mount $mount -ErrorCode 87
+        } finally {
+            [IO.Directory]::Delete($junction)
+        }
+        Write-Host 'PASS startup rejects identical backing roots and NTFS junction aliases (3 cases)'
     } finally {
         Remove-Item -LiteralPath $root -Recurse -Force
     }

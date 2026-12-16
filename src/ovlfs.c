@@ -186,20 +186,30 @@ int wmain(int argc, wchar_t **argv) {
     fprintf(stderr, "无效的顶层目录\n");
     return 1;
   }
-  DWORD RootError = CheckBackingRoot(g_UpperRoot, FILE_ADD_FILE);
-  if (RootError != ERROR_SUCCESS) {
-    fprintf(stderr, "顶层目录无法使用: %ls (错误码: %lu)\n", g_UpperRoot, RootError);
-    return 1;
-  }
-
   g_LowerRoot = NormalizeRootDir(LowerArg);
   if (!g_LowerRoot) {
     fprintf(stderr, "无效的底层目录: %ls\n", LowerArg);
     return 1;
   }
-  RootError = CheckBackingRoot(g_LowerRoot, 0);
+
+  PWSTR UpperResolved, LowerResolved;
+  DWORD RootError = CheckBackingRoot(g_UpperRoot, FILE_ADD_FILE, &UpperResolved);
+  if (RootError != ERROR_SUCCESS) {
+    fprintf(stderr, "顶层目录无法使用: %ls (错误码: %lu)\n", g_UpperRoot, RootError);
+    return 1;
+  }
+  RootError = CheckBackingRoot(g_LowerRoot, 0, &LowerResolved);
+  BOOLEAN SameRoot = !wcscmp(g_UpperRoot, g_LowerRoot) ||
+                     (UpperResolved && LowerResolved && !wcscmp(UpperResolved, LowerResolved));
+  free(UpperResolved);
+  free(LowerResolved);
   if (RootError != ERROR_SUCCESS) {
     fprintf(stderr, "底层目录无法使用: %ls (错误码: %lu)\n", g_LowerRoot, RootError);
+    return 1;
+  }
+  if (SameRoot) {
+    fprintf(stderr, "顶层和底层不能使用同一个目录 (错误码: %lu)\n",
+            (DWORD)ERROR_INVALID_PARAMETER);
     return 1;
   }
 

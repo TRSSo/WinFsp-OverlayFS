@@ -162,6 +162,9 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                     }
                 }
                 Write-Host "PASS atomic EA file and directory creation / $Label / $phase"
+                & $copyProbe '--directory-ea-sizes' $mount $Upper
+                if ($LASTEXITCODE -ne 0) { throw "$Label directory EA sizes differ from native ($LASTEXITCODE)" }
+                Write-Host "PASS native directory EA sizes / $Label / $phase"
             }
             if ($phase -eq 'write') {
 

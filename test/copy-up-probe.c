@@ -2704,7 +2704,7 @@ done:
   return Result;
 }
 
-static BOOL DirectoryRecord(PCWSTR Path, PCWSTR Name, PLONGLONG Time, PLONGLONG Allocation) {
+static BOOL DirectoryRecord(PCWSTR Path, PCWSTR Name, PLONGLONG Time, PLONGLONG Allocation, PDWORD EaSize) {
   HANDLE H = CreateFileW(Path, FILE_LIST_DIRECTORY, OVL_SHARE, NULL, OPEN_EXISTING,
                           FILE_FLAG_BACKUP_SEMANTICS, NULL);
   if (H == INVALID_HANDLE_VALUE)
@@ -2722,6 +2722,8 @@ static BOOL DirectoryRecord(PCWSTR Path, PCWSTR Name, PLONGLONG Time, PLONGLONG 
           *Time = Entry->ChangeTime.QuadPart;
         if (Allocation)
           *Allocation = Entry->AllocationSize.QuadPart;
+        if (EaSize)
+          *EaSize = Entry->EaSize;
         Found = TRUE;
         break;
       }
@@ -2734,7 +2736,7 @@ static BOOL DirectoryRecord(PCWSTR Path, PCWSTR Name, PLONGLONG Time, PLONGLONG 
   return Found;
 }
 
-static BOOL ExactDirectoryRecord(PCWSTR Path, PCWSTR Name, PLONGLONG Time, PLONGLONG Allocation) {
+static BOOL ExactDirectoryRecord(PCWSTR Path, PCWSTR Name, PLONGLONG Time, PLONGLONG Allocation, PDWORD EaSize) {
   HANDLE H = CreateFileW(Path, FILE_LIST_DIRECTORY, OVL_SHARE, NULL, OPEN_EXISTING,
                           FILE_FLAG_BACKUP_SEMANTICS, NULL);
   if (H == INVALID_HANDLE_VALUE)
@@ -2754,14 +2756,16 @@ static BOOL ExactDirectoryRecord(PCWSTR Path, PCWSTR Name, PLONGLONG Time, PLONG
     *Time = Entry->ChangeTime.QuadPart;
   if (Allocation)
     *Allocation = Entry->AllocationSize.QuadPart;
+  if (EaSize)
+    *EaSize = Entry->EaSize;
   return TRUE;
 }
 
 static int TestExactChangeTime(PCWSTR Mounted, PCWSTR Upper) {
   static const WCHAR Name[] = L"change-time-upper-only.txt";
   LONGLONG Native = 0, Overlay = 0;
-  BOOL Found = ExactDirectoryRecord(Upper, Name, &Native, NULL) &&
-      ExactDirectoryRecord(Mounted, Name, &Overlay, NULL);
+  BOOL Found = ExactDirectoryRecord(Upper, Name, &Native, NULL, NULL) &&
+      ExactDirectoryRecord(Mounted, Name, &Overlay, NULL, NULL);
   printf("Exact-name ChangeTime native=%lld mounted=%lld\n", Native, Overlay);
   return Found && Native == TEST_FINAL_CHANGE && Overlay == Native ? 0 : 237;
 }
@@ -2769,8 +2773,8 @@ static int TestExactChangeTime(PCWSTR Mounted, PCWSTR Upper) {
 static int TestEnumeratedChangeTime(PCWSTR Mounted, PCWSTR Upper) {
   static const WCHAR Name[] = L"change-time-upper-only.txt";
   LONGLONG Native = 0, Overlay = 0;
-  BOOL Found = DirectoryRecord(Upper, Name, &Native, NULL) &&
-      DirectoryRecord(Mounted, Name, &Overlay, NULL);
+  BOOL Found = DirectoryRecord(Upper, Name, &Native, NULL, NULL) &&
+      DirectoryRecord(Mounted, Name, &Overlay, NULL, NULL);
   printf("Directory ChangeTime native=%lld mounted=%lld\n", Native, Overlay);
   return Found && Native == TEST_FINAL_CHANGE && Overlay == Native ? 0 : 236;
 }
@@ -2779,17 +2783,38 @@ static BOOL TestDirectoryAllocation(PCWSTR Mounted, PCWSTR Upper, LONGLONG Expec
   static const WCHAR Name[] = L"preallocate-probe.bin";
   /* Query while the creator still holds the reservation, before NTFS can trim it. */
   LONGLONG NativeBulk = 0, NativeExact = 0, MountedBulk = 0, MountedExact = 0;
-  BOOL Listed = DirectoryRecord(Upper, Name, NULL, &NativeBulk) &&
-      ExactDirectoryRecord(Upper, Name, NULL, &NativeExact) &&
-      DirectoryRecord(Mounted, Name, NULL, &MountedBulk) &&
-      ExactDirectoryRecord(Mounted, Name, NULL, &MountedExact);
+  BOOL Listed = DirectoryRecord(Upper, Name, NULL, &NativeBulk, NULL) &&
+      ExactDirectoryRecord(Upper, Name, NULL, &NativeExact, NULL) &&
+      DirectoryRecord(Mounted, Name, NULL, &MountedBulk, NULL) &&
+      ExactDirectoryRecord(Mounted, Name, NULL, &MountedExact, NULL);
   printf("Directory allocation: handle=%lld native=%lld/%lld mounted=%lld/%lld\n",
          Expected, NativeBulk, NativeExact, MountedBulk, MountedExact);
   return Listed && Expected >= 65536 && NativeBulk == Expected && NativeExact == NativeBulk &&
       MountedBulk == NativeBulk && MountedExact == NativeExact;
 }
 
+static int TestDirectoryEaSizes(PCWSTR Mounted, PCWSTR Upper) {
+  static PCWSTR Names[] = {L"ea-new-file", L"ea-new-directory", L"change-time-upper-only.txt"};
+  BOOL Same = TRUE;
+  for (SIZE_T I = 0; I < ARRAYSIZE(Names); ++I) {
+    DWORD NativeBulk = 0, NativeExact = 0, MountedBulk = 0, MountedExact = 0;
+    PCWSTR Name = Names[I];
+    BOOL Found = DirectoryRecord(Upper, Name, NULL, NULL, &NativeBulk) &&
+        ExactDirectoryRecord(Upper, Name, NULL, NULL, &NativeExact) &&
+        DirectoryRecord(Mounted, Name, NULL, NULL, &MountedBulk) &&
+        ExactDirectoryRecord(Mounted, Name, NULL, NULL, &MountedExact);
+    printf("Directory EA %ls: native=%lu/%lu mounted=%lu/%lu\n",
+           Name, NativeBulk, NativeExact, MountedBulk, MountedExact);
+    if (!Found || (I < 2 ? (!NativeBulk || !NativeExact) : NativeBulk || NativeExact) ||
+        MountedBulk != NativeBulk || MountedExact != NativeExact)
+      Same = FALSE;
+  }
+  return Same ? 0 : 238;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 4 && !wcscmp(argv[1], L"--directory-ea-sizes"))
+    return LoadEaFunctions() && g_QueryDirectory ? TestDirectoryEaSizes(argv[2], argv[3]) : 150;
   if (argc == 4 && !wcscmp(argv[1], L"--exact-change-time"))
     return LoadEaFunctions() && g_QueryDirectory ? TestExactChangeTime(argv[2], argv[3]) : 150;
   if (argc == 4 && !wcscmp(argv[1], L"--enum-change-time"))

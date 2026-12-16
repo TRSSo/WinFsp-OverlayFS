@@ -389,6 +389,31 @@ function Test-AtomicCopyUp([string] $Mount, [string] $Upper, [string] $Lower,
     }
 }
 
+# Compare the rules rather than the raw descriptor flags: copy-up protects the
+# destination DACL from inheritance at its new backing path.
+function Get-CopySecuritySnapshot([string] $Path) {
+    $acl = Get-Acl -LiteralPath $Path
+    $sidType = [Security.Principal.SecurityIdentifier]
+    $rules = @($acl.GetAccessRules($true, $true, $sidType) | ForEach-Object {
+        '{0}:{1}:{2}:{3}:{4}' -f $_.IdentityReference.Value, $_.AccessControlType,
+            [int]$_.FileSystemRights, $_.InheritanceFlags, $_.PropagationFlags
+    })
+    [pscustomobject]@{
+        Owner = $acl.GetOwner($sidType).Value
+        Group = $acl.GetGroup($sidType).Value
+        Rules = $rules -join ';'
+        Protected = $acl.AreAccessRulesProtected
+    }
+}
+
+function Assert-CopySecurity($Expected, [string] $Path, [switch] $RequireProtected) {
+    $actual = Get-CopySecuritySnapshot $Path
+    if ($actual.Owner -ne $Expected.Owner -or $actual.Group -ne $Expected.Group -or
+        $actual.Rules -ne $Expected.Rules -or ($RequireProtected -and !$actual.Protected)) {
+        throw "Directory copy-up changed security at ${Path}: expected ${Expected}; got ${actual}"
+    }
+}
+
 function Test-PausedDirectoryCopy([string] $Mount, [string] $Upper, [string] $Lower,
                                   [string] $Probe, [string] $Label, [switch] $Abort) {
     $name = if ($Abort) { 'dir-copy-abort' } else { 'dir-copy-published' }

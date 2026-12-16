@@ -177,7 +177,16 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 & $copyProbe $Lower $Upper 'delete-staged-recovered'
                 if ($LASTEXITCODE -ne 0) { throw "Recovery of a detached directory failed: $LASTEXITCODE" }
                 Write-Host "PASS startup recovery finishes already-detached directory removal / $Label"
+                if ($Label -eq 'ntfs-ntfs') {
+                    $directorySecurity = Get-CopySecuritySnapshot (Join-Path $Lower 'dir-copy-published')
+                    Assert-CopySecurity $directorySecurity (Join-Path $mount 'dir-copy-published')
+                } else {
+                    $directorySecurity = Get-CopySecuritySnapshot (Join-Path $mount 'dir-copy-published')
+                }
                 Test-PausedDirectoryCopy $mount $Upper $Lower $copyProbe $Label
+                Assert-CopySecurity $directorySecurity (Join-Path $Upper 'dir-copy-published') -RequireProtected
+                Assert-CopySecurity $directorySecurity (Join-Path $mount 'dir-copy-published') -RequireProtected
+                Write-Host "PASS directory copy-up preserves security / $Label / $phase"
                 Test-AtomicCopyUp $mount $Upper $Lower $copyProbe $Label
                 Test-PausedDirectoryCopy $mount $Upper $Lower $copyProbe $Label -Abort
                 & $copyProbe '--guid-identity' (Join-Path $mount 'guid-identity-probe')
@@ -333,6 +342,9 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Assert-Content $lower 'dir-copy-published\child.txt' 'lower child'
                 & $copyProbe '--match-eas' (Join-Path $Lower 'dir-copy-published') (Join-Path $Upper 'dir-copy-published')
                 if ($LASTEXITCODE -ne 0) { throw 'Remount changed EAs on an already-published directory' }
+                Assert-CopySecurity $directorySecurity (Join-Path $Upper 'dir-copy-published') -RequireProtected
+                Assert-CopySecurity $directorySecurity (Join-Path $mount 'dir-copy-published') -RequireProtected
+                Write-Host "PASS directory copy-up preserves security / $Label / $phase"
                 Write-Host "PASS directory recovery removes only unpublished staging / $Label"
             }
             if ($phase -in @('write', 'remount')) {
@@ -611,6 +623,14 @@ try {
     foreach ($name in @('directory-ads', 'dir-copy-abort', 'dir-copy-published')) {
         Assert-NativeEa 'set' (Join-Path $ntfsLower $name)
     }
+    # An explicit inheritable deny, distinct from the runner's inherited ACL.
+    $aclFixture = Join-Path $ntfsLower 'dir-copy-published'
+    $fixtureAcl = Get-Acl -LiteralPath $aclFixture
+    $guests = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-546')
+    $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+        $guests, 'CreateFiles', 'ContainerInherit,ObjectInherit', 'None', 'Deny')
+    $fixtureAcl.AddAccessRule($rule)
+    Set-Acl -LiteralPath $aclFixture -AclObject $fixtureAcl
     & $copyProbe $ntfsLower $ntfsUpper 'copy-ea-failure-retry'
     if ($LASTEXITCODE -ne 0) { throw "NTFS EA failure/retry check failed: $LASTEXITCODE" }
     Write-Host 'PASS File and directory EA errors leave no upper entry; retry preserves EA on NTFS'

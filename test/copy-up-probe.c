@@ -2609,6 +2609,12 @@ static int TestChangeTime(PCWSTR Mounted, PCWSTR Backing, PCWSTR Native, BOOL Ch
         !SetFileInformationByHandle(B, FileBasicInfo, &Set, sizeof Set) ||
         !ReadBasic(N, &n) || n.ChangeTime.QuadPart != TEST_FIRST_CHANGE)
       goto done;
+    /* NTFS can suppress automatic timestamp updates on the handle that
+       explicitly set the timestamp. Match the fresh mounted handle. */
+    CloseHandle(N);
+    N = CreateFileW(Native, Access, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+    if (N == INVALID_HANDLE_VALUE)
+      goto done;
   }
   M = CreateFileW(Mounted, Access, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
   if (M == INVALID_HANDLE_VALUE || !ReadBasic(M, &m) || !ReadBasic(B, &b))

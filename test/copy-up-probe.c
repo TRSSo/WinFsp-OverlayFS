@@ -2812,7 +2812,73 @@ static int TestDirectoryEaSizes(PCWSTR Mounted, PCWSTR Upper) {
   return Same ? 0 : 238;
 }
 
+/* Seed the sparse file directly on NTFS: this does not require OverlayFS
+   to implement FSCTL_SET_SPARSE. Compare the same native query on both handles. */
+static int TestSparseAllocation(PCWSTR Mounted, PCWSTR Upper, BOOL Seed) {
+  HANDLE Backing = INVALID_HANDLE_VALUE, Overlay = INVALID_HANDLE_VALUE;
+  PWSTR NativePath = StrCat2(Upper, L"\\allocation-sparse.bin");
+  PWSTR MountedPath = StrCat2(Mounted, L"\\allocation-sparse.bin");
+  const LONGLONG Size = 4 * 1024 * 1024;
+  FILE_STANDARD_INFO A = {0}, B = {0};
+  DWORD Bytes, Error = ERROR_SUCCESS;
+  int Result = 231;
+  if (!NativePath || !MountedPath)
+    goto Done;
+  Backing = CreateFileW(NativePath, Seed ? GENERIC_READ | GENERIC_WRITE : FILE_READ_ATTRIBUTES,
+                        OVL_SHARE, NULL, Seed ? CREATE_NEW : OPEN_EXISTING, 0, NULL);
+  if (Backing == INVALID_HANDLE_VALUE)
+    goto Fail;
+  if (Seed) {
+    LARGE_INTEGER End;
+    End.QuadPart = Size;
+    if (!DeviceIoControl(Backing, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &Bytes, NULL) ||
+        !SetFilePointerEx(Backing, End, NULL, FILE_BEGIN) || !SetEndOfFile(Backing))
+      goto Fail;
+    CloseHandle(Backing);
+    Backing = CreateFileW(NativePath, FILE_READ_ATTRIBUTES, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  }
+  if (Backing == INVALID_HANDLE_VALUE ||
+      !GetFileInformationByHandleEx(Backing, FileStandardInfo, &A, sizeof A))
+    goto Fail;
+  Overlay = CreateFileW(MountedPath, FILE_READ_ATTRIBUTES, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  if (Overlay == INVALID_HANDLE_VALUE ||
+      !GetFileInformationByHandleEx(Overlay, FileStandardInfo, &B, sizeof B))
+    goto Fail;
+  printf("Sparse allocation: native=%lld/%lld mounted=%lld/%lld\n",
+         A.AllocationSize.QuadPart, A.EndOfFile.QuadPart,
+         B.AllocationSize.QuadPart, B.EndOfFile.QuadPart);
+  LONGLONG NativeBulk = -1, NativeExact = -1, MountedBulk = -1, MountedExact = -1;
+  PCWSTR Name = L"allocation-sparse.bin";
+  BOOL Listed = DirectoryRecord(Upper, Name, NULL, &NativeBulk, NULL) &&
+      ExactDirectoryRecord(Upper, Name, NULL, &NativeExact, NULL) &&
+      DirectoryRecord(Mounted, Name, NULL, &MountedBulk, NULL) &&
+      ExactDirectoryRecord(Mounted, Name, NULL, &MountedExact, NULL);
+  printf("Sparse directory allocation: native=%lld/%lld mounted=%lld/%lld\n",
+         NativeBulk, NativeExact, MountedBulk, MountedExact);
+  /* WinFsp normalizes handle allocation to at least EOF in its file node.
+     Directory responses are separate and can expose the native result. */
+  if (Listed && NativeBulk >= 0 && NativeExact >= 0 &&
+      MountedBulk == NativeBulk && MountedExact == NativeExact &&
+      A.EndOfFile.QuadPart == Size && B.EndOfFile.QuadPart == Size)
+    Result = 0;
+  goto Done;
+Fail:
+  Error = GetLastError();
+  fprintf(stderr, "Sparse allocation probe: Win32 error=%lu\n", Error);
+Done:
+  if (Overlay != INVALID_HANDLE_VALUE)
+    CloseHandle(Overlay);
+  if (Backing != INVALID_HANDLE_VALUE)
+    CloseHandle(Backing);
+  free(MountedPath);
+  free(NativePath);
+  return Result;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 5 && !wcscmp(argv[1], L"--sparse-allocation"))
+    return LoadEaFunctions() && g_QueryDirectory ?
+        TestSparseAllocation(argv[2], argv[3], !wcscmp(argv[4], L"write")) : 150;
   if (argc == 4 && !wcscmp(argv[1], L"--directory-ea-sizes"))
     return LoadEaFunctions() && g_QueryDirectory ? TestDirectoryEaSizes(argv[2], argv[3]) : 150;
   if (argc == 4 && !wcscmp(argv[1], L"--exact-change-time"))

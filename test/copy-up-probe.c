@@ -3404,6 +3404,8 @@ int wmain(int argc, wchar_t **argv) {
       Result = TestNamedLookup();
     } else if (!wcscmp(argv[3], L"write-through-rebind")) {
       Result = TestWriteThroughRebind();
+    } else if (!wcscmp(argv[3], L"write-through-overwrite")) {
+      Result = TestWriteThroughCreateAndOverwrite();
     } else if (!wcscmp(argv[3], L"rename-lookup")) {
       Result = TestRenameLookupError();
     } else if (!wcscmp(argv[3], L"rename-late-lower-directory")) {

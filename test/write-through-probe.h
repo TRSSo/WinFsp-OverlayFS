@@ -51,3 +51,61 @@ static int TestWriteThroughRebind(void) {
   DeleteCriticalSection(&g_CopyUpCs);
   return Result;
 }
+
+
+/* Exercise both the Win32 create path and the native preallocation path. */
+static int TestWriteThroughOverwrite(BOOL Stream, BOOL WriteThrough, BOOL Preallocate) {
+  WCHAR Name[96];
+  swprintf_s(Name, ARRAYSIZE(Name), Stream ? L"\\write-mode-ads-base:p%d-w%d" :
+             L"\\write-mode-overwrite-p%d-w%d", Preallocate, WriteThrough);
+  FSP_FSCTL_OPEN_FILE_INFO Info = {0};
+  PVOID Context = NULL;
+  const UINT32 Access = FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE;
+  const UINT32 Options = FILE_NON_DIRECTORY_FILE | (WriteThrough ? FILE_WRITE_THROUGH : 0);
+  const ULONG Allocation = Preallocate ? 65536u : 0;
+  NTSTATUS R = OvlCreate(NULL, Name, Options, Access, FILE_ATTRIBUTE_NORMAL, NULL,
+                         Allocation, &Context, &Info.FileInfo);
+  OVL_DESC *Desc = Context;
+  int Step = 1;
+  if (!NT_SUCCESS(R) || !Desc || !ProbeWriteThroughMode(Desc->Handle, WriteThrough))
+    goto Done;
+  CHAR Byte = 'o';
+  ULONG Written;
+  R = OvlWrite(NULL, Desc, &Byte, 0, 1, FALSE, FALSE, &Written, &Info.FileInfo);
+  if (!NT_SUCCESS(R) || Written != 1)
+    goto Done;
+
+  Step = 2;
+  R = OvlOverwrite(NULL, Desc, 0, FALSE, 0, &Info.FileInfo);
+  if (!NT_SUCCESS(R) || Info.FileInfo.FileSize || !ProbeWriteThroughMode(Desc->Handle, WriteThrough))
+    goto Done;
+
+  Step = 3;
+  Byte = 'w';
+  R = OvlWrite(NULL, Desc, &Byte, 0, 1, FALSE, FALSE, &Written, &Info.FileInfo);
+  if (!NT_SUCCESS(R) || Written != 1)
+    goto Done;
+  R = OvlFlush(NULL, Desc, &Info.FileInfo);
+  if (NT_SUCCESS(R) && Info.FileInfo.FileSize == 1)
+    Step = 0;
+
+Done:
+  if (Step)
+    fprintf(stderr, "Write-through overwrite %ls: step=%d status=%08lX\n", Name, Step, (ULONG)R);
+  else
+    printf("Write-through create/overwrite %ls: preallocated=%d write-through=%d\n",
+           Stream ? L"ADS" : L"file", Preallocate, WriteThrough);
+  if (Context) OvlClose(NULL, Context);
+  return Step;
+}
+
+static int TestWriteThroughCreateAndOverwrite(void) {
+  for (int Stream = 0; Stream < 2; ++Stream)
+    for (int Preallocate = 0; Preallocate < 2; ++Preallocate)
+      for (int WriteThrough = 0; WriteThrough < 2; ++WriteThrough) {
+        int R = TestWriteThroughOverwrite(!!Stream, !!WriteThrough, !!Preallocate);
+        if (R)
+          return R;
+      }
+  return 0;
+}

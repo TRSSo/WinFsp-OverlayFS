@@ -497,11 +497,19 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 if ($phase -eq 'write') {
                     & $copyProbe $Lower $Upper 'write-through-rebind'
                     if ($LASTEXITCODE -ne 0) { throw "Write-through rename rebind failed: $LASTEXITCODE" }
+                    [IO.File]::WriteAllText((Join-Path $Upper 'write-mode-ads-base'), 'original main stream')
+                    & $copyProbe $Lower $Upper 'write-through-overwrite'
+                    if ($LASTEXITCODE -ne 0) { throw "Write-through create/overwrite failed: $LASTEXITCODE" }
                 }
                 foreach ($writeMode in 0,1) {
                     Assert-Content $mount "write-mode-file-$writeMode-moved" 'lower mode file'
                     Assert-Content $mount "write-mode-dir-$writeMode-moved\child.txt" 'lower mode child'
+                    foreach ($preallocated in 0,1) {
+                        Assert-Content $mount "write-mode-overwrite-p$preallocated-w$writeMode" 'w'
+                        Invoke-DirectoryStreamProbe $copyProbe check (Join-Path $mount 'write-mode-ads-base') "p$preallocated-w$writeMode" 'w'
+                    }
                 }
+                Assert-Content $mount 'write-mode-ads-base' 'original main stream'
                 if ($phase -eq 'write') {
                     $lateSrc = Join-Path $Upper 'rename-late-source'
                     $null = [IO.Directory]::CreateDirectory($lateSrc)

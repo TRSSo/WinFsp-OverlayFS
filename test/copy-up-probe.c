@@ -2750,8 +2750,12 @@ static BOOL ExactDirectoryRecord(PCWSTR Path, PCWSTR Name, PLONGLONG Time, PLONG
   CloseHandle(H);
   const FILE_FULL_DIR_INFO *Entry = (PVOID)Buffer;
   if (!NT_SUCCESS(R) || Io.Information < FIELD_OFFSET(FILE_FULL_DIR_INFO, FileName) + Length ||
-      Entry->FileNameLength != Length || memcmp(Entry->FileName, Name, Length))
+      Entry->FileNameLength != Length || memcmp(Entry->FileName, Name, Length)) {
+    if (EaSize)
+      fprintf(stderr, "Exact directory EA %ls [%ls]: status=%08lX bytes=%llu\n",
+              Path, Name, (ULONG)R, (unsigned long long)Io.Information);
     return FALSE;
+  }
   if (Time)
     *Time = Entry->ChangeTime.QuadPart;
   if (Allocation)
@@ -2876,8 +2880,13 @@ Done:
 }
 
 static BOOL ReadDirectoryEaPair(PCWSTR Root, PCWSTR Name, DWORD Size[2]) {
-  return DirectoryRecord(Root, Name, NULL, NULL, Size) &&
-      ExactDirectoryRecord(Root, Name, NULL, NULL, Size + 1);
+  BOOL Bulk = DirectoryRecord(Root, Name, NULL, NULL, Size);
+  DWORD BulkError = Bulk ? 0 : GetLastError();
+  BOOL Exact = ExactDirectoryRecord(Root, Name, NULL, NULL, Size + 1);
+  if (!Bulk || !Exact)
+    fprintf(stderr, "Directory EA %ls [%ls]: bulk=%d (Win32 %lu) exact=%d\n",
+            Root, Name, Bulk, BulkError, Exact);
+  return Bulk && Exact;
 }
 
 static BOOL SetDirectoryProbeEa(PCWSTR Path) {
@@ -2906,9 +2915,13 @@ static int TestLowerDirectoryEaSizes(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
     DWORD LowerSize[2] = {0}, Before[2] = {0}, UpperSize[2] = {0}, After[2] = {0}, Original[2] = {0};
     BOOL Ok = UpperPath && MountedPath && ReadDirectoryEaPair(Lower, Name, LowerSize);
     if (Ok && FirstMount) {
-      Ok = ReadDirectoryEaPair(Mounted, Name, Before) &&
-          !memcmp(LowerSize, Before, sizeof Before) &&
-          GetFileAttributesW(UpperPath) == INVALID_FILE_ATTRIBUTES && MissingPath(GetLastError());
+      BOOL Listed = ReadDirectoryEaPair(Mounted, Name, Before);
+      DWORD UpperAttributes = GetFileAttributesW(UpperPath);
+      DWORD UpperError = UpperAttributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0;
+      Ok = Listed && !memcmp(LowerSize, Before, sizeof Before) && MissingPath(UpperError);
+      if (!Ok)
+        fprintf(stderr, "Lower EA fixture %ls: mounted listed=%d upper attr=%08lX Win32=%lu\n",
+                Name, Listed, UpperAttributes, UpperError);
       printf("Lower directory EA %ls: native=%lu/%lu mounted=%lu/%lu\n",
              Name, LowerSize[0], LowerSize[1], Before[0], Before[1]);
       Ok = Ok && SetDirectoryProbeEa(MountedPath);

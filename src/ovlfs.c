@@ -186,14 +186,10 @@ int wmain(int argc, wchar_t **argv) {
     fprintf(stderr, "无效的顶层目录\n");
     return 1;
   }
-  {
-    HANDLE h = CreateFileW(g_UpperRoot, FILE_ADD_FILE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    if (h == INVALID_HANDLE_VALUE) {
-      fprintf(stderr, "顶层目录不存在或不可写: %ls\n", g_UpperRoot);
-      return 1;
-    }
-    CloseHandle(h);
+  DWORD RootError = CheckBackingRoot(g_UpperRoot, FILE_ADD_FILE);
+  if (RootError != ERROR_SUCCESS) {
+    fprintf(stderr, "顶层目录无法使用: %ls (错误码: %lu)\n", g_UpperRoot, RootError);
+    return 1;
   }
 
   g_LowerRoot = NormalizeRootDir(LowerArg);
@@ -201,8 +197,9 @@ int wmain(int argc, wchar_t **argv) {
     fprintf(stderr, "无效的底层目录: %ls\n", LowerArg);
     return 1;
   }
-  if (GetFileAttributesW(g_LowerRoot) == INVALID_FILE_ATTRIBUTES) {
-    fprintf(stderr, "底层目录不存在: %ls\n", g_LowerRoot);
+  RootError = CheckBackingRoot(g_LowerRoot, 0);
+  if (RootError != ERROR_SUCCESS) {
+    fprintf(stderr, "底层目录无法使用: %ls (错误码: %lu)\n", g_LowerRoot, RootError);
     return 1;
   }
 

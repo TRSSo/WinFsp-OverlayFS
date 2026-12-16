@@ -85,6 +85,22 @@ static PWSTR NormalizeRootDir(PCWSTR In) {
   return Root;
 }
 
+/* Follow a configured backing mount, but reject a file used as its root. */
+static DWORD CheckBackingRoot(PCWSTR Path, DWORD Access) {
+  HANDLE H = CreateFileW(Path, Access | FILE_READ_ATTRIBUTES, OVL_SHARE, NULL,
+                         OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (H == INVALID_HANDLE_VALUE)
+    return GetLastError();
+  FILE_BASIC_INFO Basic;
+  DWORD Error;
+  if (!GetFileInformationByHandleEx(H, FileBasicInfo, &Basic, sizeof Basic))
+    Error = GetLastError();
+  else
+    Error = (Basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? ERROR_SUCCESS : ERROR_DIRECTORY;
+  CloseHandle(H);
+  return Error;
+}
+
 /* Canonicalize the configured DOS mount name, not any caller-supplied path. */
 static PWSTR NormalizeMountRoot(PCWSTR Mount) {
   WCHAR Drive[] = L"A:\\";

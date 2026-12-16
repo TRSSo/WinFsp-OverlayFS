@@ -32,50 +32,8 @@ function Assert-OverlayFileRootRejected([string] $Upper, [string] $Lower, [strin
         if (!$child.WaitForExit(10000)) {
             throw "OverlayFS did not reject a file as backing root: $Upper / $Lower"
         }
-        if ($child.ExitCode -ne 1 -or $stderr.GetAwaiter().GetResult().TrimEnd() -notmatch ': 267\) ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'WinFsp/bin'
-$originalPath = $env:PATH
-try {
-    $env:PATH = "$winfsp;$originalPath"
-    Assert-OverlayUsage -ExpectedExitCode 0 -Arguments @('-h')
-    Assert-OverlayUsage -ExpectedExitCode 2 -Arguments @()
-    Assert-OverlayUsage -ExpectedExitCode 2 -Arguments @('-u')
-    Assert-OverlayUsage -ExpectedExitCode 2 -Arguments @('--not-an-option', 'unused')
-    $cases = 4
-    foreach ($option in @('-i', '-t', '-d')) {
-        Assert-OverlayUsage -ExpectedExitCode 2 -Arguments @($option)
-        $sentinelExit = if ($option -eq '-t') { 2 } else { 0 }
-        Assert-OverlayUsage -ExpectedExitCode $sentinelExit -Arguments @($option, '-1', '-h')
-        $cases += 2
-        # With -h after the value, a parser rejection exits before help.
-        foreach ($valid in @('0', '1000', '4294967295')) {
-            Assert-OverlayUsage -ExpectedExitCode 0 -Arguments @($option, $valid, '-h')
-            $cases++
-        }
-        foreach ($invalid in @('', '-2', '+1', '1junk', 'abc', '4294967296')) {
-            Assert-OverlayUsage -ExpectedExitCode 2 -Arguments @($option, $invalid, '-h')
-            $cases++
-        }
-    }
-    Write-Host "PASS CLI help, argument validation, and compiled version: $Version ($cases cases)"
-
-    $root = Join-Path ([IO.Path]::GetTempPath()) ("overlay root test " + [guid]::NewGuid())
-    $directory = Join-Path $root 'directory'
-    $null = [IO.Directory]::CreateDirectory($directory)
-    try {
-        $file = Join-Path $root 'file.txt'
-        $mount = Join-Path $root 'mount'
-        [IO.File]::WriteAllText($file, 'unchanged')
-        Assert-OverlayFileRootRejected -Upper $file -Lower $directory -Mount $mount
-        Assert-OverlayFileRootRejected -Upper $directory -Lower $file -Mount $mount
-        if ([IO.File]::ReadAllText($file) -cne 'unchanged') { throw 'Backing-root file changed' }
-        Write-Host 'PASS startup rejects regular files used as either backing root (2 cases)'
-    } finally {
-        Remove-Item -LiteralPath $root -Recurse -Force
-    }
-} finally {
-    $env:PATH = $originalPath
-}
- -or
+        $diagnostic = $stderr.GetAwaiter().GetResult().TrimEnd()
+        if ($child.ExitCode -ne 1 -or !$diagnostic.EndsWith(': 267)') -or
             (Test-Path -LiteralPath $Mount)) {
             throw "Expected ERROR_DIRECTORY without a mount; exit $($child.ExitCode): $($stderr.GetAwaiter().GetResult())"
         }
@@ -113,6 +71,20 @@ try {
         }
     }
     Write-Host "PASS CLI help, argument validation, and compiled version: $Version ($cases cases)"
+    $root = Join-Path ([IO.Path]::GetTempPath()) ("overlay root test " + [guid]::NewGuid())
+    $directory = Join-Path $root 'directory'
+    $null = [IO.Directory]::CreateDirectory($directory)
+    try {
+        $file = Join-Path $root 'file.txt'
+        $mount = Join-Path $root 'mount'
+        [IO.File]::WriteAllText($file, 'unchanged')
+        Assert-OverlayFileRootRejected -Upper $file -Lower $directory -Mount $mount
+        Assert-OverlayFileRootRejected -Upper $directory -Lower $file -Mount $mount
+        if ([IO.File]::ReadAllText($file) -cne 'unchanged') { throw 'Backing-root file changed' }
+        Write-Host 'PASS startup rejects regular files used as either backing root (2 cases)'
+    } finally {
+        Remove-Item -LiteralPath $root -Recurse -Force
+    }
 } finally {
     $env:PATH = $originalPath
 }

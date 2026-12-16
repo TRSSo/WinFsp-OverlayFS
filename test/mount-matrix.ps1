@@ -119,6 +119,9 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             }
             if ($phase -eq 'remount') { Test-LegacyCaseRemount $mount $Label }
             Test-OverlayState $mount $Upper $Lower $phase
+            if ($phase -in @('write', 'remount', 'fresh')) {
+                Test-MountedZipPackage $mount $Lower $Upper 'portable-project.zip' $phase $Label
+            }
             if ($phase -in @('write', 'remount')) {
                 Test-DirectoryNotify $mount $Lower $Upper "notify-$phase" $copyProbe "$Label / $phase"
                 Test-LockedConfigSave $mount $Lower $Upper "save-lock-$phase" $copyProbe "$Label / $phase"
@@ -551,6 +554,9 @@ try {
         [IO.File]::WriteAllText((Join-Path $dir 'child.txt'), 'lower case child')
     }
     New-PosixSeed $seed
+    New-ZipFixture (Join-Path $seed 'portable-project.zip')
+    New-ZipFixture (Join-Path $root 'native-project.zip')
+    Test-MountedZipPackage $root '' '' 'native-project.zip' 'write' 'native NTFS'
     New-DirectoryNotifySeed $seed 'notify-write'
     New-DirectoryNotifySeed $seed 'notify-remount'
     New-LockedSaveSeed $seed 'save-lock-write'

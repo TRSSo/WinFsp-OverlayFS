@@ -19,8 +19,15 @@ function Assert-OverlayUsage([int] $ExpectedExitCode, [string[]] $Arguments) {
     }
 }
 
-Assert-OverlayUsage -ExpectedExitCode 0 -Arguments @('-h')
-Assert-OverlayUsage -ExpectedExitCode 2 -Arguments @()
-Assert-OverlayUsage -ExpectedExitCode 2 -Arguments @('-u')
-Assert-OverlayUsage -ExpectedExitCode 2 -Arguments @('--not-an-option', 'unused')
-Write-Host "PASS CLI help, invalid arguments, and compiled version: $Version (4 cases)"
+$winfsp = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'WinFsp/bin'
+$originalPath = $env:PATH
+try {
+    $env:PATH = "$winfsp;$originalPath"
+    Assert-OverlayUsage -ExpectedExitCode 0 -Arguments @('-h')
+    Assert-OverlayUsage -ExpectedExitCode 2 -Arguments @()
+    Assert-OverlayUsage -ExpectedExitCode 2 -Arguments @('-u')
+    Assert-OverlayUsage -ExpectedExitCode 2 -Arguments @('--not-an-option', 'unused')
+    Write-Host "PASS CLI help, invalid arguments, and compiled version: $Version (4 cases)"
+} finally {
+    $env:PATH = $originalPath
+}

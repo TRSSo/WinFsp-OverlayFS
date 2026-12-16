@@ -103,10 +103,19 @@ function ConvertTo-CopySecuritySnapshot($Acl) {
     }
 }
 
-function Assert-CopySecurity($Expected, [string] $Path, [switch] $RequireProtected) {
+function Assert-CopySecurity($Expected, [string] $Path, [switch] $RequireProtected,
+                             [switch] $IgnoreAllowOrder) {
     $actual = Get-CopySecuritySnapshot $Path
+    $rulesMatch = $actual.Rules -ceq $Expected.Rules
+    # NTFS may reorder allow-only ACEs when creating a new protected object.
+    # Do not ignore order when either descriptor has a deny rule.
+    if (!$rulesMatch -and $IgnoreAllowOrder -and
+        $actual.Rules -notmatch ':Deny:' -and $Expected.Rules -notmatch ':Deny:') {
+        $rulesMatch = (($actual.Rules -split ';' | Sort-Object) -join ';') -ceq
+                      (($Expected.Rules -split ';' | Sort-Object) -join ';')
+    }
     if ($actual.Owner -ne $Expected.Owner -or $actual.Group -ne $Expected.Group -or
-        $actual.Rules -ne $Expected.Rules -or ($RequireProtected -and !$actual.Protected)) {
+        !$rulesMatch -or ($RequireProtected -and !$actual.Protected)) {
         throw "Unexpected security at ${Path}: expected ${Expected}; got ${actual}"
     }
 }
@@ -127,8 +136,8 @@ function Test-DataCopySecurity([string] $Mount, [string] $Upper, [string] $Lower
     }
 
     $state = $Snapshots[$name]
-    Assert-CopySecurity $state.Visible $backing -RequireProtected
-    Assert-CopySecurity $state.Visible $mounted -RequireProtected
+    Assert-CopySecurity $state.Visible $backing -RequireProtected -IgnoreAllowOrder
+    Assert-CopySecurity $state.Visible $mounted -RequireProtected -IgnoreAllowOrder
     Assert-CopySecurity $state.Source $source
     Assert-Content $Mount $name 'lower + upper'
     Assert-Content $Lower $name 'lower'

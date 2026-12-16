@@ -485,6 +485,20 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-TypeReplacement $mount $Upper $Lower $phase
                 Test-MergedDirectoryMove $mount $Upper $Lower $phase
                 Test-RenamePublication $mount $Upper $Lower $copyProbe $phase
+                if ($phase -eq 'write') {
+                    $lateSrc = Join-Path $Upper 'rename-late-source'
+                    $null = [IO.Directory]::CreateDirectory($lateSrc)
+                    [IO.File]::WriteAllText((Join-Path $lateSrc 'from-upper.txt'), 'upper source')
+                    & $copyProbe $Lower $Upper 'rename-late-lower-directory'
+                    if ($LASTEXITCODE -ne 0) { throw "Rename did not reject a late lower target or retry with its whiteout: $LASTEXITCODE" }
+                }
+                $lateNames = @(Get-ChildItem -LiteralPath (Join-Path $mount 'rename-late-target') -Force -Name)
+                if ($lateNames.Count -ne 1 -or $lateNames[0] -cne 'from-upper.txt') {
+                    throw "Directory rename exposed a lower child: $($lateNames -join ', ')"
+                }
+                Assert-Content $mount 'rename-late-target\from-upper.txt' 'upper source'
+                Assert-Content $Lower 'rename-late-target\from-lower.txt' 'lower destination'
+                Write-Host "PASS late lower directory collision rejected and opaque target preserved / $Label / $phase"
                 if ([IO.File]::Exists((Join-Path $mount 'rename-uncertain.txt')) -or
                     [IO.Directory]::Exists((Join-Path $mount 'rename-uncertain-dir'))) {
                     throw 'Renaming the upper entry revealed the lower source'
@@ -577,6 +591,9 @@ try {
         [IO.File]::WriteAllText((Join-Path $dir 'child.txt'), 'lower case child')
     }
     New-PosixSeed $seed
+    $lateTarget = Join-Path $seed 'rename-late-target'
+    $null = [IO.Directory]::CreateDirectory($lateTarget)
+    [IO.File]::WriteAllText((Join-Path $lateTarget 'from-lower.txt'), 'lower destination')
     $eaView = Join-Path $seed 'ea-directory-view'
     $null = [IO.Directory]::CreateDirectory((Join-Path $eaView 'sub'))
     [IO.File]::WriteAllText((Join-Path $eaView 'file.bin'), 'lower EA size fixture')

@@ -2198,57 +2198,6 @@ static VOID RemoveWhiteout(PCWSTR Rel) {
   free(wp);
 }
 
-/* 递归在 upper 层创建 whiteout 以隐藏 lower 层的目录内容 */
-static NTSTATUS CreateWhiteoutsRecursive(PCWSTR Rel, PCWSTR Upper,
-                                         PCWSTR Lower) {
-  DWORD LowerAttr = GetFileAttributesW(Lower);
-  if (LowerAttr == INVALID_FILE_ATTRIBUTES)
-    return W32Err(GetLastError());
-  DWORD UpperAttr = GetFileAttributesW(Upper);
-  if (UpperAttr == INVALID_FILE_ATTRIBUTES) {
-    return MakeWhiteout(Rel);
-  } else if ((UpperAttr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != FILE_ATTRIBUTE_DIRECTORY ||
-             (LowerAttr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != FILE_ATTRIBUTE_DIRECTORY)
-    return STATUS_SUCCESS;
-
-  PWSTR Pat = StrCat2(Lower, L"\\*");
-  if (!Pat)
-    return STATUS_NO_MEMORY;
-  WIN32_FIND_DATAW Fd;
-  HANDLE F = FindFirstFileExW(Pat, FindExInfoBasic, &Fd, FindExSearchNameMatch,
-                              0, FIND_FIRST_EX_LARGE_FETCH);
-  free(Pat);
-  if (F == INVALID_HANDLE_VALUE) {
-    DWORD E = GetLastError();
-    if (E == ERROR_FILE_NOT_FOUND)
-      return STATUS_SUCCESS;
-    return W32Err(E);
-  }
-
-  NTSTATUS R = STATUS_SUCCESS;
-  do {
-    if (Fd.cFileName[0] == L'.' &&
-        (Fd.cFileName[1] == L'\0' ||
-         (Fd.cFileName[1] == L'.' && Fd.cFileName[2] == L'\0')))
-      continue;
-    PWSTR ChildRel = StrCat3(Rel, L"\\", Fd.cFileName);
-    PWSTR ChildUpper = StrCat3(Upper, L"\\", Fd.cFileName);
-    PWSTR ChildLower = StrCat3(Lower, L"\\", Fd.cFileName);
-    if (!ChildRel || !ChildUpper || !ChildLower)
-      R = STATUS_NO_MEMORY;
-    else
-      R = CreateWhiteoutsRecursive(ChildRel, ChildUpper, ChildLower);
-
-    free(ChildRel);
-    free(ChildUpper);
-    free(ChildLower);
-    if (!NT_SUCCESS(R))
-      break;
-  } while (FindNextFileW(F, &Fd));
-  FindClose(F);
-  return R;
-}
-
 /* ------------------------------------------------------------------ */
 /* 名字哈希集合 (目录合并去重)                                        */
 /* ------------------------------------------------------------------ */
@@ -4488,6 +4437,12 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   R = QueryLowerHidden(NewFileName, Desc->IsDirectory, &LowerHidden);
   if (NT_SUCCESS(R) && !LowerHidden)
     R = GetBackingAttributes(g_LowerRoot, NewFileName, &NewLowerAttr, &NewLower);
+  /* The lower destination can appear between lookups. Directory rename
+     cannot replace a visible target. Reject it before moving rather than
+     attempting to hide the target's children after the move has committed. */
+  if (NT_SUCCESS(R) && !CaseOnly && Desc->IsDirectory &&
+      NewLowerAttr != INVALID_FILE_ATTRIBUTES)
+    R = !ReplaceIfExists || Link ? STATUS_OBJECT_NAME_COLLISION : STATUS_ACCESS_DENIED;
   if (NT_SUCCESS(R))
     R = EnsureUpperParents(NewFileName);
   if (!NT_SUCCESS(R)) {
@@ -4591,8 +4546,6 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   Desc->LowerPath = NewLower;
   Desc->LowerAttributes = NewLowerAttr;
   Desc->IsLink = Link;
-  if (!Link && Desc->IsDirectory && !CaseOnly && HasLowerDirectory(Desc))
-    CreateWhiteoutsRecursive(Desc->RelName, Desc->UpperPath, Desc->LowerPath);
 
   return STATUS_SUCCESS;
 }

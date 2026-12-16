@@ -102,3 +102,40 @@ function Test-LowerLinkSecurity([string] $Mount, [string] $Upper, [string] $Lowe
     Assert-Content $Mount 'acl-lower-link-dir\value.txt' 'lower directory target'
     Write-Host "PASS lower link ACL edits are rejected without copy-up / $Label / $Phase"
 }
+
+function Get-LinkAccessRules([string] $Probe, [string] $Path) {
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetSecurityDescriptorSddlForm((Get-LinkDacl $Probe $Path),
+        [Security.AccessControl.AccessControlSections]::Access)
+    (ConvertTo-CopySecuritySnapshot $acl).Rules
+}
+
+function New-NtfsLinkMetadataFixture([string] $Lower, [string] $Probe) {
+    foreach ($name in @('lower-move-file', 'lower-move-dir')) {
+        $path = Join-Path $Lower $name
+        & $Probe '--ntfs-link-ea' $path
+        if ($LASTEXITCODE -ne 0) { throw "Unexpected native NTFS EA result for $name" }
+        $acl = [Security.AccessControl.DirectorySecurity]::new()
+        $access = [Security.AccessControl.AccessControlSections]::Access
+        $acl.SetSecurityDescriptorSddlForm((Get-LinkDacl $Probe $path), $access)
+        $acl.SetAccessRuleProtection($true, $true)
+        $guests = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-546')
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($guests, 'WriteData', 'Deny'))
+        & $Probe '--set-dacl' $path ($acl.GetSecurityDescriptorSddlForm($access))
+        if ($LASTEXITCODE -ne 0) { throw "Could not seed a distinct ACL on $name itself" }
+    }
+}
+
+function Test-MovedLinkDacl([string] $Mount, [string] $Upper, [string] $Lower, [string] $Probe,
+                            [string] $Label, [string] $Phase) {
+    foreach ($name in @('lower-move-file', 'lower-move-dir')) {
+        $source = Join-Path $Lower $name
+        $dest = "$name-dest"
+        $expected = Get-LinkAccessRules $Probe $source
+        if ((Get-LinkAccessRules $Probe (Join-Path $Upper $dest)) -ne $expected -or
+            (Get-LinkAccessRules $Probe (Join-Path $Mount $dest)) -ne $expected) {
+            throw "$Label moved link $name did not keep its own DACL"
+        }
+    }
+    Write-Host "PASS moved lower links retain their own security / $Label / $Phase"
+}

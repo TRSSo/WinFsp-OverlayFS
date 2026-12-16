@@ -89,9 +89,9 @@ function Test-CompressedSparseUpper($Root, $OverlayExe, $NtfsLower, $CopyProbe) 
 }
 
 function Test-DwarfsLargeFile($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $CopyProbe, $Owner, $Group) {
-    $name = 'huge.bin'
+    $largeFileLeaf = 'huge.bin'
     $seed = [IO.Directory]::CreateDirectory((Join-Path $Root 'dwarfs-large-seed')).FullName
-    & $CopyProbe '--dwarfs-large-seed' (Join-Path $seed $name)
+    & $CopyProbe '--dwarfs-large-seed' (Join-Path $seed $largeFileLeaf)
     if ($LASTEXITCODE -ne 0) { throw "Could not seed sparse DwarFS file: $LASTEXITCODE" }
 
     $image = Join-Path $Root 'dwarfs-large.dwarfs'
@@ -100,7 +100,7 @@ function Test-DwarfsLargeFile($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $CopyProbe
     if ((Get-Item -LiteralPath $image).Length -gt 16MB) { throw 'Large-file DwarFS fixture is unexpectedly large' }
     $hash = (Get-FileHash -LiteralPath $image).Hash
     $lower = Join-Path $Root 'dwarfs-large-lower'
-    $lowerFile = Join-Path $lower $name
+    $lowerFile = Join-Path $lower $largeFileLeaf
     $dwarfsProcess = Start-Filesystem $Dwarfs @($image, 'dwarfs-large-lower', '-o', 'case_insensitive')
     try {
         Wait-Path $lowerFile $dwarfsProcess
@@ -112,12 +112,12 @@ function Test-DwarfsLargeFile($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $CopyProbe
         $checkRead = {
             param($Backing, $Label)
             $mount = Join-Path $Root "dwarfs-large-$Label-view"
-            $file = Join-Path $mount $name
+            $file = Join-Path $mount $largeFileLeaf
             $overlay = Start-Filesystem $OverlayExe @('-l', $lower, '-u', $Backing, '-m', $mount)
             try {
                 Wait-Path $file $overlay
                 & $CopyProbe '--dwarfs-large-read' $file
-                if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath (Join-Path $Backing $name))) {
+                if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath (Join-Path $Backing $largeFileLeaf))) {
                     throw "High-offset read or mapping failed or copied up the read-only file / $Label"
                 }
                 Write-Host "PASS >4 GiB DwarFS reads and mapping without copy-up / $Label"
@@ -136,11 +136,11 @@ function Test-DwarfsLargeFile($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $CopyProbe
 
         foreach ($phase in @('write', 'remount')) {
             $mount = if ($phase -eq 'write') { Join-Path $Root 'dwarfs-large-write-view' } else { 'O:' }
-            $file = if ($phase -eq 'write') { Join-Path $mount $name } else { "O:\$name" }
+            $file = if ($phase -eq 'write') { Join-Path $mount $largeFileLeaf } else { "O:\$largeFileLeaf" }
             $overlay = Start-Filesystem $OverlayExe @('-l', $lower, '-u', $ntfs, '-m', $mount)
             try {
                 Wait-Path $file $overlay
-                & $CopyProbe '--dwarfs-large-write' $file $lowerFile (Join-Path $ntfs $name) $phase
+                & $CopyProbe '--dwarfs-large-write' $file $lowerFile (Join-Path $ntfs $largeFileLeaf) $phase
                 if ($LASTEXITCODE -ne 0) { throw "DwarFS >4 GiB NTFS write/remount failed ($phase): $LASTEXITCODE" }
                 Write-Host "PASS >4 GiB DwarFS-to-NTFS copy-up, mapping and upper data / $phase"
             } finally {

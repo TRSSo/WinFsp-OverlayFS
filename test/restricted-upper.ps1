@@ -114,7 +114,15 @@ function Test-RestrictedUpper {
             }
 
             [IO.File]::AppendAllText((Join-Path $mount 'plain'), ' updated')
-            Assert-Content $backing 'plain' 'plain updated'
+            # WinFsp may still be closing its write handle after the mounted append.
+            $shared = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+            $stream = [IO.File]::Open((Join-Path $backing 'plain'), 'Open', 'Read', $shared)
+            $reader = [IO.StreamReader]::new($stream)
+            try {
+                if ($reader.ReadToEnd() -cne 'plain updated') { throw 'Plain append did not reach the upper' }
+            } finally {
+                $reader.Dispose()
+            }
             Assert-Content $lower 'plain' 'plain'
             foreach ($name in @('hide-a', 'hide-b')) {
                 [IO.File]::Delete((Join-Path $mount $name))

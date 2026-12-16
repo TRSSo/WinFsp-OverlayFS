@@ -302,7 +302,7 @@ static BOOL WINAPI TestDeviceIoControl(HANDLE Handle, DWORD Code, LPVOID Input, 
 #define FindNextFileW TestFindNextFile
 #define FindFirstFileExW TestFindFirstFileEx
 #define GetFileAttributesW TestGetFileAttributes
-#include "../../ovlfs.c"
+#include "../../src/ovlfs.c"
 #undef DeviceIoControl
 #undef GetFileAttributesW
 #undef FindFirstFileExW

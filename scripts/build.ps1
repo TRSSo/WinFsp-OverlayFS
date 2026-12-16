@@ -28,7 +28,7 @@ function Build-Executable($Source, $Destination, $ObjectName) {
 try {
     $define = '#define OVL_BUILD_VERSION ' + (ConvertTo-Json -InputObject $Version -Compress)
     Set-Content -LiteralPath $header -Value $define -Encoding utf8NoBOM
-    Build-Executable (Join-Path $repo 'ovlfs.c') $OutputPath 'ovlfs.obj'
+    Build-Executable (Join-Path $repo 'src/ovlfs.c') $OutputPath 'ovlfs.obj'
     if ($ProbePath) {
         Build-Executable (Join-Path $repo 'test/native/copy-up-probe.c') $ProbePath 'copy-up-probe.obj'
     }

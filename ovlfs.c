@@ -1211,9 +1211,27 @@ static BOOLEAN IsStageName(PCWSTR Name, PCWSTR Suffix) {
   return TRUE;
 }
 
-/* A live copy denies DELETE shares. After a mount crashes its closed
-   staging files can be discarded on the next mount, without touching
-   active copies or arbitrary entries in the backing directory. */
+static VOID DiscardLinkStage(HANDLE Stage);
+
+/* A published link keeps the original caller's sharing semantics. While it is
+   staged, its handle has DELETE access, so recovery must deny DELETE sharing
+   when it opens a candidate. Never follow the link or remove it by pathname. */
+static VOID CleanLinkStage(PCWSTR Path) {
+  HANDLE H = CreateFileW(Path, DELETE | FILE_READ_ATTRIBUTES,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  if (H == INVALID_HANDLE_VALUE)
+    return;
+  FILE_ATTRIBUTE_TAG_INFO Tag;
+  if (GetFileInformationByHandleEx(H, FileAttributeTagInfo, &Tag, sizeof Tag) &&
+      (!(Tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+       Tag.ReparseTag == IO_REPARSE_TAG_SYMLINK || IsOpaqueTag(Tag.ReparseTag)))
+    DiscardLinkStage(H);
+  else
+    CloseHandle(H);
+}
+
+/* Reclaim closed stages without deleting copies still holding their handles. */
 static VOID CleanCopyStages(VOID) {
   PWSTR Dir = StrCat2(g_UpperRoot, L"\\" COPY_STAGE_DIR);
   if (!Dir)
@@ -1238,12 +1256,12 @@ static VOID CleanCopyStages(VOID) {
             continue;
           PWSTR Path = StrCat3(Dir, L"\\", Data.cFileName);
           if (Path) {
-            if (!Directory)
-              DeleteFileW(Path);
-            else if (LinkStage)
-              RemoveDirectoryW(Path);
-            else
+            if (LinkStage)
+              CleanLinkStage(Path);
+            else if (Directory)
               RemoveEmptyUpperDirectory(Path);
+            else
+              DeleteFileW(Path);
             free(Path);
           }
         } while (FindNextFileW(Find, &Data));
@@ -1364,27 +1382,15 @@ static NTSTATUS StageLowerLink(const OVL_DESC *Desc, PVOID Data, DWORD Size,
       R = STATUS_NO_MEMORY;
       break;
     }
-    DWORD Error;
     if (Desc->IsDirectory) {
-      if (CreateDirectoryW(Path, &Sa)) {
-        H = CreateFileW(Path, Access, OVL_SHARE, NULL, OPEN_EXISTING,
-                        Flags | FILE_FLAG_BACKUP_SEMANTICS, NULL);
-        Error = H == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
-        if (H == INVALID_HANDLE_VALUE) {
-          RemoveDirectoryW(Path);
-          free(Path);
-          R = W32Err(Error);
-          break;
-        }
-      } else
-        Error = GetLastError();
+      R = CreateBackingFile(Path, FILE_DIRECTORY_FILE, Access, FILE_ATTRIBUTE_NORMAL,
+                            &Sd, 0, NULL, 0, OVL_SHARE, &H);
     } else {
       H = CreateFileW(Path, Access, OVL_SHARE, &Sa, CREATE_NEW, Flags, NULL);
-      Error = H == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+      R = H == INVALID_HANDLE_VALUE ? W32Err(GetLastError()) : STATUS_SUCCESS;
     }
     free(Path);
-    R = W32Err(Error);
-    if (Error != ERROR_ALREADY_EXISTS && Error != ERROR_FILE_EXISTS)
+    if (R != STATUS_OBJECT_NAME_COLLISION)
       break;
   }
   free(Dir);

@@ -27,7 +27,9 @@ static BOOL WriteConfig(PCWSTR Path, const char *Value, DWORD Disposition) {
     DWORD Length = (DWORD)strlen(Value), Count;
     BOOL Ok = WriteFile(File, Value, Length, &Count, NULL) && Count == Length &&
               FlushFileBuffers(File);
+    DWORD Error = Ok ? ERROR_SUCCESS : GetLastError();
     CloseHandle(File);
+    SetLastError(Error);
     return Ok;
 }
 
@@ -141,8 +143,16 @@ int main(int argc, char **argv) {
     }
     if (!ReadExpected(Config, argv[1]))
         return 6;
-    if (strcmp(argv[2], "-") && (!WriteConfig(Config, argv[2], TRUNCATE_EXISTING) || !ReadExpected(Config, argv[2])))
-        return 7;
+    if (strcmp(argv[2], "-")) {
+        if (!WriteConfig(Config, argv[2], TRUNCATE_EXISTING)) {
+            fprintf(stderr, "Truncate config failed: Win32 %lu\n", GetLastError());
+            return 7;
+        }
+        if (!ReadExpected(Config, argv[2])) {
+            fprintf(stderr, "Truncated config did not read back the saved value\n");
+            return 7;
+        }
+    }
     if (!ReadExpected(Atomic, argv[1]) || !ConfigPathMissing(Temp))
         return 8;
     if (strcmp(argv[2], "-") &&

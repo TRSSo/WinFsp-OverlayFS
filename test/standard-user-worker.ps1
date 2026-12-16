@@ -18,6 +18,7 @@ try {
 Write-Host 'PASS Windows worker has the temporary user SID and no Administrators membership'
 
 $results = [Collections.Generic.List[object]]::new()
+$staged = Join-Path $root 'factory-seed'
 $factory = Join-Path $root 'factory'
 $overlay = Join-Path $root 'ovlfs.exe'
 $passthrough = Join-Path $root 'passthrough-x64.exe'
@@ -44,19 +45,32 @@ function Invoke-UserCase($Backend, $Phase, [scriptblock] $Body) {
     }
 }
 
+function Copy-UserOwnedFixture($Destination) {
+    # Write fresh files as this user rather than carrying the elevated seed's owner/DACL.
+    foreach ($source in Get-ChildItem -LiteralPath $staged -Recurse -File) {
+        $relative = [IO.Path]::GetRelativePath($staged, $source.FullName)
+        $target = [IO.Path]::Combine($Destination, $relative)
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+        [IO.File]::WriteAllBytes($target, [IO.File]::ReadAllBytes($source.FullName))
+    }
+    $config = [IO.Path]::Combine($Destination, 'packaged-app', 'settings.ini')
+    $owner = (Get-Acl -LiteralPath $config).GetOwner([Security.Principal.SecurityIdentifier])
+    if ($owner.Value -ne $ExpectedSid) { throw 'The standard-user data fixture is not owned by the worker account' }
+}
+
 function Test-UserOverlay($Lower, $Mode, $Label) {
     $upper = [IO.Directory]::CreateDirectory((Join-Path $root "$Label-$Mode-upper")).FullName
     $point = if ($Mode -eq 'Drive') { $testDrive } else { Join-Path $root "$Label-user-view" }
     $view = if ($Mode -eq 'Drive') { "$point\" } else { $point }
-    $ready = Join-Path $view $leaf
+    $ready = [IO.Path]::Combine($view, $leaf)
     foreach ($pass in @('save', 'remount')) {
         $process = Start-Filesystem $overlay @('-l', $Lower, '-u', $upper, '-m', $point)
         try {
             Wait-Path $ready $process
             if ($pass -eq 'save') {
-                Invoke-PackagedApp $view @('factory', 'standard-user-saved') "$Label / $Mode / $pass"
+                Invoke-PackagedApp $view @('factory', 'standard-user-saved') "$Label / $Mode / $pass" -CaptureError
             } else {
-                Invoke-PackagedApp $view @('standard-user-saved', '-') "$Label / $Mode / $pass"
+                Invoke-PackagedApp $view @('standard-user-saved', '-') "$Label / $Mode / $pass" -CaptureError
             }
         } finally {
             Stop-Filesystem $process
@@ -66,7 +80,7 @@ function Test-UserOverlay($Lower, $Mode, $Label) {
     foreach ($name in @('settings.ini', 'settings-atomic.ini', 'settings-replaced.ini')) {
         $file = "packaged-app\$name"
         if ([IO.File]::ReadAllText((Join-Path $upper $file)) -cne 'standard-user-saved' -or
-            [IO.File]::ReadAllText((Join-Path $Lower $file)) -cne 'factory') {
+            [IO.File]::ReadAllText(([IO.Path]::Combine($Lower, $file))) -cne 'factory') {
             throw "Config did not stay in its writable layer: $name"
         }
     }
@@ -78,19 +92,19 @@ function Test-UserWinFspControl($Mode) {
     $view = if ($Mode -eq 'Drive') { "$point\" } else { $point }
     if ([IO.File]::Exists($passthrough)) {
         $backing = Join-Path $root "passthrough-$Mode"
-        Copy-Item -LiteralPath $factory -Destination $backing -Recurse
-        $ready = Join-Path $view $leaf
+        Copy-UserOwnedFixture $backing
+        $ready = [IO.Path]::Combine($view, $leaf)
         $process = Start-Filesystem $passthrough @('-p', $backing, '-m', $point)
         try {
             Wait-Path $ready $process
-            Invoke-PackagedApp $view @('factory', 'standard-user-control') "WinFsp passthrough / $Mode"
+            Invoke-PackagedApp $view @('factory', 'standard-user-control') "WinFsp passthrough / $Mode" -CaptureError
         } finally {
             Stop-Filesystem $process
         }
     } else {
         Write-Host 'WinFsp passthrough executable unavailable; using the MemFS mount control'
         $process = Start-Filesystem (Join-Path $driverBin 'memfs-x64.exe') @('-i', '-m', $point)
-        $ready = Join-Path $view 'standard-user-control.txt'
+        $ready = [IO.Path]::Combine($view, 'standard-user-control.txt')
         try {
             $deadline = (Get-Date).AddSeconds(15)
             while (![IO.Directory]::Exists($view)) {
@@ -107,7 +121,13 @@ function Test-UserWinFspControl($Mode) {
 }
 
 try {
-    Invoke-UserCase 'native NTFS' 'app control' { Invoke-PackagedApp $factory @('factory', '-') 'native NTFS' }
+    Copy-UserOwnedFixture $factory
+    Invoke-UserCase 'native NTFS' 'app control' {
+        $direct = Join-Path $root 'native-control'
+        Copy-UserOwnedFixture $direct
+        Invoke-PackagedApp $direct @('factory', 'standard-user-native') 'native NTFS' -CaptureError
+        Invoke-PackagedApp $direct @('standard-user-native', '-') 'native NTFS reopen' -CaptureError
+    }
     foreach ($mode in @('Directory', 'Drive')) {
         $control = if ([IO.File]::Exists($passthrough)) { 'WinFsp passthrough' } else { 'WinFsp MemFS control' }
         Invoke-UserCase $control $mode { Test-UserWinFspControl $mode }
@@ -115,7 +135,7 @@ try {
     }
 
     $lower = "$imageDrive\"
-    $lowerReady = Join-Path $lower $leaf
+    $lowerReady = [IO.Path]::Combine($lower, $leaf)
     $imageProcess = $null
     try {
         Invoke-UserCase 'DwarFS' 'direct image' {
@@ -123,7 +143,7 @@ try {
                 (Join-Path $root 'application.dwarfs'), $imageDrive, '-o', 'case_insensitive,uid=-1,gid=-1'
             )
             Wait-Path $lowerReady $imageProcess
-            Invoke-PackagedApp $lower @('factory', '-') 'DwarFS direct'
+            Invoke-PackagedApp $lower @('factory', '-') 'DwarFS direct' -CaptureError
         }
         if ([IO.File]::Exists($lowerReady)) {
             foreach ($mode in @('Directory', 'Drive')) {

@@ -18,7 +18,7 @@ function Test-PackagedAppAsStandardUser($Root, $Seed, $Image, $OverlayExe, $Dwar
         & icacls.exe $work /grant "*$($account.SID.Value):(OI)(CI)M" | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'Could not grant access to the temporary standard-user workspace' }
 
-        Copy-Item -LiteralPath $Seed -Destination (Join-Path $work 'factory') -Recurse
+        Copy-Item -LiteralPath $Seed -Destination (Join-Path $work 'factory-seed') -Recurse
         Copy-Item -LiteralPath $Image -Destination (Join-Path $work 'application.dwarfs')
         Copy-Item -LiteralPath $OverlayExe -Destination (Join-Path $work 'ovlfs.exe')
         Copy-Item -LiteralPath (Split-Path -Parent $Dwarfs) -Destination (Join-Path $work 'dwarfs-bin') -Recurse
@@ -26,7 +26,22 @@ function Test-PackagedAppAsStandardUser($Root, $Seed, $Image, $OverlayExe, $Dwar
             (Join-Path $PSScriptRoot 'overlay/packaged-app.ps1') -Destination $work
         $control = Get-ChildItem -LiteralPath $DriverBin, $WinFspSuite -Filter 'passthrough-x64.exe' -File -Recurse |
                    Select-Object -First 1
-        if ($control) { Copy-Item -LiteralPath $control.FullName -Destination $work }
+        if ($control) {
+            Copy-Item -LiteralPath $control.FullName -Destination $work
+        } else {
+            $sdk = Split-Path -Parent $DriverBin
+            $sample = Get-ChildItem -LiteralPath $sdk -Filter 'passthrough.c' -File -Recurse |
+                      Select-Object -First 1
+            if ($sample) {
+                $sampleExe = Join-Path $work 'passthrough-x64.exe'
+                $controlLib = Join-Path $sdk 'lib/winfsp-x64.lib'
+                & cl.exe /nologo /O2 /MT /DUNICODE /D_UNICODE "/I$(Join-Path $sdk 'inc')" "/Fo$(Join-Path $work 'passthrough.obj')" $sample.FullName $controlLib advapi32.lib /link "/OUT:$sampleExe"
+                if ($LASTEXITCODE -ne 0) {
+                    Remove-Item -LiteralPath $sampleExe -ErrorAction SilentlyContinue
+                    Write-Host 'Could not compile the pinned WinFsp passthrough sample; using the WinFsp MemFS control'
+                }
+            }
+        }
 
         $info = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
         $info.UserName = $name
@@ -55,7 +70,7 @@ function Test-PackagedAppAsStandardUser($Root, $Seed, $Image, $OverlayExe, $Dwar
         # A child launched by a filesystem can inherit a standard-stream pipe.
         # Do not wait indefinitely for EOF after the actual smoke worker exits.
         foreach ($task in @($stdout, $stderr)) {
-            if ($task.Wait(3000)) { Write-Host $task.GetAwaiter().GetResult() }
+            if ($task.Wait(3000)) { Write-Host ($task.GetAwaiter().GetResult()) }
             else { Write-Host 'Standard-user output pipe did not close; using the worker result file' }
         }
         $resultPath = Join-Path $work 'results.json'

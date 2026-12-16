@@ -189,10 +189,11 @@ function Test-PackagedSqliteRollbackRecovery($Mount, $Backing, $Label) {
     Write-Host "PASS SQLite rollback restores all committed rows and deletes its journal / $Label"
 }
 
-function Start-PackagedApp([string] $Mount, [string[]] $Arguments) {
-    $exe = Join-Path $Mount 'packaged-app\ovl-fixture.exe'
+function Start-PackagedApp([string] $Mount, [string[]] $Arguments, [switch] $CaptureError) {
+    $exe = [IO.Path]::Combine($Mount, 'packaged-app\ovl-fixture.exe')
     $info = [Diagnostics.ProcessStartInfo]::new($exe)
     $info.UseShellExecute = $false
+    $info.RedirectStandardError = $CaptureError.IsPresent
     $info.WorkingDirectory = $root
     foreach ($arg in $Arguments) { $info.ArgumentList.Add($arg) }
     [Diagnostics.Process]::Start($info)
@@ -236,12 +237,16 @@ function Test-PackagedConfigRetry($Mount, $Backing, $Label) {
     Write-Host "PASS interrupted config save preserves original and retries successfully / $Label"
 }
 
-function Invoke-PackagedApp([string] $Mount, [string[]] $Arguments, [string] $Label) {
+function Invoke-PackagedApp([string] $Mount, [string[]] $Arguments, [string] $Label, [switch] $CaptureError) {
     # Keep the CWD outside the image. The DLL loader and app must use the EXE path.
-    $child = Start-PackagedApp $Mount $Arguments
+    $child = Start-PackagedApp $Mount $Arguments -CaptureError:$CaptureError
+    $stderr = if ($CaptureError) { $child.StandardError.ReadToEndAsync() }
     try {
         if (!$child.WaitForExit(10000)) { throw "Packaged app did not exit / $Label" }
-        if ($child.ExitCode -ne 0) { throw "Packaged app failed / $Label / exit $($child.ExitCode)" }
+        if ($child.ExitCode -ne 0) {
+            $detail = if ($stderr -and $stderr.Wait(2000)) { $stderr.GetAwaiter().GetResult().Trim() }
+            throw "Packaged app failed / $Label / exit $($child.ExitCode) $detail"
+        }
     } finally {
         if (!$child.HasExited) {
             $child.Kill($true)

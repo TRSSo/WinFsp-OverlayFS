@@ -2781,15 +2781,21 @@ static BOOL ExactDirectoryRecord(PCWSTR Path, PCWSTR Name, PLONGLONG Time,
 
 static int TestDirectoryNameCasing(PCWSTR Mounted, PCWSTR Backing) {
   static PCWSTR Inputs[] = {L"CaseNeedle.TxT", L"caseneedle.txt", L"CASENEEDLE.TXT"};
+  WCHAR NativeUpper[MAX_PATH] = L"";
   BOOL Good = DirectoryRecord(Backing, Inputs[0], NULL, NULL, NULL) &&
-      DirectoryRecord(Mounted, Inputs[0], NULL, NULL, NULL);
+      DirectoryRecord(Mounted, Inputs[0], NULL, NULL, NULL) &&
+      ExactDirectoryRecordEx(Backing, Inputs[2], NULL, NULL, NULL, NativeUpper);
   for (SIZE_T I = 0; I < ARRAYSIZE(Inputs); ++I) {
     WCHAR Native[MAX_PATH] = L"", Overlay[MAX_PATH] = L"";
     BOOL Found = ExactDirectoryRecordEx(Backing, Inputs[I], NULL, NULL, NULL, Native) &&
         ExactDirectoryRecordEx(Mounted, Inputs[I], NULL, NULL, NULL, Overlay);
     printf("Directory name query: input=%ls native=%ls mounted=%ls bulk=%ls\n",
            Inputs[I], Native, Overlay, Inputs[0]);
-    Good = Good && Found && !wcscmp(Overlay, Inputs[0]);
+    /* WinFsp upcases exact requests before sending them to OverlayFS.
+       Honor a canonical name where the backing filesystem supplies one;
+       an input echo from FUSE must not break the original spelling in bulk. */
+    Good = Good && Found && (!wcscmp(Overlay, Inputs[0]) ||
+                            (!wcscmp(NativeUpper, Inputs[2]) && !wcscmp(Overlay, NativeUpper)));
   }
   return Good ? 0 : 240;
 }

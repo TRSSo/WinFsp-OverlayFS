@@ -96,6 +96,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
     $errors = [Collections.Generic.List[string]]::new()
     $aclEdits = @{}
     $linkAclEdits = @{}
+    $lowerLinkAclEdits = @{}
     foreach ($phase in $phases) {
         # Exercise normal file operations through a real directory mount.
         # Remount the same upper on O: for tests that assume a volume root.
@@ -378,7 +379,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-RelativeLinks $mount $Upper $Lower $phase
                 Test-UpperLinkMutation $mount $copyProbe $phase
                 Test-MountedLinkSecurity $mount $Upper $copyProbe $Label $phase $linkAclEdits
-                Test-LowerLinkSecurity $mount $Upper $Lower $copyProbe $Label $phase
+                Test-LowerLinkSecurity $mount $Upper $Lower $copyProbe $Label $phase $lowerLinkAclEdits
                 if ($Label -eq 'ntfs-ntfs' -and $phase -eq 'remount') {
                     Test-MovedLinkMetadata $mount $Upper $Lower $copyProbe $Label $phase
                 }
@@ -629,7 +630,7 @@ try {
     $ntfsLower = Join-Path $root 'ntfs-lower'
     Copy-Item -LiteralPath $seed -Destination $ntfsLower -Recurse
     New-RelativeLinkFixture $ntfsLower
-    New-LowerLinkSecurityFixture $ntfsLower
+    New-LowerLinkSecurityFixture $ntfsLower $copyProbe
     New-NtfsLinkMetadataFixture $ntfsLower $copyProbe
     New-PosixNtfsFixture $ntfsLower
     Invoke-DirectoryStreamProbe $copyProbe set (Join-Path $ntfsLower 'directory-ads') Preserved 'lower directory stream'

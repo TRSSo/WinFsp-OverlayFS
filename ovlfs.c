@@ -2741,6 +2741,49 @@ static NTSTATUS OvlGetSecurity(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
              : ReadSecurity(Desc->Handle, Sd, Size);
 }
 
+/* A lower relative link must become a complete upper link, not a copy of
+   its target. Apply the edit while staged; a failed edit or rename must
+   leave the lower link visible and never adopt an existing upper entry. */
+static NTSTATUS SetLowerLinkDacl(OVL_DESC *Desc, SECURITY_INFORMATION Info,
+                                 PSECURITY_DESCRIPTOR Sd) {
+  if (!(Desc->GrantedAccess & WRITE_DAC))
+    return STATUS_ACCESS_DENIED;
+  if (!(Info & DACL_SECURITY_INFORMATION) ||
+      (Info & ~(DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION)))
+    return STATUS_NOT_SUPPORTED;
+
+  LINK_BUFFER Data;
+  SIZE_T Size = sizeof Data;
+  BOOLEAN Opaque;
+  NTSTATUS R = ReadLinkObject(Desc->Handle, Desc->RelName, !(Desc->GrantedAccess & SYNCHRONIZE),
+                              &Data, &Size, &Opaque);
+  if (!NT_SUCCESS(R))
+    return R;
+  if (Opaque || Data.Data.ReparseTag != IO_REPARSE_TAG_SYMLINK ||
+      Data.Data.SymbolicLinkReparseBuffer.Flags != SYMLINK_FLAG_RELATIVE)
+    return STATUS_NOT_SUPPORTED;
+
+  R = EnsureUpperParents(Desc->RelName);
+  if (!NT_SUCCESS(R))
+    return R;
+  HANDLE H;
+  R = StageLowerLink(Desc, &Data, (DWORD)Size, &H);
+  if (!NT_SUCCESS(R))
+    return R;
+  if (!SetKernelObjectSecurity(H, Info, Sd))
+    R = W32Err(GetLastError());
+  if (NT_SUCCESS(R))
+    R = RenameUpperHandle(H, Desc->UpperPath, FALSE);
+  if (!NT_SUCCESS(R)) {
+    DiscardLinkStage(H);
+    return R;
+  }
+  CloseHandle(Desc->Handle);
+  Desc->Handle = H;
+  Desc->UpperExists = TRUE;
+  return STATUS_SUCCESS;
+}
+
 static NTSTATUS OvlSetSecurity(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
                                SECURITY_INFORMATION Info, PSECURITY_DESCRIPTOR Sd) {
   (void)Fs;
@@ -2748,8 +2791,9 @@ static NTSTATUS OvlSetSecurity(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
                UNPROTECTED_DACL_SECURITY_INFORMATION))
     return STATUS_NOT_SUPPORTED;
   OVL_DESC *Desc = FileContext;
-  /* The upper handle already identifies the link itself, not its target.
-     Lower link copy-up for ACL edits is deliberately not enabled here. */
+  /* An upper handle already identifies the link itself, not its target. */
+  if (Desc->IsLink && !Desc->UpperExists)
+    return SetLowerLinkDacl(Desc, Info, Sd);
   if (!Desc->UpperExists) {
     NTSTATUS R = EnsureUpperWritable(Desc);
     if (!NT_SUCCESS(R))

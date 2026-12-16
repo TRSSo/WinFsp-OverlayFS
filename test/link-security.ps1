@@ -56,7 +56,7 @@ function Test-MountedLinkSecurity([string] $Mount, [string] $Upper, [string] $Pr
     Write-Host "PASS upper link ACL edits do not follow symlinks / $Label / $Phase"
 }
 
-function New-LowerLinkSecurityFixture([string] $Root) {
+function New-LowerLinkSecurityFixture([string] $Root, [string] $Probe) {
     [IO.File]::WriteAllText((Join-Path $Root 'acl-lower-target.txt'), 'lower file target')
     $directory = Join-Path $Root 'acl-lower-target-dir'
     $null = [IO.Directory]::CreateDirectory($directory)
@@ -64,50 +64,68 @@ function New-LowerLinkSecurityFixture([string] $Root) {
 
     $null = [IO.File]::CreateSymbolicLink((Join-Path $Root 'acl-lower-link-file'), 'acl-lower-target.txt')
     $null = [IO.Directory]::CreateSymbolicLink((Join-Path $Root 'acl-lower-link-dir'), 'acl-lower-target-dir')
+    if ($Probe) {
+        foreach ($kind in @('file', 'dir')) {
+            $link = Join-Path $Root "acl-lower-link-$kind"
+            $target = if ($kind -eq 'dir') { $directory } else { Join-Path $Root 'acl-lower-target.txt' }
+            & $Probe '--ntfs-link-ea' $link
+            if ($LASTEXITCODE -ne 0) { throw "Could not seed link EA on $link" }
+            Invoke-LinkStreamProbe $Probe $target 'seed' 'target stream'
+            Invoke-LinkStreamProbe $Probe $link 'seed' 'link stream'
+        }
+    }
 }
 
 function Test-LowerLinkSecurity([string] $Mount, [string] $Upper, [string] $Lower,
-                                [string] $Probe, [string] $Label, [string] $Phase) {
+                                [string] $Probe, [string] $Label, [string] $Phase, [hashtable] $Snapshots) {
     foreach ($kind in @('file', 'dir')) {
         $name = "acl-lower-link-$kind"
         $targetName = if ($kind -eq 'dir') { 'acl-lower-target-dir' } else { 'acl-lower-target.txt' }
         $target = Join-Path $Lower $targetName
         $link = Join-Path $Mount $name
         $source = Join-Path $Lower $name
-        $sourceDacl = Get-LinkDacl $Probe $source
-        $targetDacl = Get-LinkDacl $Probe $target
-        $mountedDacl = Get-LinkDacl $Probe $link
-
-        $acl = if ($kind -eq 'dir') {
-            [Security.AccessControl.DirectorySecurity]::new()
-        } else {
-            [Security.AccessControl.FileSecurity]::new()
+        $upperLink = Join-Path $Upper $name
+        if ($Phase -eq 'write') {
+            $acl = [Security.AccessControl.DirectorySecurity]::new()
+            $access = [Security.AccessControl.AccessControlSections]::Access
+            $mountedDacl = Get-LinkDacl $Probe $link
+            $entry = @{
+                Source = Get-LinkDacl $Probe $source
+                Target = Get-LinkDacl $Probe $target
+                Original = Get-LinkAccessRules $Probe $link
+            }
+            $acl.SetSecurityDescriptorSddlForm($mountedDacl, $access)
+            $acl.SetAccessRuleProtection($true, $true)
+            $guests = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-546')
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($guests, 'WriteData', 'Deny'))
+            $entry.Expected = (ConvertTo-CopySecuritySnapshot $acl).Rules
+            $Snapshots[$kind] = $entry
+            if (@(Get-ChildItem -LiteralPath $Upper -Name -Force -Filter $name).Count) {
+                throw "$Label reading the link DACL triggered copy-up"
+            }
+            & $Probe '--set-dacl' $link ($acl.GetSecurityDescriptorSddlForm($access))
+            if ($LASTEXITCODE -ne 0) { throw "$Label lower link object $name rejected a protected DACL edit" }
         }
-        $access = [Security.AccessControl.AccessControlSections]::Access
-        $acl.SetSecurityDescriptorSddlForm($mountedDacl, $access)
-        $acl.SetAccessRuleProtection($true, $true)
-        $guests = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-546')
-        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($guests, 'WriteData', 'Deny'))
-        & $Probe '--deny-lower-link-dacl' $link ($acl.GetSecurityDescriptorSddlForm($access))
-        if ($LASTEXITCODE -ne 0) { throw "$Label did not refuse an edit to lower link object $name" }
-        if (@(Get-ChildItem -LiteralPath $Upper -Name -Force -Filter $name).Count -or
-            @(Get-ChildItem -LiteralPath $Upper -Name -Force -Filter $targetName).Count -or
-            (Get-LinkDacl $Probe $source) -ne $sourceDacl -or
-            (Get-LinkDacl $Probe $target) -ne $targetDacl -or
-            (Get-LinkDacl $Probe $link) -ne $mountedDacl) {
-            throw "$Label rejected edit changed a lower link, its target or the upper namespace"
+        $entry = $Snapshots[$kind]
+        if ($entry.Expected -eq $entry.Original -or
+            (Get-LinkAccessRules $Probe $upperLink) -ne $entry.Expected -or
+            (Get-LinkAccessRules $Probe $link) -ne $entry.Expected -or
+            (Get-LinkDacl $Probe $source) -ne $entry.Source -or
+            (Get-LinkDacl $Probe $target) -ne $entry.Target -or
+            @(Get-ChildItem -LiteralPath $Upper -Name -Force -Filter $targetName).Count) {
+            throw "$Label lower link DACL edit changed the wrong object"
+        }
+        if ($Label -eq 'ntfs-ntfs') {
+            & $Probe '--match-link-eas' $source $upperLink
+            if ($LASTEXITCODE -ne 0) { throw "$Label lower link DACL edit lost its EAs" }
+            Invoke-LinkStreamProbe $Probe $upperLink 'check' 'link stream'
+            Invoke-LinkStreamProbe $Probe $source 'check' 'link stream'
+            Invoke-LinkStreamProbe $Probe $target 'check' 'target stream'
         }
     }
     Assert-Content $Mount 'acl-lower-link-file' 'lower file target'
     Assert-Content $Mount 'acl-lower-link-dir\value.txt' 'lower directory target'
-    Write-Host "PASS lower link ACL edits are rejected without copy-up / $Label / $Phase"
-}
-
-function Get-LinkAccessRules([string] $Probe, [string] $Path) {
-    $acl = [Security.AccessControl.DirectorySecurity]::new()
-    $acl.SetSecurityDescriptorSddlForm((Get-LinkDacl $Probe $Path),
-        [Security.AccessControl.AccessControlSections]::Access)
-    (ConvertTo-CopySecuritySnapshot $acl).Rules
+    Write-Host "PASS lower relative link DACL edit copies only the link / $Label / $Phase"
 }
 
 function Get-MovedLinkTarget([string] $Name) {

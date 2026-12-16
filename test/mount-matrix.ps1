@@ -461,6 +461,11 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-MountedDirectoryCache $mount $Upper $copyProbe $Label $phase $cacheTimeoutMs
                 Test-WarmDirectoryEa $mount $Upper $copyProbe $Label $phase $cacheTimeoutMs
                 Test-MountedStreamCache $mount $Upper $copyProbe $Label $phase $cacheTimeoutMs
+                & $copyProbe '--stream-handle-identity' (Join-Path $Upper "stream-id-native-$phase")
+                if ($LASTEXITCODE -ne 0) { throw "Native ADS handle rename control failed: $LASTEXITCODE" }
+                & $copyProbe '--stream-handle-identity' (Join-Path $mount "stream-id-mounted-$phase")
+                if ($LASTEXITCODE -ne 0) { throw "Mounted ADS handle rename regression: $LASTEXITCODE" }
+                Write-Host "PASS ADS handle data and inventory remain bound to the old file / $Label / $phase"
                 Test-MountedDirectoryStreams $mount $Lower $Upper $copyProbe $Label $phase
                 if ($Label -eq 'ntfs-ntfs') {
                     Assert-NativeEa 'check' (Join-Path $Lower 'directory-ads')

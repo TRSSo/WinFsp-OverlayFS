@@ -3002,6 +3002,8 @@ static BOOL SetDirectoryProbeEa(PCWSTR Path) {
   return NT_SUCCESS(R);
 }
 
+#include "directory-cache-probe.h"
+
 static int TestLowerDirectoryEaSizes(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper, BOOL FirstMount) {
   BOOL Good = TRUE;
   const PCWSTR Names[] = {L"file.bin", L"sub"};
@@ -3244,6 +3246,9 @@ int wmain(int argc, wchar_t **argv) {
   int PosixResult = RunPosixProbe(argc, argv);
   if (PosixResult >= 0)
     return PosixResult;
+  if (argc == 5 && !wcscmp(argv[1], L"--warm-directory-ea"))
+    return LoadEaFunctions() && g_QueryDirectory ?
+        TestWarmDirectoryEa(argv[2], argv[3], wcstoul(argv[4], NULL, 10)) : 150;
   if (argc == 5 && !wcscmp(argv[1], L"--directory-cache"))
     return TestMountedDirectoryCache(argv[2], argv[3], wcstoul(argv[4], NULL, 10));
   if (argc == 6 && !wcscmp(argv[1], L"--stream-cache"))

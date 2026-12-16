@@ -426,6 +426,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-PosixWhiteout $mount $Upper $Lower $copyProbe $Label $phase
                 Test-PosixBoundary $mount $Upper $copyProbe $Label $phase
                 Test-MountedDirectoryCache $mount $Upper $copyProbe $Label $phase $cacheTimeoutMs
+                Test-WarmDirectoryEa $mount $Upper $copyProbe $Label $phase $cacheTimeoutMs
                 Test-MountedStreamCache $mount $Upper $copyProbe $Label $phase $cacheTimeoutMs
                 Test-MountedDirectoryStreams $mount $Lower $Upper $copyProbe $Label $phase
                 if ($Label -eq 'ntfs-ntfs') {

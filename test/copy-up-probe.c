@@ -236,6 +236,18 @@ static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
   return TRUE;
 }
 
+static BOOL FailStagedDacl, SawStagedDacl;
+
+static BOOL WINAPI TestSetKernelSecurity(HANDLE Handle, SECURITY_INFORMATION Info,
+                                         PSECURITY_DESCRIPTOR Sd) {
+  if (FailStagedDacl) {
+    SawStagedDacl = TRUE;
+    SetLastError(ERROR_WRITE_FAULT);
+    return FALSE;
+  }
+  return SetKernelObjectSecurity(Handle, Info, Sd);
+}
+
 #define wmain OverlayProductionMain
 #define WriteFile TestWriteFile
 #define MoveFileExW TestMoveFileEx
@@ -244,6 +256,7 @@ static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
 #define GetFileTime TestGetFileTime
 #define SetFileTime TestSetFileTime
 #define SetFileInformationByHandle TestSetFileInfo
+#define SetKernelObjectSecurity TestSetKernelSecurity
 #define GetFileInformationByHandle TestGetFileInformation
 #define calloc TestCalloc
 #define DeleteFileW TestDeleteFile
@@ -259,6 +272,7 @@ static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
 #undef DeleteFileW
 #undef calloc
 #undef GetFileInformationByHandle
+#undef SetKernelObjectSecurity
 #undef SetFileInformationByHandle
 #undef SetFileTime
 #undef GetFileTime
@@ -2442,6 +2456,82 @@ static int ProbeLinkStream(PCWSTR Path, BOOL Write, PCWSTR Value) {
   return 0;
 }
 
+static BOOL NoLinkStages(void) {
+  PWSTR Pattern = StrCat2(g_UpperRoot, L"\\" COPY_STAGE_DIR L"\\*.lnk");
+  if (!Pattern)
+    return FALSE;
+  WIN32_FIND_DATAW Data;
+  HANDLE Find = FindFirstFileW(Pattern, &Data);
+  DWORD Error = GetLastError();
+  free(Pattern);
+  if (Find == INVALID_HANDLE_VALUE)
+    return MissingPath(Error);
+  FindClose(Find);
+  return FALSE;
+}
+
+static int TestLowerLinkDaclRetry(BOOL Directory, PCWSTR Sddl) {
+  static WCHAR FileName[] = L"\\acl-lower-retry-file", DirName[] = L"\\acl-lower-retry-dir";
+  PWSTR Name = Directory ? DirName : FileName;
+  SECURITY_INFORMATION Info = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+  PSECURITY_DESCRIPTOR Sd;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(Sddl, SDDL_REVISION_1, &Sd, NULL))
+    return 230;
+  FSP_FSCTL_OPEN_FILE_INFO OpenInfo = {0};
+  PVOID Context = NULL;
+  NTSTATUS R = OvlOpen(NULL, Name, FILE_OPEN_REPARSE_POINT |
+                      (Directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE),
+                      WRITE_DAC | READ_CONTROL | ProbeAccess, &Context, &OpenInfo.FileInfo);
+  if (!NT_SUCCESS(R)) {
+    LocalFree(Sd);
+    return 231;
+  }
+  OVL_DESC *Desc = Context;
+  HANDLE Original = Desc->Handle;
+  PWSTR Marker = WhiteoutPathOf(Name);
+  int Result = 232;
+  if (!Marker || Desc->UpperExists || !Desc->IsLink)
+    goto done;
+
+  SawStagedDacl = FALSE;
+  FailStagedDacl = TRUE;
+  R = OvlSetSecurity(NULL, Desc, Info, Sd);
+  FailStagedDacl = FALSE;
+  if (R != W32Err(ERROR_WRITE_FAULT) || !SawStagedDacl ||
+      Desc->Handle != Original || Desc->UpperExists || !NoLinkStages() ||
+      GetFileAttributesW(Desc->UpperPath) != INVALID_FILE_ATTRIBUTES ||
+      GetFileAttributesW(Marker) != INVALID_FILE_ATTRIBUTES)
+    goto done;
+
+  Result = 233;
+  DirectoryCollisionPath = Desc->UpperPath;
+  DirectoryCollisionFile = !Directory;
+  R = OvlSetSecurity(NULL, Desc, Info, Sd);
+  DirectoryCollisionPath = NULL;
+  DirectoryCollisionFile = FALSE;
+  DWORD Attr = GetFileAttributesW(Desc->UpperPath);
+  if (R != STATUS_OBJECT_NAME_COLLISION || Desc->Handle != Original || Desc->UpperExists ||
+      Attr == INVALID_FILE_ATTRIBUTES || (Attr & FILE_ATTRIBUTE_REPARSE_POINT) ||
+      !!(Attr & FILE_ATTRIBUTE_DIRECTORY) != Directory || !NoLinkStages() ||
+      GetFileAttributesW(Marker) != INVALID_FILE_ATTRIBUTES)
+    goto done;
+  if (!(Directory ? RemoveDirectoryW(Desc->UpperPath) : DeleteFileW(Desc->UpperPath)))
+    goto done;
+
+  Result = 234;
+  R = OvlSetSecurity(NULL, Desc, Info, Sd);
+  if (NT_SUCCESS(R) && Desc->UpperExists && Desc->Handle != Original && NoLinkStages() &&
+      GetFileAttributesW(Marker) == INVALID_FILE_ATTRIBUTES)
+    Result = 0;
+done:
+  if (Result)
+    fprintf(stderr, "Lower link DACL retry probe %d: status=0x%08lX\n", Result, (ULONG)R);
+  free(Marker);
+  OvlClose(NULL, Desc);
+  LocalFree(Sd);
+  return Result;
+}
+
 static int GetMountedDacl(PCWSTR Path) {
   HANDLE H = CreateFileW(Path, READ_CONTROL, OVL_SHARE, NULL, OPEN_EXISTING,
                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
@@ -2554,7 +2644,7 @@ int wmain(int argc, wchar_t **argv) {
     return TestGuidIdentity(argv[2]);
   if (argc >= 2 && !wcscmp(argv[1], L"--link-control"))
     return LinkControl(argc, argv);
-  if (argc != 7 && argc != 5 && argc != 4 && argc != 3)
+  if (argc != 7 && argc != 6 && argc != 5 && argc != 4 && argc != 3)
     return 2;
   g_LowerRoot = NormalizeRootDir(argv[1]);
   g_UpperRoot = NormalizeRootDir(argv[2]);
@@ -2562,6 +2652,13 @@ int wmain(int argc, wchar_t **argv) {
       !QueryVolumeFeatures(g_LowerRoot, &g_LowerHasAcls, &g_LowerHasStreams, &g_LowerHasEas) ||
       !LoadEaFunctions())
     return 3;
+  if (argc == 6) {
+    int Result = !wcscmp(argv[3], L"lower-link-dacl-retry") ?
+        TestLowerLinkDaclRetry(!wcscmp(argv[4], L"dir"), argv[5]) : 2;
+    free(g_LowerRoot);
+    free(g_UpperRoot);
+    return Result;
+  }
   if (argc == 5 && !wcscmp(argv[3], L"posix-whiteout"))
     return RunPosixWhiteoutProbe(argv[4]);
   if (argc == 4) {

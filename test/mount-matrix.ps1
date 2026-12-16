@@ -380,6 +380,9 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-UpperLinkMutation $mount $copyProbe $phase
                 Test-MountedLinkSecurity $mount $Upper $copyProbe $Label $phase $linkAclEdits
                 Test-LowerLinkSecurity $mount $Upper $Lower $copyProbe $Label $phase $lowerLinkAclEdits
+                if ($phase -eq 'write') {
+                    Test-LowerLinkDaclRetry $mount $Upper $Lower $copyProbe $Label
+                }
                 if ($Label -eq 'ntfs-ntfs' -and $phase -eq 'remount') {
                     Test-MovedLinkMetadata $mount $Upper $Lower $copyProbe $Label $phase
                 }

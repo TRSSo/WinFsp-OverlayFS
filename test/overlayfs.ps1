@@ -332,6 +332,23 @@ function Test-AtomicCopyUp([string] $Mount, [string] $Upper, [string] $Lower,
                 throw "$Label/$scenario exposed an incomplete copy or internal staging directory"
             }
 
+            if ($scenario -eq 'success') {
+                $partialLength = [IO.FileInfo]::new($staged[0]).Length
+                if ($partialLength -le 0 -or $partialLength -ge [IO.FileInfo]::new($source).Length) {
+                    throw "$Label did not pause with a partially written file"
+                }
+
+                $abandoned = Join-Path $stage '00000000-0000000000000000-00000000.tmp'
+                [IO.File]::WriteAllText($abandoned, 'interrupted copy')
+                & $Probe '--clean-copy-stages' $Upper
+                $remaining = @([IO.Directory]::GetFiles($stage))
+                if ($LASTEXITCODE -ne 0 -or $remaining.Count -ne 1 -or
+                    $remaining[0] -ne $staged[0] -or $writer.HasExited -or
+                    [IO.FileInfo]::new($remaining[0]).Length -ne $partialLength -or
+                    [IO.File]::Exists($destination)) {
+                    throw "$Label startup cleanup did not preserve the still-copying file"
+                }
+            }
             if ($scenario -eq 'collision') {
                 [IO.File]::WriteAllText($destination, 'upper winner')
             }
@@ -346,7 +363,11 @@ function Test-AtomicCopyUp([string] $Mount, [string] $Upper, [string] $Lower,
             if ((Get-FileHash -LiteralPath $source).Hash -ne $before) { throw 'Lower changed' }
             switch ($scenario) {
                 'success' {
-                    if ((Get-FileHash -LiteralPath $destination).Hash -ne $before) { throw 'Published file differs' }
+                    if ((Get-FileHash -LiteralPath $destination).Hash -ne $before -or
+                        (Get-FileHash -LiteralPath $visible).Hash -ne $before) {
+                        throw "$Label published file differs after startup cleanup"
+                    }
+                    Write-Host "PASS startup recovery preserves partial live file through publication / $Label"
                 }
                 'collision' { Assert-Content $Upper $name 'upper winner' }
                 default {

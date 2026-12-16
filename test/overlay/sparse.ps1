@@ -90,6 +90,11 @@ function Test-CompressedSparseUpper($Root, $OverlayExe, $NtfsLower, $CopyProbe) 
 
 function Test-PurgeMappedUnlink($Root, $Lower, $OverlayExe, $CopyProbe) {
     $nativeDir = [IO.Directory]::CreateDirectory((Join-Path $Root 'mapped-unlink-native')).FullName
+    $nativeHeld = Join-Path $nativeDir 'held-native.bin'
+    & $CopyProbe '--dwarfs-large-seed' $nativeHeld
+    if ($LASTEXITCODE -ne 0) { throw 'Could not seed the native held-mapping control' }
+    & $CopyProbe '--held-mapping-single-file' $nativeHeld $nativeHeld 'native-ntfs'
+    if ($LASTEXITCODE -ne 0) { throw 'Native NTFS held-mapping control failed' }
     foreach ($mapping in @('clean', 'dirty')) {
         & $CopyProbe '--mapped-unlink-control' (Join-Path $nativeDir "$mapping.bin") 'native' $mapping
         if ($LASTEXITCODE -ne 0) { throw "Native mapped unlink control failed / $mapping" }
@@ -100,6 +105,9 @@ function Test-PurgeMappedUnlink($Root, $Lower, $OverlayExe, $CopyProbe) {
     if ($LASTEXITCODE -ne 0) { throw 'Could not seed the held mapping control' }
     foreach ($label in @('default', 'purge')) {
         $upper = [IO.Directory]::CreateDirectory((Join-Path $Root "mapped-unlink-$label-upper")).FullName
+        $alreadyUpper = Join-Path $upper 'held-already-upper.bin'
+        & $CopyProbe '--dwarfs-large-seed' $alreadyUpper
+        if ($LASTEXITCODE -ne 0) { throw "Could not seed an already-upper file / $label" }
         $mount = Join-Path $Root "mapped-unlink-$label-view"
         $exe = if ($label -eq 'purge') { $CopyProbe } else { $OverlayExe }
         $mountArgs = @('-l', $Lower, '-u', $upper, '-m', $mount, '--posix')
@@ -114,11 +122,28 @@ function Test-PurgeMappedUnlink($Root, $Lower, $OverlayExe, $CopyProbe) {
             }
             & $CopyProbe '--held-mapping-control' (Join-Path $mount $heldLeaf) $heldLower (Join-Path $upper $heldLeaf) $label
             if ($LASTEXITCODE -ne 0) { throw "Copy-up with held mapping failed / $label" }
+            & $CopyProbe '--held-mapping-single-file' (Join-Path $mount 'held-already-upper.bin') $alreadyUpper "$label-already-upper"
+            if ($LASTEXITCODE -ne 0) { throw "Already-upper held mapping control failed / $label" }
         } finally {
             Stop-Filesystem $child
         }
         Wait-Path $ready $null -Unmounted
     }
+}
+
+function Test-NoMetadataCacheMapping($Root, $Lower, $OverlayExe, $CopyProbe) {
+    $upper = [IO.Directory]::CreateDirectory((Join-Path $Root 'mapped-no-metadata-cache-upper')).FullName
+    $mount = Join-Path $Root 'mapped-no-metadata-cache-view'
+    $mounted = Join-Path $mount 'held-map.bin'
+    $child = Start-Filesystem $OverlayExe @('-l', $Lower, '-u', $upper, '-m', $mount, '-i', '0')
+    try {
+        Wait-Path $mounted $child
+        & $CopyProbe '--held-mapping-control' $mounted (Join-Path $Lower 'held-map.bin') (Join-Path $upper 'held-map.bin') 'metadata-cache-off'
+        if ($LASTEXITCODE -ne 0) { throw 'Copy-up with metadata cache disabled failed' }
+    } finally {
+        Stop-Filesystem $child
+    }
+    Wait-Path $mounted $null -Unmounted
 }
 
 function Test-LargePurgeDiagnostic($Root, $Lower, $CopyProbe, [switch] $Dwarfs) {
@@ -177,6 +202,7 @@ function Test-DwarfsLargeFile($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $CopyProbe
     Wait-Path $controlFile $null -Unmounted
     Test-LargePurgeDiagnostic $Root $seed $CopyProbe
     Test-PurgeMappedUnlink $Root $seed $OverlayExe $CopyProbe
+    Test-NoMetadataCacheMapping $Root $seed $OverlayExe $CopyProbe
     $lower = Join-Path $Root 'dwarfs-large-lower'
     $lowerFile = Join-Path $lower $largeFileLeaf
     $dwarfsProcess = Start-Filesystem $Dwarfs @($image, 'dwarfs-large-lower', '-o', 'case_insensitive')

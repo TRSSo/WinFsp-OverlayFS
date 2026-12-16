@@ -177,6 +177,44 @@ function Test-MappedPublishWhileHeld($Root, $Lower, $Upper, $OverlayExe, $Probe,
     }
 }
 
+function Test-WritableMappingBoundary($Root, $Lower, $Upper, $OverlayExe, $Probe, $Backend) {
+    $leaf = 'map-paging.bin'
+    foreach ($mode in @('held', 'prime')) {
+        $label = "$Backend-$mode"
+        $workingUpper = [IO.Directory]::CreateDirectory((Join-Path $Upper "map-write-$mode")).FullName
+        $mount = Join-Path $Root "map-write-$Backend-view"
+        $file = Join-Path $mount $leaf
+        $argsForMount = @('-l', $Lower, '-u', $workingUpper, '-m', $mount)
+        $overlay = Start-Filesystem $Probe (@('--mount-trace-map') + $argsForMount) -CaptureError
+        $trace = $overlay.StandardError.ReadToEndAsync()
+        try {
+            Wait-Path $file $overlay
+            $result = & $Probe '--probe-writable-map' $file (Join-Path $Lower $leaf) (Join-Path $workingUpper $leaf) $label $mode
+            Write-Host ($result -join [Environment]::NewLine)
+            $match = [regex]::Match(($result -join ' '), 'backing=([0-9A-F]{4}) mounted=')
+            if ($LASTEXITCODE -ne 0 -or !$match.Success) { throw "Writable mapping probe failed / $label" }
+            $pair = $match.Groups[1].Value
+        } finally {
+            Stop-Filesystem $overlay
+            if (!$trace.Wait(5000)) { throw "Writable mapping trace did not close / $label" }
+            Write-Host "Writable map callback trace / $label"
+            Write-Host ($trace.GetAwaiter().GetResult())
+        }
+        Wait-Path $file $null -Unmounted
+
+        $overlay = Start-Filesystem $OverlayExe $argsForMount
+        try {
+            Wait-Path $file $overlay
+            & $Probe '--check-writable-map' $file $pair
+            if ($LASTEXITCODE -ne 0) { throw "Writable mapping backing bytes changed on remount / $label" }
+        } finally {
+            Stop-Filesystem $overlay
+        }
+        Wait-Path $file $null -Unmounted
+        Write-Host "PASS writable-map backing outcome verified after remount / $label"
+    }
+}
+
 function Test-DwarfsLargeFile($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $CopyProbe, $Owner, $Group) {
     $largeFileLeaf = 'huge.bin'
     $seed = [IO.Directory]::CreateDirectory((Join-Path $Root 'dwarfs-large-seed')).FullName
@@ -198,6 +236,11 @@ function Test-DwarfsLargeFile($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $CopyProbe
     }
     $publishUpper = [IO.Directory]::CreateDirectory((Join-Path $Root 'publish-mapped-ntfs-upper')).FullName
     Test-MappedPublishWhileHeld $Root $seed $publishUpper $OverlayExe $CopyProbe 'ntfs-ntfs'
+    $nativeWritable = Join-Path $Root 'native-writable-map.bin'
+    [IO.File]::Copy($pagingSeed, $nativeWritable)
+    & $CopyProbe '--probe-writable-map' $nativeWritable '-' $nativeWritable 'native-ntfs' 'strict'
+    if ($LASTEXITCODE -ne 0) { throw 'Native writable-map control failed' }
+    Test-WritableMappingBoundary $Root $seed $publishUpper $OverlayExe $CopyProbe 'ntfs-ntfs'
 
     $image = Join-Path $Root 'dwarfs-large.dwarfs'
     & $MkDwarfs -i $seed -o $image "--set-owner=$Owner" "--set-group=$Group" '--chmod=u+w'
@@ -260,9 +303,11 @@ function Test-DwarfsLargeFile($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $CopyProbe
             param($Upper)
             & $checkRead $Upper 'memfs'
             Test-MappedPublishWhileHeld $Root $lower $Upper $OverlayExe $CopyProbe 'dwarfs-memfs'
+            Test-WritableMappingBoundary $Root $lower $Upper $OverlayExe $CopyProbe 'dwarfs-memfs'
         }
         $publishUpper = [IO.Directory]::CreateDirectory((Join-Path $Root 'publish-mapped-dwarfs-upper')).FullName
         Test-MappedPublishWhileHeld $Root $lower $publishUpper $OverlayExe $CopyProbe 'dwarfs-ntfs'
+        Test-WritableMappingBoundary $Root $lower $publishUpper $OverlayExe $CopyProbe 'dwarfs-ntfs'
 
         $coldUpper = [IO.Directory]::CreateDirectory((Join-Path $Root 'dwarfs-large-cold-upper')).FullName
         & $CopyProbe '--compressed-upper-setup' $coldUpper

@@ -165,6 +165,10 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 & $copyProbe '--directory-ea-sizes' $mount $Upper
                 if ($LASTEXITCODE -ne 0) { throw "$Label directory EA sizes differ from native ($LASTEXITCODE)" }
                 Write-Host "PASS native directory EA sizes / $Label / $phase"
+                & $copyProbe '--lower-directory-ea-sizes' (Join-Path $mount 'ea-directory-view') `
+                    (Join-Path $Lower 'ea-directory-view') (Join-Path $Upper 'ea-directory-view') $phase
+                if ($LASTEXITCODE -ne 0) { throw "Lower/copy-up directory EA mismatch: $LASTEXITCODE" }
+                Write-Host "PASS lower and copied directory EA sizes / $Label / $phase"
                 if ($Label -in @('ntfs-ntfs', 'dwarfs-ntfs')) {
                     & $copyProbe '--sparse-allocation' $mount $Upper $phase
                     if ($LASTEXITCODE -ne 0) { throw "NTFS sparse file directory metadata mismatch: $LASTEXITCODE" }
@@ -526,6 +530,9 @@ try {
         [IO.File]::WriteAllText((Join-Path $dir 'child.txt'), 'lower case child')
     }
     New-PosixSeed $seed
+    $eaView = Join-Path $seed 'ea-directory-view'
+    $null = [IO.Directory]::CreateDirectory((Join-Path $eaView 'sub'))
+    [IO.File]::WriteAllText((Join-Path $eaView 'file.bin'), 'lower EA size fixture')
     foreach ($phase in @('write', 'remount')) {
         $cacheDir = Join-Path $seed "dir-cache-$phase"
         $null = [IO.Directory]::CreateDirectory($cacheDir)
@@ -658,6 +665,8 @@ try {
         [IO.File]::WriteAllText($file, 'lower')
         Assert-NativeEa 'set' $file
     }
+    Assert-NativeEa 'set' (Join-Path $ntfsLower 'ea-directory-view\file.bin')
+    Assert-NativeEa 'set' (Join-Path $ntfsLower 'ea-directory-view\sub')
     $eaDirProbe = [IO.Directory]::CreateDirectory((Join-Path $ntfsLower 'ea-copy-dir-probe')).FullName
     Assert-NativeEa 'set' $eaDirProbe
     foreach ($name in @('directory-ads', 'dir-copy-abort', 'dir-copy-published', 'acl-edit-dir')) {

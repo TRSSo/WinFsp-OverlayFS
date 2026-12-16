@@ -2875,7 +2875,61 @@ Done:
   return Result;
 }
 
+static BOOL ReadDirectoryEaPair(PCWSTR Root, PCWSTR Name, DWORD Size[2]) {
+  return DirectoryRecord(Root, Name, NULL, NULL, Size) &&
+      ExactDirectoryRecord(Root, Name, NULL, NULL, Size + 1);
+}
+
+static BOOL SetDirectoryProbeEa(PCWSTR Path) {
+  BYTE Entry[] = {0,0,0,0, 0,6,1,0, 'S','I','Z','E','U','P',0, 42};
+  HANDLE H = CreateFileW(Path, FILE_WRITE_EA | SYNCHRONIZE, OVL_SHARE, NULL, OPEN_EXISTING,
+                         FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (H == INVALID_HANDLE_VALUE) {
+    fprintf(stderr, "Cannot open %ls for EA: %lu\n", Path, GetLastError());
+    return FALSE;
+  }
+  IO_STATUS_BLOCK Io = {0};
+  NTSTATUS R = g_SetEa(H, &Io, Entry, sizeof Entry);
+  CloseHandle(H);
+  if (!NT_SUCCESS(R))
+    fprintf(stderr, "Cannot set EA on %ls: %08lX\n", Path, (ULONG)R);
+  return NT_SUCCESS(R);
+}
+
+static int TestLowerDirectoryEaSizes(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper, BOOL FirstMount) {
+  BOOL Good = TRUE;
+  const PCWSTR Names[] = {L"file.bin", L"sub"};
+  for (SIZE_T I = 0; I < ARRAYSIZE(Names); ++I) {
+    PCWSTR Name = Names[I];
+    PWSTR UpperPath = StrCat3(Upper, L"\\", Name);
+    PWSTR MountedPath = StrCat3(Mounted, L"\\", Name);
+    DWORD LowerSize[2] = {0}, Before[2] = {0}, UpperSize[2] = {0}, After[2] = {0}, Original[2] = {0};
+    BOOL Ok = UpperPath && MountedPath && ReadDirectoryEaPair(Lower, Name, LowerSize);
+    if (Ok && FirstMount) {
+      Ok = ReadDirectoryEaPair(Mounted, Name, Before) &&
+          !memcmp(LowerSize, Before, sizeof Before) &&
+          GetFileAttributesW(UpperPath) == INVALID_FILE_ATTRIBUTES && MissingPath(GetLastError());
+      printf("Lower directory EA %ls: native=%lu/%lu mounted=%lu/%lu\n",
+             Name, LowerSize[0], LowerSize[1], Before[0], Before[1]);
+      Ok = Ok && SetDirectoryProbeEa(MountedPath);
+    }
+    Ok = Ok && ReadDirectoryEaPair(Upper, Name, UpperSize) && UpperSize[0] && UpperSize[1] &&
+        (!FirstMount || memcmp(UpperSize, Before, sizeof Before)) &&
+        ReadDirectoryEaPair(Mounted, Name, After) && !memcmp(UpperSize, After, sizeof After) &&
+        ReadDirectoryEaPair(Lower, Name, Original) && !memcmp(LowerSize, Original, sizeof Original);
+    printf("Copied directory EA %ls: upper=%lu/%lu mounted=%lu/%lu lower=%lu/%lu\n",
+           Name, UpperSize[0], UpperSize[1], After[0], After[1], Original[0], Original[1]);
+    Good = Good && Ok;
+    free(MountedPath);
+    free(UpperPath);
+  }
+  return Good ? 0 : 239;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 6 && !wcscmp(argv[1], L"--lower-directory-ea-sizes"))
+    return LoadEaFunctions() && g_QueryDirectory ?
+        TestLowerDirectoryEaSizes(argv[2], argv[3], argv[4], !wcscmp(argv[5], L"write")) : 150;
   if (argc == 5 && !wcscmp(argv[1], L"--sparse-allocation"))
     return LoadEaFunctions() && g_QueryDirectory ?
         TestSparseAllocation(argv[2], argv[3], !wcscmp(argv[4], L"write")) : 150;

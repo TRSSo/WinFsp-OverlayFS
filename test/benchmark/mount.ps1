@@ -371,6 +371,15 @@ try {
             if ([long]($profile | Where-Object category -eq $category).calls -lt $minimum) {
                 throw "Profile did not cover the expected requests: $label"
             }
+            if ($workload -in @('batch', 'deep')) {
+                foreach ($detail in @('Open.lower_parent_attrs', 'SecurityByName.lower_parent_attrs',
+                                      'Open.lower_handle', 'SecurityByName.lower_handle')) {
+                    $row = $profile | Where-Object category -eq $detail
+                    if ([long]$row.calls -lt $minimum) {
+                        throw "Lower path profile did not cover ${detail}: $label"
+                    }
+                }
+            }
             if ($workload -eq 'copy-up') {
                 $sample = 'copy\r03\f0063.txt'
                 $data = [IO.File]::ReadAllBytes((Join-Path $profileUpper $sample))

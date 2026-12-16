@@ -1,5 +1,6 @@
 /* Only the OverlayFS child belongs to the signalled console process group. */
-static int TestGracefulShutdown(PCWSTR Exe, PCWSTR Upper, PCWSTR Lower, PCWSTR Mount) {
+static int TestGracefulShutdown(PCWSTR Exe, PCWSTR Upper, PCWSTR Lower, PCWSTR Mount,
+                                CHAR Expected, CHAR Next) {
   WCHAR Marker[MAX_PATH * 2], Command[MAX_PATH * 8];
   if (swprintf_s(Marker, ARRAYSIZE(Marker), L"%ls\\shutdown-seed.txt", Mount) < 0 ||
       swprintf_s(Command, ARRAYSIZE(Command), L"\"%ls\" -u \"%ls\" -l \"%ls\" -m \"%ls\"",
@@ -57,6 +58,20 @@ static int TestGracefulShutdown(PCWSTR Exe, PCWSTR Upper, PCWSTR Lower, PCWSTR M
     Sleep(40);
   }
   if (!Ready)
+    goto Exit;
+
+  Phase = "mounted write and prior cycle content";
+  HANDLE File = CreateFileW(Marker, GENERIC_READ | GENERIC_WRITE, OVL_SHARE, NULL,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (File == INVALID_HANDLE_VALUE)
+    goto Exit;
+  CHAR Before;
+  DWORD Count;
+  BOOL Written = ReadFile(File, &Before, 1, &Count, NULL) && Count == 1 &&
+                 Before == Expected && SetFilePointer(File, 0, NULL, FILE_BEGIN) == 0 &&
+                 WriteFile(File, &Next, 1, &Count, NULL) && Count == 1;
+  CloseHandle(File);
+  if (!Written)
     goto Exit;
 
   Phase = "CTRL_BREAK and clean exit";

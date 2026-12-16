@@ -7,6 +7,13 @@
   X(UpperOpen, "CreateFile.upper") \
   X(LowerOpen, "CreateFile.lower") \
   X(OtherOpen, "CreateFile.other") \
+  X(CopySource, "Copy.source_open") \
+  X(CopySecurity, "Copy.security_open") \
+  X(CopyStage, "Copy.stage_create") \
+  X(CopyRead, "Copy.read_data") \
+  X(CopyWrite, "Copy.write_data") \
+  X(CopyMetadata, "Copy.set_basic_info") \
+  X(CopyPublish, "Copy.publish_rename") \
   X(Whiteout, "Attributes.whiteout") \
   X(UpperAttrs, "Attributes.upper") \
   X(LowerAttrs, "Attributes.lower") \
@@ -34,6 +41,7 @@ typedef struct {
 
 static BUCKET Profile[BucketCount];
 static volatile LONG Enabled;
+static __declspec(thread) BOOL InOpen;
 static HANDLE Command, Ack;
 static PCWSTR ReportPath;
 
@@ -63,6 +71,9 @@ static BOOL WINAPI ProfileAllocation(HANDLE, FILE_INFO_BY_HANDLE_CLASS, LPVOID, 
 static DWORD WINAPI ProfileNormalizedName(HANDLE, LPWSTR, DWORD, DWORD);
 static BOOL WINAPI ProfileSecurity(HANDLE, SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, DWORD, LPDWORD);
 static BOOL WINAPI ProfileClose(HANDLE);
+static BOOL WINAPI ProfileReadFile(HANDLE, LPVOID, DWORD, LPDWORD, LPOVERLAPPED);
+static BOOL WINAPI ProfileWriteFile(HANDLE, LPCVOID, DWORD, LPDWORD, LPOVERLAPPED);
+static BOOL WINAPI ProfileSetFileInfo(HANDLE, FILE_INFO_BY_HANDLE_CLASS, LPVOID, DWORD);
 static NTSTATUS ProfileFsCreate(PWSTR, const FSP_FSCTL_VOLUME_PARAMS *,
                                 const FSP_FILE_SYSTEM_INTERFACE *, FSP_FILE_SYSTEM **);
 
@@ -74,9 +85,15 @@ static NTSTATUS ProfileFsCreate(PWSTR, const FSP_FSCTL_VOLUME_PARAMS *,
 #define GetFinalPathNameByHandleW ProfileNormalizedName
 #define GetKernelObjectSecurity ProfileSecurity
 #define CloseHandle ProfileClose
+#define ReadFile ProfileReadFile
+#define WriteFile ProfileWriteFile
+#define SetFileInformationByHandle ProfileSetFileInfo
 #define FspFileSystemCreate ProfileFsCreate
-#include "../../../src/ovlfs.c"
+#include "ovlfs.c"
 #undef FspFileSystemCreate
+#undef SetFileInformationByHandle
+#undef WriteFile
+#undef ReadFile
 #undef CloseHandle
 #undef GetKernelObjectSecurity
 #undef GetFinalPathNameByHandleW
@@ -112,7 +129,10 @@ static HANDLE WINAPI ProfileCreateFile(PCWSTR Path, DWORD Access, DWORD Share,
     LPSECURITY_ATTRIBUTES Security, DWORD Disposition, DWORD Flags, HANDLE Template) {
   TIMED_BEGIN;
   HANDLE H = CreateFileW(Path, Access, Share, Security, Disposition, Flags, Template);
-  TIMED_END(UnderRoot(Path, g_UpperRoot) ? UpperOpen :
+  TIMED_END(InOpen && Access == READ_CONTROL && Disposition == OPEN_EXISTING ? CopySecurity :
+            InOpen && (Flags & FILE_FLAG_SEQUENTIAL_SCAN) && UnderRoot(Path, g_LowerRoot) ? CopySource :
+            InOpen && Disposition == CREATE_NEW && UnderRoot(Path, g_UpperRoot) ? CopyStage :
+            UnderRoot(Path, g_UpperRoot) ? UpperOpen :
             UnderRoot(Path, g_LowerRoot) ? LowerOpen : OtherOpen);
   return H;
 }
@@ -163,10 +183,36 @@ static BOOL WINAPI ProfileClose(HANDLE H) {
   return Result;
 }
 
+static BOOL WINAPI ProfileReadFile(HANDLE H, LPVOID Buffer, DWORD Size, LPDWORD Bytes,
+                                   LPOVERLAPPED Overlapped) {
+  LONGLONG Start = InOpen ? Begin() : 0;
+  BOOL Result = ReadFile(H, Buffer, Size, Bytes, Overlapped);
+  TIMED_END(CopyRead);
+  return Result;
+}
+
+static BOOL WINAPI ProfileWriteFile(HANDLE H, LPCVOID Buffer, DWORD Size, LPDWORD Bytes,
+                                    LPOVERLAPPED Overlapped) {
+  LONGLONG Start = InOpen ? Begin() : 0;
+  BOOL Result = WriteFile(H, Buffer, Size, Bytes, Overlapped);
+  TIMED_END(CopyWrite);
+  return Result;
+}
+
+static BOOL WINAPI ProfileSetFileInfo(HANDLE H, FILE_INFO_BY_HANDLE_CLASS Class,
+                                      LPVOID Info, DWORD Size) {
+  LONGLONG Start = InOpen && (Class == FileBasicInfo || Class == FileRenameInfo) ? Begin() : 0;
+  BOOL Result = SetFileInformationByHandle(H, Class, Info, Size);
+  TIMED_END(Class == FileBasicInfo ? CopyMetadata : CopyPublish);
+  return Result;
+}
+
 static NTSTATUS ProfileOpen(FSP_FILE_SYSTEM *Fs, PCWSTR Name, UINT32 Options,
                             UINT32 Granted, PVOID *Context, FSP_FSCTL_FILE_INFO *Info) {
   LONGLONG Start = Begin();
+  InOpen = !!Start;
   NTSTATUS R = OvlOpen(Fs, Name, Options, Granted, Context, Info);
+  InOpen = FALSE;
   Record(CallbackOpen, Start);
   return R;
 }

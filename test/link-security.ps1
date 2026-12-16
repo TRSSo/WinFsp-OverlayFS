@@ -126,7 +126,7 @@ function New-NtfsLinkMetadataFixture([string] $Lower, [string] $Probe) {
     }
 }
 
-function Test-MovedLinkDacl([string] $Mount, [string] $Upper, [string] $Lower, [string] $Probe,
+function Test-MovedLinkMetadata([string] $Mount, [string] $Upper, [string] $Lower, [string] $Probe,
                             [string] $Label, [string] $Phase) {
     foreach ($name in @('lower-move-file', 'lower-move-dir')) {
         $source = Join-Path $Lower $name
@@ -136,6 +136,8 @@ function Test-MovedLinkDacl([string] $Mount, [string] $Upper, [string] $Lower, [
             (Get-LinkAccessRules $Probe (Join-Path $Mount $dest)) -ne $expected) {
             throw "$Label moved link $name did not keep its own DACL"
         }
+        & $Probe '--match-link-eas' $source (Join-Path $Upper $dest)
+        if ($LASTEXITCODE -ne 0) { throw "$Label moved link $name did not keep its own EAs" }
     }
-    Write-Host "PASS moved lower links retain their own security / $Label / $Phase"
+    Write-Host "PASS moved lower links retain their own DACL and EAs / $Label / $Phase"
 }

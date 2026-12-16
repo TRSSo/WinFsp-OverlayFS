@@ -177,6 +177,11 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 & $copyProbe $Lower $Upper 'lower-link-rollback'
                 if ($LASTEXITCODE -ne 0) { throw "Lower link recovery and rollback failed: $LASTEXITCODE" }
                 Write-Host "PASS startup recovery preserves active file and directory link stages / $Label"
+                if ($Label -eq 'ntfs-ntfs') {
+                    & $copyProbe $Lower $Upper 'lower-link-ea-rollback'
+                    if ($LASTEXITCODE -ne 0) { throw "Link EA failure did not roll back: $LASTEXITCODE" }
+                    Write-Host "PASS link EA failure leaves the source and namespace intact / $Label"
+                }
                 $null = [IO.Directory]::CreateDirectory((Join-Path $Upper 'delete-staged-recovered'))
                 & $copyProbe $Lower $Upper 'delete-staged-recovered'
                 if ($LASTEXITCODE -ne 0) { throw "Recovery of a detached directory failed: $LASTEXITCODE" }
@@ -372,11 +377,11 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-MountedLinkSecurity $mount $Upper $copyProbe $Label $phase $linkAclEdits
                 Test-LowerLinkSecurity $mount $Upper $Lower $copyProbe $Label $phase
                 if ($Label -eq 'ntfs-ntfs' -and $phase -eq 'remount') {
-                    Test-MovedLinkDacl $mount $Upper $Lower $copyProbe $Label $phase
+                    Test-MovedLinkMetadata $mount $Upper $Lower $copyProbe $Label $phase
                 }
                 Test-LowerLinkMove $mount $Lower $phase
                 if ($Label -eq 'ntfs-ntfs' -and $phase -eq 'write') {
-                    Test-MovedLinkDacl $mount $Upper $Lower $copyProbe $Label $phase
+                    Test-MovedLinkMetadata $mount $Upper $Lower $copyProbe $Label $phase
                 }
                 Test-VolumeAbsoluteLinks $mount $Lower $copyProbe $phase
                 Test-OpaqueReparseData $mount (Join-Path $root "$Label-host-targets") $Upper $copyProbe $phase

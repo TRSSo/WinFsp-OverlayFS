@@ -31,6 +31,7 @@
 #define COPY_STAGE_DIR L"\uF03Acopy-up\uF02E"
 #define ROOT_LINK_PREFIX L"\uF03Aroot-link\uF02E"
 #define COPY_BUF_SIZE (1024 * 1024)
+#define OVL_EA_CAPACITY (64 * 1024)
 #define ALLOC_UNIT ((UINT64)512 * 8)
 
 /* ------------------------------------------------------------------ */
@@ -1349,6 +1350,28 @@ static VOID DiscardLinkStage(HANDLE Stage) {
   CloseHandle(Stage);
 }
 
+static BOOL SameOpenedObject(const OVL_DESC *Desc, HANDLE H, BOOLEAN Link);
+static NTSTATUS QueryBackingEas(HANDLE Source, PVOID Buffer, ULONG Capacity, PULONG Length);
+static NTSTATUS SetBackingEas(HANDLE Stage, PVOID Buffer, ULONG Length);
+
+static NTSTATUS ReadLowerLinkEas(const OVL_DESC *Desc, PVOID *Eas, PULONG Length) {
+  *Eas = NULL;
+  *Length = 0;
+  if (!g_LowerHasEas)
+    return STATUS_SUCCESS;
+  HANDLE H = OpenUnderlying(Desc->LowerPath, Desc->IsDirectory, FILE_READ_EA | SYNCHRONIZE,
+                            FILE_OPEN_REPARSE_POINT);
+  if (H == INVALID_HANDLE_VALUE)
+    return W32Err(GetLastError());
+  NTSTATUS R = STATUS_FILE_DELETED;
+  if (SameOpenedObject(Desc, H, TRUE)) {
+    *Eas = malloc(OVL_EA_CAPACITY);
+    R = *Eas ? QueryBackingEas(H, *Eas, OVL_EA_CAPACITY, Length) : STATUS_NO_MEMORY;
+  }
+  CloseHandle(H);
+  return R;
+}
+
 static NTSTATUS StageLowerLink(const OVL_DESC *Desc, PVOID Data, DWORD Size,
                                 HANDLE *Stage) {
   FILE_BASIC_INFO Basic;
@@ -1373,10 +1396,20 @@ static NTSTATUS StageLowerLink(const OVL_DESC *Desc, PVOID Data, DWORD Size,
     return R;
   }
 
+  PVOID Eas;
+  ULONG EaLength;
+  R = ReadLowerLinkEas(Desc, &Eas, &EaLength);
+  if (!NT_SUCCESS(R)) {
+    free(Eas);
+    free(Dir);
+    free(Backing);
+    return R;
+  }
   HANDLE H = INVALID_HANDLE_VALUE;
   DWORD Flags = FILE_FLAG_OPEN_REPARSE_POINT |
       ((Desc->GrantedAccess & SYNCHRONIZE) ? 0 : FILE_FLAG_OVERLAPPED);
-  DWORD Access = Desc->GrantedAccess | FILE_WRITE_ATTRIBUTES | DELETE;
+  DWORD Access = Desc->GrantedAccess | FILE_WRITE_ATTRIBUTES | DELETE |
+      (EaLength ? FILE_WRITE_EA : 0);
   for (int i = 0; i < 16; ++i) {
     PWSTR Path = NewStagePath(Dir, L".lnk");
     if (!Path) {
@@ -1396,8 +1429,10 @@ static NTSTATUS StageLowerLink(const OVL_DESC *Desc, PVOID Data, DWORD Size,
   }
   free(Dir);
   free(Backing);
-  if (!NT_SUCCESS(R))
+  if (!NT_SUCCESS(R)) {
+    free(Eas);
     return R;
+  }
 
   /* MemFS applies FileBasicInfo attributes literally. Set them before
      installing the tag so FILE_ATTRIBUTE_REPARSE_POINT is not cleared. */
@@ -1407,6 +1442,10 @@ static NTSTATUS StageLowerLink(const OVL_DESC *Desc, PVOID Data, DWORD Size,
   else
     R = ReparseControl(H, !(Desc->GrantedAccess & SYNCHRONIZE), FSCTL_SET_REPARSE_POINT,
                        Data, Size, NULL, 0, &Bytes);
+  /* Apply link EAs after the reparse tag and before publishing the name. */
+  if (NT_SUCCESS(R) && EaLength)
+    R = SetBackingEas(H, Eas, EaLength);
+  free(Eas);
   if (NT_SUCCESS(R))
     *Stage = H;
   else
@@ -1580,8 +1619,6 @@ static NTSTATUS CopyNamedStreams(HANDLE Source, PCWSTR Src, PCWSTR Stage, PVOID 
 }
 
 /* A short or failing EA query never publishes a partial attribute list. */
-#define OVL_EA_CAPACITY (64 * 1024)
-
 static NTSTATUS QueryBackingEas(HANDLE Source, PVOID Buffer, ULONG Capacity, PULONG Length) {
   *Length = 0;
   IO_STATUS_BLOCK Io = {0};
@@ -2403,7 +2440,7 @@ static NTSTATUS CheckPosixDirectoryDelete(const OVL_DESC *View, BOOLEAN *Staged)
 /* ReOpenFile can reject an open directory even when pathname open works.
    Do not use that fallback unless both handles identify the very same
    object, with a real file ID. The new handle pins it after verification. */
-static BOOL SamePosixDeleteObject(const OVL_DESC *Desc, HANDLE H, BOOLEAN Link) {
+static BOOL SameOpenedObject(const OVL_DESC *Desc, HANDLE H, BOOLEAN Link) {
   BY_HANDLE_FILE_INFORMATION Old, New;
   DWORD Type = (Desc->IsDirectory ? FILE_ATTRIBUTE_DIRECTORY : 0) |
                (Link ? FILE_ATTRIBUTE_REPARSE_POINT : 0);
@@ -2420,7 +2457,7 @@ static HANDLE ReopenPosixDelete(const OVL_DESC *Desc, BOOLEAN Link) {
       (Desc->IsDirectory ? FILE_FLAG_BACKUP_SEMANTICS : 0);
   HANDLE H = ReOpenFile(Desc->Handle, DELETE | SYNCHRONIZE, OVL_SHARE, Options);
   if (H != INVALID_HANDLE_VALUE) {
-    if (!Link || SamePosixDeleteObject(Desc, H, TRUE))
+    if (!Link || SameOpenedObject(Desc, H, TRUE))
       return H;
     CloseHandle(H);
   } else if (!Desc->IsDirectory && !Link)
@@ -2430,7 +2467,7 @@ static HANDLE ReopenPosixDelete(const OVL_DESC *Desc, BOOLEAN Link) {
                   OVL_SHARE, NULL, OPEN_EXISTING, Options, NULL);
   if (H == INVALID_HANDLE_VALUE)
     return H;
-  if (SamePosixDeleteObject(Desc, H, Link))
+  if (SameOpenedObject(Desc, H, Link))
     return H;
   CloseHandle(H);
   SetLastError(ERROR_ACCESS_DENIED);

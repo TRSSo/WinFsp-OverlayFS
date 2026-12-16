@@ -19,6 +19,33 @@ function Assert-OverlayUsage([int] $ExpectedExitCode, [string[]] $Arguments) {
     }
 }
 
+function Assert-OverlayFileRootRejected([string] $Upper, [string] $Lower, [string] $Mount) {
+    $info = [Diagnostics.ProcessStartInfo]::new($overlay)
+    $info.UseShellExecute = $false
+    $info.RedirectStandardError = $true
+    foreach ($arg in @('-u', $Upper, '-l', $Lower, '-m', $Mount)) {
+        $info.ArgumentList.Add($arg)
+    }
+    $child = [Diagnostics.Process]::Start($info)
+    try {
+        $stderr = $child.StandardError.ReadToEndAsync()
+        if (!$child.WaitForExit(10000)) {
+            throw "OverlayFS did not reject a file as backing root: $Upper / $Lower"
+        }
+        $diagnostic = $stderr.GetAwaiter().GetResult().TrimEnd()
+        if ($child.ExitCode -ne 1 -or !$diagnostic.EndsWith(': 267)') -or
+            (Test-Path -LiteralPath $Mount)) {
+            throw "Expected ERROR_DIRECTORY without a mount; exit $($child.ExitCode): $($stderr.GetAwaiter().GetResult())"
+        }
+    } finally {
+        if (!$child.HasExited) {
+            $child.Kill()
+            $child.WaitForExit()
+        }
+        $child.Dispose()
+    }
+}
+
 $winfsp = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'WinFsp/bin'
 $originalPath = $env:PATH
 try {
@@ -44,6 +71,20 @@ try {
         }
     }
     Write-Host "PASS CLI help, argument validation, and compiled version: $Version ($cases cases)"
+    $root = Join-Path ([IO.Path]::GetTempPath()) ("overlay root test " + [guid]::NewGuid())
+    $directory = Join-Path $root 'directory'
+    $null = [IO.Directory]::CreateDirectory($directory)
+    try {
+        $file = Join-Path $root 'file.txt'
+        $mount = Join-Path $root 'mount'
+        [IO.File]::WriteAllText($file, 'unchanged')
+        Assert-OverlayFileRootRejected -Upper $file -Lower $directory -Mount $mount
+        Assert-OverlayFileRootRejected -Upper $directory -Lower $file -Mount $mount
+        if ([IO.File]::ReadAllText($file) -cne 'unchanged') { throw 'Backing-root file changed' }
+        Write-Host 'PASS startup rejects regular files used as either backing root (2 cases)'
+    } finally {
+        Remove-Item -LiteralPath $root -Recurse -Force
+    }
 } finally {
     $env:PATH = $originalPath
 }

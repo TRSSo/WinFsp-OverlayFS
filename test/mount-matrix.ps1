@@ -122,6 +122,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             if ($phase -in @('write', 'remount')) {
                 Test-DirectoryNotify $mount $Lower $Upper "notify-$phase" $copyProbe "$Label / $phase"
                 Test-LockedConfigSave $mount $Lower $Upper "save-lock-$phase" $copyProbe "$Label / $phase"
+                Test-ConfigSharedReader $mount $Lower $Upper "save-lock-$phase" $copyProbe "$Label / $phase" -ExpectedStatus $nativeSharedSaveStatus | Out-Null
             }
             if ($Label -eq 'ntfs-ntfs') {
                 $eaMount = Join-Path $mount 'ea-mounted.bin'
@@ -711,6 +712,7 @@ try {
     $saveLockControl = Join-Path $root 'native-save-lock-control'
     New-LockedSaveSeed $saveLockControl 'save-lock-write'
     Test-LockedConfigSave $saveLockControl '' '' 'save-lock-write' $copyProbe 'native NTFS'
+    $nativeSharedSaveStatus = Test-ConfigSharedReader $saveLockControl '' '' 'save-lock-write' $copyProbe 'native NTFS'
     Test-DirectStreamOverwrite $root 'NTFS'
     Invoke-Memfs 'memfs-stream-control' -Body { param($Upper) Test-DirectStreamOverwrite $Upper 'MemFS' }
     Test-RestrictedUpper

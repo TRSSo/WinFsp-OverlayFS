@@ -13,7 +13,8 @@ static BOOL ReadSmallFiles(PCWSTR Mode, unsigned Round) {
   BOOL Missing = !wcscmp(Mode, L"missing");
   BOOL Deep = Missing || !wcscmp(Mode, L"deep");
   BOOL Copy = !wcscmp(Mode, L"copy-up");
-  unsigned Count = Startup ? 32 : Deep ? DEEP_COUNT : Copy ? COPY_COUNT : FILE_COUNT;
+  BOOL Upper = !wcscmp(Mode, L"upper-only") || !wcscmp(Mode, L"upper-shadow");
+  unsigned Count = Startup ? 32 : (Deep || Upper) ? DEEP_COUNT : Copy ? COPY_COUNT : FILE_COUNT;
   for (unsigned i = 0; i < Count; ++i) {
     unsigned Index = Startup ? i * (FILE_COUNT / Count) : i;
     WCHAR Path[96];
@@ -22,6 +23,8 @@ static BOOL ReadSmallFiles(PCWSTR Mode, unsigned Round) {
                  Index / 64, Missing ? L'm' : L'f', Index);
     else if (Copy)
       swprintf_s(Path, ARRAYSIZE(Path), L"copy\\r%02u\\f%04u.txt", Round, Index);
+    else if (Upper)
+      swprintf_s(Path, ARRAYSIZE(Path), L"%ls\\d%02u\\f%04u.txt", Mode, Index / 64, Index);
     else
       swprintf_s(Path, ARRAYSIZE(Path), L"files\\d%02u\\f%04u.txt", Index / 64, Index);
 
@@ -37,7 +40,7 @@ static BOOL ReadSmallFiles(PCWSTR Mode, unsigned Round) {
     BYTE Buffer[64];
     DWORD Done = 0;
     BOOL Ok = !Missing && ReadFile(File, Buffer, sizeof Buffer, &Done, NULL) &&
-              Done == sizeof Buffer && Buffer[0] == (BYTE)Index &&
+              Done == sizeof Buffer && Buffer[0] == (BYTE)(Upper ? Index ^ 0x80 : Index) &&
               Buffer[63] == (BYTE)(Index / 64);
     if (Ok && Copy) {
       const BYTE Marker = 0xA5;
@@ -150,7 +153,8 @@ int wmain(int argc, WCHAR **argv) {
   BOOL Enum = !wcscmp(Mode, L"enumerate");
   BOOL Startup = !wcscmp(Mode, L"startup");
   if (!(Stream || Enum || Startup || Copy || !wcscmp(Mode, L"batch") ||
-        !wcscmp(Mode, L"deep") || !wcscmp(Mode, L"missing")))
+        !wcscmp(Mode, L"deep") || !wcscmp(Mode, L"missing") ||
+        !wcscmp(Mode, L"upper-only") || !wcscmp(Mode, L"upper-shadow")))
     return 2;
   LARGE_INTEGER Frequency, Start, End;
   if (!QueryPerformanceFrequency(&Frequency) || !QueryPerformanceCounter(&Start))

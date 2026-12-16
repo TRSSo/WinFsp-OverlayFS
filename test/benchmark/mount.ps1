@@ -67,6 +67,22 @@ function Get-Median([double[]] $Values) {
     ($sorted[$middle - 1] + $sorted[$middle]) / 2.0
 }
 
+function New-UpperOpenFixture([string] $Root, [string] $Kind, [bool] $UpperPayload) {
+    $data = [byte[]]::new(128)
+    for ($folder = 0; $folder -lt 8; $folder++) {
+        $dir = Join-Path $Root ("$Kind\d{0:D2}" -f $folder)
+        $null = [IO.Directory]::CreateDirectory($dir)
+        $data[63] = [byte]$folder
+        for ($i = 0; $i -lt 64; $i++) {
+            $index = 64 * $folder + $i
+            $value = $index % 256
+            if ($UpperPayload) { $value = $value -bxor 0x80 }
+            $data[0] = [byte]$value
+            [IO.File]::WriteAllBytes((Join-Path $dir ('f{0:D4}.txt' -f $index)), $data)
+        }
+    }
+}
+
 $archive = Join-Path $WorkDir 'baseline.zip'
 $checkout = Join-Path $WorkDir 'baseline-src'
 Get-VerifiedDownload -Uri "https://github.com/TRSSo/WinFsp-OverlayFS/archive/$baselineRef.zip" -Path $archive
@@ -102,6 +118,7 @@ for ($folder = 0; $folder -lt 32; $folder++) {
         }
     }
 }
+New-UpperOpenFixture $fixture 'upper-shadow' $false
 # A different lower-only batch for warmup and each measured copy-up sample.
 $bytes[63] = 0
 for ($round = 0; $round -le 5; $round++) {
@@ -176,6 +193,8 @@ try {
     foreach ($name in @('baseline', 'current')) {
         $upper = Join-Path $WorkDir "$name-upper"
         $null = [IO.Directory]::CreateDirectory($upper)
+        New-UpperOpenFixture $upper 'upper-only' $true
+        New-UpperOpenFixture $upper 'upper-shadow' $true
         $exe = if ($name -eq 'baseline') { $baseline } else { $OverlayPath }
         $child = Start-BenchProcess $exe @('-l', $mounts.direct, '-u', $upper, '-m', "$name-mount") $WorkDir
         $processes.Add($child)
@@ -191,10 +210,12 @@ try {
         sequential = @{ Rounds = 5;  Units = 16;   Unit = 'MiB' }
         'copy-up'       = @{ Rounds = 5; Units = 64; Unit = 'files' }
         'copy-boundary' = @{ Rounds = 5; Units = 16; Unit = 'files' }
+        'upper-only'    = @{ Rounds = 6; Units = 512; Unit = 'files' }
+        'upper-shadow'  = @{ Rounds = 6; Units = 512; Unit = 'files' }
     }
     Write-Host "BENCH baseline=$baselineRef current=$env:GITHUB_SHA startup_reads=32 read_cache=warm copy_up=fresh-paths-no-flush"
     foreach ($workload in $workloads.Keys) {
-        $order = if ($workload -in @('copy-up', 'copy-boundary')) { @('baseline', 'current') } else { @($mounts.Keys) }
+        $order = if ($workload -in @('copy-up', 'copy-boundary', 'upper-only', 'upper-shadow')) { @('baseline', 'current') } else { @($mounts.Keys) }
         $spec = $workloads[$workload]
         foreach ($arm in $order) { $null = Get-Sample $workload $mounts[$arm] }
         $rounds = $spec.Rounds
@@ -278,6 +299,8 @@ try {
         'copy-up-baseline' = @('baseline', 'copy-up')
         'copy-up-current' = @('current', 'copy-up')
         'copy-boundary-current' = @('current', 'copy-boundary')
+        'upper-shadow-baseline' = @('baseline', 'upper-shadow')
+        'upper-shadow-current'  = @('current', 'upper-shadow')
     }
     foreach ($label in $profiles.Keys) {
         $arm, $workload = $profiles[$label]
@@ -285,6 +308,7 @@ try {
         $profileMount = Join-Path $WorkDir "profile-$label-mount"
         $profilePath = [IO.Path]::ChangeExtension($ResultPath, ".profile-$label.csv")
         $null = [IO.Directory]::CreateDirectory($profileUpper)
+        if ($workload -eq 'upper-shadow') { New-UpperOpenFixture $profileUpper $workload $true }
         $token = [guid]::NewGuid().ToString('N')
         $commandName = "overlay-profile-command-$token"
         $ackName = "overlay-profile-ack-$token"
@@ -304,6 +328,7 @@ try {
             $category = switch ($workload) {
                 'copy-up' { 'Copy.publish_rename' }
                 'copy-boundary' { 'Copy.publish_rename' }
+                'upper-shadow' { 'CreateFile.upper' }
                 'missing' { 'Callback.security_by_name_inclusive' }
                 default { 'CreateFile.lower' }
             }

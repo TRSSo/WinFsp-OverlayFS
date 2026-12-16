@@ -647,15 +647,26 @@ try {
     Expand-Archive -LiteralPath $winfspZip -DestinationPath $winfspSuite
     $env:PATH = "$bin;$env:PATH"
 
+    & $copyProbe '--console-close-handler'
+    if ($LASTEXITCODE -ne 0) { throw 'Console close handler did not wait for unmount completion' }
+    Write-Host 'PASS CTRL_CLOSE handler waits for unmount completion'
+
     $shutdownLower = [IO.Directory]::CreateDirectory((Join-Path $root 'shutdown-lower')).FullName
-    $shutdownUpper = [IO.Directory]::CreateDirectory((Join-Path $root 'shutdown-upper')).FullName
-    [IO.File]::WriteAllText((Join-Path $shutdownLower 'shutdown-seed.txt'), 'ready')
+    [IO.File]::WriteAllText((Join-Path $shutdownLower 'shutdown-seed.txt'), '0')
     foreach ($mount in @((Join-Path $root 'shutdown-mount'), 'O:')) {
+        $mode = if ($mount -eq 'O:') { 'drive' } else { 'directory' }
+        $shutdownUpper = [IO.Directory]::CreateDirectory((Join-Path $root "shutdown-upper-$mode")).FullName
         for ($cycle = 1; $cycle -le 2; $cycle++) {
-            & $copyProbe '--graceful-shutdown' $overlayExe $shutdownUpper $shutdownLower $mount
+            $prior = [string]($cycle - 1)
+            $next = [string]$cycle
+            & $copyProbe '--graceful-shutdown' $overlayExe $shutdownUpper $shutdownLower $mount $prior $next
             if ($LASTEXITCODE -ne 0) { throw "Graceful shutdown failed at $mount on cycle $cycle" }
+            if ([IO.File]::ReadAllText((Join-Path $shutdownUpper 'shutdown-seed.txt')) -cne $next -or
+                [IO.File]::ReadAllText((Join-Path $shutdownLower 'shutdown-seed.txt')) -cne '0') {
+                throw "Mounted write did not stay in the upper at $mount on cycle $cycle"
+            }
         }
-        Write-Host "PASS graceful CTRL_BREAK unmount and reuse of the same mount point / $mount"
+        Write-Host "PASS graceful CTRL_BREAK unmount preserves upper writes across remount / $mode"
     }
     $winfspTestExe = Join-Path $winfspSuite 'winfsp-tests-x64.exe'
     function Test-DirectStreamOverwrite([string] $Mount, [string] $Label) {

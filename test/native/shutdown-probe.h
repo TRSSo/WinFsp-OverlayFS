@@ -1,5 +1,6 @@
 /* Only the OverlayFS child belongs to the signalled console process group. */
-static int TestGracefulShutdown(PCWSTR Exe, PCWSTR Upper, PCWSTR Lower, PCWSTR Mount) {
+static int TestGracefulShutdown(PCWSTR Exe, PCWSTR Upper, PCWSTR Lower, PCWSTR Mount,
+                                CHAR Expected, CHAR Next) {
   WCHAR Marker[MAX_PATH * 2], Command[MAX_PATH * 8];
   if (swprintf_s(Marker, ARRAYSIZE(Marker), L"%ls\\shutdown-seed.txt", Mount) < 0 ||
       swprintf_s(Command, ARRAYSIZE(Command), L"\"%ls\" -u \"%ls\" -l \"%ls\" -m \"%ls\"",
@@ -59,6 +60,20 @@ static int TestGracefulShutdown(PCWSTR Exe, PCWSTR Upper, PCWSTR Lower, PCWSTR M
   if (!Ready)
     goto Exit;
 
+  Phase = "mounted write and prior cycle content";
+  HANDLE File = CreateFileW(Marker, GENERIC_READ | GENERIC_WRITE, OVL_SHARE, NULL,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (File == INVALID_HANDLE_VALUE)
+    goto Exit;
+  CHAR Before;
+  DWORD Count;
+  BOOL Written = ReadFile(File, &Before, 1, &Count, NULL) && Count == 1 &&
+                 Before == Expected && SetFilePointer(File, 0, NULL, FILE_BEGIN) == 0 &&
+                 WriteFile(File, &Next, 1, &Count, NULL) && Count == 1;
+  CloseHandle(File);
+  if (!Written)
+    goto Exit;
+
   Phase = "CTRL_BREAK and clean exit";
   if (!GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, Child.dwProcessId) ||
       WaitForSingleObject(Child.hProcess, 12000) != WAIT_OBJECT_0 ||
@@ -87,5 +102,38 @@ Exit:
   if (WritePipe)
     CloseHandle(WritePipe);
   CloseHandle(ReadPipe);
+  return Passed ? 0 : 1;
+}
+
+static DWORD WINAPI InvokeCloseHandler(LPVOID Unused) {
+  (void)Unused;
+  return CtrlHandler(CTRL_CLOSE_EVENT);
+}
+
+/* Exercise the real handler without closing the runner's console. */
+static int TestCloseHandlerWait(void) {
+  BOOL Passed = FALSE;
+  HANDLE Thread = NULL;
+  g_StopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+  g_StopCompleteEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+  if (g_StopEvent && g_StopCompleteEvent) {
+    Thread = CreateThread(NULL, 0, InvokeCloseHandler, NULL, 0, NULL);
+    if (Thread && WaitForSingleObject(g_StopEvent, 1000) == WAIT_OBJECT_0 &&
+        WaitForSingleObject(Thread, 100) == WAIT_TIMEOUT) {
+      SetEvent(g_StopCompleteEvent);
+      DWORD Result;
+      Passed = WaitForSingleObject(Thread, 1000) == WAIT_OBJECT_0 &&
+               GetExitCodeThread(Thread, &Result) && Result == TRUE;
+    }
+  }
+  if (Thread) {
+    SetEvent(g_StopCompleteEvent);
+    WaitForSingleObject(Thread, INFINITE);
+    CloseHandle(Thread);
+  }
+  if (g_StopCompleteEvent)
+    CloseHandle(g_StopCompleteEvent);
+  if (g_StopEvent)
+    CloseHandle(g_StopEvent);
   return Passed ? 0 : 1;
 }

@@ -711,6 +711,18 @@ function Test-MountedDirectoryCache($Mount, $Upper, $Probe, $Label, $Phase, $Tim
     Write-Host "PASS mounted directory cache / $Label / $Phase"
 }
 
+function Test-WarmDirectoryEa($Mount, $Upper, $Probe, $Label, $Phase, $TimeoutMs) {
+    $native = Join-Path $Upper "warm-ea-native-$Phase"
+    $leaf = "warm-ea-mounted-$Phase"
+    Write-Host "Native warm directory EA / $Label / $Phase"
+    $parent = if ($Label -like '*memfs*') { 'release' } else { 'hold' }
+    & $Probe '--warm-directory-ea' $native $native $TimeoutMs $parent
+    if ($LASTEXITCODE -ne 0) { throw "Native directory EA baseline failed: $LASTEXITCODE" }
+    Write-Host "Mounted warm directory EA / $Label / $Phase"
+    & $Probe '--warm-directory-ea' (Join-Path $Mount $leaf) (Join-Path $Upper $leaf) $TimeoutMs $parent
+    if ($LASTEXITCODE -ne 0) { throw "Mounted directory EA failed to refresh: $LASTEXITCODE" }
+}
+
 function Test-MountedStreamCache([string] $Mount, [string] $Upper, [string] $Probe,
                                  [string] $Label, [string] $Phase, [int] $TimeoutMs) {
     foreach ($kind in @('file', 'directory')) {

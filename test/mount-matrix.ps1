@@ -667,6 +667,24 @@ try {
             }
         }
         Write-Host "PASS graceful CTRL_BREAK unmount preserves upper writes across remount / $mode"
+
+        & $copyProbe '--headless-mount' $overlayExe $shutdownUpper $shutdownLower $mount '2' '3'
+        if ($LASTEXITCODE -ne 0) { throw "No-window launcher failed at $mount" }
+        if ([IO.File]::ReadAllText((Join-Path $shutdownUpper 'shutdown-seed.txt')) -cne '3' -or
+            [IO.File]::ReadAllText((Join-Path $shutdownLower 'shutdown-seed.txt')) -cne '0') {
+            throw "No-window launcher write did not stay in the upper at $mount"
+        }
+        Write-Host "PASS CREATE_NO_WINDOW mount, write, and launcher stop / $mode"
+
+        & $copyProbe '--detached-mount' $overlayExe $shutdownUpper $shutdownLower $mount '3' '4'
+        if ($LASTEXITCODE -ne 0) { throw "Detached launcher or remount failed at $mount" }
+        & $copyProbe '--graceful-shutdown' $overlayExe $shutdownUpper $shutdownLower $mount '4' '5'
+        if ($LASTEXITCODE -ne 0) { throw "Could not reuse $mount after detached launcher stop" }
+        if ([IO.File]::ReadAllText((Join-Path $shutdownUpper 'shutdown-seed.txt')) -cne '5' -or
+            [IO.File]::ReadAllText((Join-Path $shutdownLower 'shutdown-seed.txt')) -cne '0') {
+            throw "Detached-launcher remount write did not stay in the upper at $mount"
+        }
+        Write-Host "PASS DETACHED_PROCESS mount and reuse after launcher stop / $mode"
     }
     $winfspTestExe = Join-Path $winfspSuite 'winfsp-tests-x64.exe'
     function Test-DirectStreamOverwrite([string] $Mount, [string] $Label) {

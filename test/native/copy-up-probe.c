@@ -402,8 +402,13 @@ static BOOL SetDirectoryProbeEa(PCWSTR Path) {
 int wmain(int argc, wchar_t **argv) {
   if (argc == 2 && !wcscmp(argv[1], L"--console-close-handler"))
     return TestCloseHandlerWait();
-  if (argc == 8 && !wcscmp(argv[1], L"--graceful-shutdown"))
-    return TestGracefulShutdown(argv[2], argv[3], argv[4], argv[5], (CHAR)argv[6][0], (CHAR)argv[7][0]);
+  if (argc == 8) {
+    DWORD Flags = !wcscmp(argv[1], L"--graceful-shutdown") ? CREATE_NEW_PROCESS_GROUP :
+                  !wcscmp(argv[1], L"--headless-mount") ? CREATE_NO_WINDOW :
+                  !wcscmp(argv[1], L"--detached-mount") ? DETACHED_PROCESS : 0;
+    if (Flags)
+      return TestMountChild(argv[2], argv[3], argv[4], argv[5], (CHAR)argv[6][0], (CHAR)argv[7][0], Flags);
+  }
   if (argc == 6 && !wcscmp(argv[1], L"--directory-copy-up-ids"))
     return LoadEaFunctions() && g_QueryDirectory ?
         TestFileIdsAfterCopy(argv[2], argv[3], argv[4], !wcscmp(argv[5], L"write")) : 150;

@@ -1,6 +1,8 @@
-/* Only the OverlayFS child belongs to the signalled console process group. */
-static int TestGracefulShutdown(PCWSTR Exe, PCWSTR Upper, PCWSTR Lower, PCWSTR Mount,
-                                CHAR Expected, CHAR Next) {
+/* A console signal targets only the OverlayFS group. A no-console child
+   is stopped by its owning launcher instead. */
+static int TestMountChild(PCWSTR Exe, PCWSTR Upper, PCWSTR Lower, PCWSTR Mount,
+                          CHAR Expected, CHAR Next, DWORD CreationFlags) {
+  BOOL HasConsole = CreationFlags == CREATE_NEW_PROCESS_GROUP;
   WCHAR Marker[MAX_PATH * 2], Command[MAX_PATH * 8];
   if (swprintf_s(Marker, ARRAYSIZE(Marker), L"%ls\\shutdown-seed.txt", Mount) < 0 ||
       swprintf_s(Command, ARRAYSIZE(Command), L"\"%ls\" -u \"%ls\" -l \"%ls\" -m \"%ls\"",
@@ -25,14 +27,14 @@ static int TestGracefulShutdown(PCWSTR Exe, PCWSTR Upper, PCWSTR Lower, PCWSTR M
   const char *Phase = "create console";
   BOOL PrivateConsole = FALSE;
   BOOL Passed = FALSE;
-  if (!GetConsoleProcessList(&ThisProcess, 1)) {
+  if (HasConsole && !GetConsoleProcessList(&ThisProcess, 1)) {
     if (!AllocConsole())
       goto Exit;
     PrivateConsole = TRUE;
   }
   Phase = "start mount process";
   if (Input == INVALID_HANDLE_VALUE ||
-      !CreateProcessW(Exe, Command, NULL, NULL, TRUE, CREATE_NEW_PROCESS_GROUP,
+      !CreateProcessW(Exe, Command, NULL, NULL, TRUE, CreationFlags,
                       NULL, NULL, &Startup, &Child))
     goto Exit;
   CloseHandle(WritePipe);
@@ -74,18 +76,33 @@ static int TestGracefulShutdown(PCWSTR Exe, PCWSTR Upper, PCWSTR Lower, PCWSTR M
   if (!Written)
     goto Exit;
 
-  Phase = "CTRL_BREAK and clean exit";
-  if (!GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, Child.dwProcessId) ||
-      WaitForSingleObject(Child.hProcess, 12000) != WAIT_OBJECT_0 ||
-      !GetExitCodeProcess(Child.hProcess, &Code) || Code != 0)
-    goto Exit;
+  if (HasConsole) {
+    Phase = "CTRL_BREAK and clean exit";
+    if (!GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, Child.dwProcessId) ||
+        WaitForSingleObject(Child.hProcess, 12000) != WAIT_OBJECT_0 ||
+        !GetExitCodeProcess(Child.hProcess, &Code) || Code != 0)
+      goto Exit;
+  } else {
+    Phase = "launcher stops no-console child";
+    if (!TerminateProcess(Child.hProcess, 42) ||
+        WaitForSingleObject(Child.hProcess, 12000) != WAIT_OBJECT_0 ||
+        !GetExitCodeProcess(Child.hProcess, &Code) || Code != 42)
+      goto Exit;
+  }
 
   Phase = "mount removed";
-  Passed = GetFileAttributesW(Marker) == INVALID_FILE_ATTRIBUTES;
+  Deadline = GetTickCount64() + 5000;
+  do {
+    if (GetFileAttributesW(Marker) == INVALID_FILE_ATTRIBUTES) {
+      Passed = TRUE;
+      break;
+    }
+    Sleep(40);
+  } while (GetTickCount64() < Deadline);
 
 Exit:
   if (!Passed)
-    fprintf(stderr, "Graceful shutdown at %ls: %s, child=%lu, Win32=%lu, output=%s\n",
+    fprintf(stderr, "Mount child at %ls: %s, child=%lu, Win32=%lu, output=%s\n",
             Mount, Phase, Code, GetLastError(), Log);
   if (Child.hProcess) {
     if (WaitForSingleObject(Child.hProcess, 0) == WAIT_TIMEOUT) {

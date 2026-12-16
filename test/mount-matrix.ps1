@@ -176,6 +176,9 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 & $copyProbe '--directory-file-ids' $mount $Lower $Upper
                 if ($LASTEXITCODE -ne 0) { throw "Directory file IDs differ from native handle IDs: $LASTEXITCODE" }
                 Write-Host "PASS native directory and handle file IDs / $Label / $phase"
+                & $copyProbe '--directory-copy-up-ids' $mount $Lower $Upper $phase
+                if ($LASTEXITCODE -ne 0) { throw "File identity after copy-up differs: $LASTEXITCODE" }
+                Write-Host "PASS file IDs after copy-up / $Label / $phase"
                 if ($Label -in @('ntfs-ntfs', 'dwarfs-ntfs')) {
                     & $copyProbe '--sparse-allocation' $mount $Upper $phase
                     if ($LASTEXITCODE -ne 0) { throw "NTFS sparse file directory metadata mismatch: $LASTEXITCODE" }
@@ -541,6 +544,7 @@ try {
     $null = [IO.Directory]::CreateDirectory((Join-Path $eaView 'sub'))
     [IO.File]::WriteAllText((Join-Path $eaView 'file.bin'), 'lower EA size fixture')
     [IO.File]::WriteAllText((Join-Path $eaView 'CaseNeedle.TxT'), 'case preservation fixture')
+    [IO.File]::WriteAllText((Join-Path $seed 'id-copy-live.txt'), 'l')
     foreach ($phase in @('write', 'remount')) {
         $cacheDir = Join-Path $seed "dir-cache-$phase"
         $null = [IO.Directory]::CreateDirectory($cacheDir)

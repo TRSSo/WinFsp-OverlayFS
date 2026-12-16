@@ -2235,6 +2235,14 @@ static int TestMountedDirectoryCache(PCWSTR Path, PCWSTR Backing, DWORD Timeout)
 }
 
 
+static BOOL ProbeHandleId(HANDLE H, ULONGLONG *Id) {
+  BY_HANDLE_FILE_INFORMATION Info;
+  if (H == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(H, &Info))
+    return FALSE;
+  *Id = ((ULONGLONG)Info.nFileIndexHigh << 32) | Info.nFileIndexLow;
+  return *Id != 0;
+}
+
 #include "posix-probe.h"
 #include "volume-probe.h"
 
@@ -3084,10 +3092,7 @@ static BOOL QueryFileId(PCWSTR Root, PCWSTR Name, ULONGLONG *Id) {
   free(Path);
   if (H == INVALID_HANDLE_VALUE)
     return FALSE;
-  BY_HANDLE_FILE_INFORMATION Info;
-  BOOL Result = GetFileInformationByHandle(H, &Info);
-  if (Result)
-    *Id = ((ULONGLONG)Info.nFileIndexHigh << 32) | Info.nFileIndexLow;
+  BOOL Result = ProbeHandleId(H, Id);
   CloseHandle(H);
   return Result;
 }
@@ -3125,7 +3130,63 @@ static int TestDirectoryFileIds(PCWSTR Mount, PCWSTR Lower, PCWSTR Upper) {
   return Good ? 0 : 241;
 }
 
+static int TestFileIdsAfterCopy(PCWSTR Mount, PCWSTR Lower, PCWSTR Upper, BOOL First) {
+  static const WCHAR Name[] = L"id-copy-live.txt";
+  PWSTR Path = StrCat3(Mount, L"\\", Name);
+  HANDLE Old = INVALID_HANDLE_VALUE, Writer = INVALID_HANDLE_VALUE;
+  ULONGLONG LowerId = 0, OldId = 0, UpperId = 0, OldAfter = 0, WriterId = 0;
+  ULONGLONG Exact = 0, Bulk = 0, Fresh = 0;
+  BOOL LiveIdsMatch = TRUE;
+  int Step = 1;
+  if (!Path || !QueryFileId(Lower, Name, &LowerId))
+    goto Done;
+  if (First) {
+    Old = OpenPosixProbeFile(Path, GENERIC_READ, OPEN_EXISTING);
+    if (!ReadPosixProbeByte(Old, 'l') || !ProbeHandleId(Old, &OldId) || OldId != LowerId)
+      goto Done;
+    Step = 2;
+    Writer = OpenPosixProbeFile(Path, GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING);
+    if (!WritePosixProbeByte(Writer, 'u') || !ReadPosixProbeByte(Writer, 'u') ||
+        !ReadPosixProbeByte(Old, 'l') || !QueryFileId(Upper, Name, &UpperId) ||
+        !ProbeHandleId(Writer, &WriterId) || !ProbeHandleId(Old, &OldAfter))
+      goto Done;
+    printf("Copy-up with open handles: lower=%llx upper=%llx old=%llx writer=%llx\n",
+           LowerId, UpperId, OldAfter, WriterId);
+    /* WinFsp can reuse the live name's file node and thus its lower ID.
+       Still require distinct backing data and validate both directory queries. */
+    LiveIdsMatch = OldAfter == LowerId && (WriterId == LowerId || WriterId == UpperId);
+    if (!QueryDirectoryId(Mount, Name, TRUE, &Exact) ||
+        !QueryDirectoryId(Mount, Name, FALSE, &Bulk) || UpperId != Exact || UpperId != Bulk)
+      goto Done;
+    printf("Copy-up directory IDs with handles held: bulk/exact=%llx/%llx\n", Bulk, Exact);
+    CloseHandle(Writer);
+    CloseHandle(Old);
+    Writer = Old = INVALID_HANDLE_VALUE;
+  }
+  Step = 3;
+  if (!QueryFileId(Upper, Name, &UpperId) || !QueryFileId(Mount, Name, &Fresh) ||
+      !QueryDirectoryId(Mount, Name, TRUE, &Exact) ||
+      !QueryDirectoryId(Mount, Name, FALSE, &Bulk) || !PosixPathIs(Path, 'u'))
+    goto Done;
+  printf("Copy-up after reopening: native upper=%llx mounted bulk/exact/handle=%llx/%llx/%llx\n",
+         UpperId, Bulk, Exact, Fresh);
+  if (LiveIdsMatch && UpperId == Bulk && UpperId == Exact && UpperId == Fresh)
+    Step = 0;
+Done:
+  if (Writer != INVALID_HANDLE_VALUE)
+    CloseHandle(Writer);
+  if (Old != INVALID_HANDLE_VALUE)
+    CloseHandle(Old);
+  if (Step)
+    fprintf(stderr, "Copy-up ID probe failed at step %d\n", Step);
+  free(Path);
+  return Step ? 242 : 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 6 && !wcscmp(argv[1], L"--directory-copy-up-ids"))
+    return LoadEaFunctions() && g_QueryDirectory ?
+        TestFileIdsAfterCopy(argv[2], argv[3], argv[4], !wcscmp(argv[5], L"write")) : 150;
   if (argc == 5 && !wcscmp(argv[1], L"--directory-file-ids"))
     return LoadEaFunctions() && g_QueryDirectory ? TestDirectoryFileIds(argv[2], argv[3], argv[4]) : 150;
   if (argc == 4 && !wcscmp(argv[1], L"--directory-name-casing"))

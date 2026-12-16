@@ -93,6 +93,18 @@ try {
             [IO.Directory]::Delete($junction)
         }
         Write-Host 'PASS startup rejects identical backing roots and NTFS junction aliases (3 cases)'
+
+        $nested = Join-Path $directory 'nested'
+        $null = [IO.Directory]::CreateDirectory($nested)
+        Assert-OverlayRootRejected -Upper $directory -Lower $nested -Mount $mount -ErrorCode 87
+        Assert-OverlayRootRejected -Upper $nested -Lower $directory -Mount $mount -ErrorCode 87
+        $null = New-Item -ItemType Junction -Path $junction -Target $nested
+        try {
+            Assert-OverlayRootRejected -Upper $junction -Lower $directory -Mount $mount -ErrorCode 87
+        } finally {
+            [IO.Directory]::Delete($junction)
+        }
+        Write-Host 'PASS startup rejects nested backing roots and a nested NTFS junction target (3 cases)'
     } finally {
         Remove-Item -LiteralPath $root -Recurse -Force
     }

@@ -673,7 +673,8 @@ try {
         throw 'Expected one dwarfs.exe and one mkdwarfs.exe in the pinned archive'
     }
 
-    $ntfsUpper = Join-Path $root 'ntfs-upper'
+    # Shared string prefix, but a distinct sibling path, not a nested root.
+    $ntfsUpper = Join-Path $root 'ntfs-lower-upper'
     $dwarfsUpper = Join-Path $root 'dwarfs-ntfs-upper'
     $null = [IO.Directory]::CreateDirectory($ntfsUpper)
     $null = [IO.Directory]::CreateDirectory($dwarfsUpper)

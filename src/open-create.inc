@@ -368,14 +368,7 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   PWSTR Lower = 0;
   DWORD LowerAttr = INVALID_FILE_ATTRIBUTES;
   BOOLEAN Copied = FALSE;
-  BOOLEAN Hidden;
-  NTSTATUS R = QueryLowerHiddenFrom(FileName, TRUE, Checked, &Hidden);
-  if (!NT_SUCCESS(R)) {
-    if (UpperExists)
-      CloseHandle(h);
-    free(Upper);
-    return R;
-  }
+  NTSTATUS R;
 
   if (UpperExists) {
     if (g_UpperHasEas && (CreateOptions & FILE_NO_EA_KNOWLEDGE)) {
@@ -386,12 +379,12 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
         return R;
       }
     }
-    if (!Hidden)
-      LowerAttr = GetLowerAttributes(FileName, &Lower);
   } else {
-    if (Hidden) {
+    BOOLEAN Hidden;
+    R = QueryLowerHiddenFrom(FileName, TRUE, Checked, &Hidden);
+    if (!NT_SUCCESS(R) || Hidden) {
       free(Upper);
-      return STATUS_OBJECT_NAME_NOT_FOUND;
+      return NT_SUCCESS(R) ? STATUS_OBJECT_NAME_NOT_FOUND : R;
     }
     Lower = StrCat2(g_LowerRoot, FileName);
     if (!Lower) {
@@ -474,6 +467,21 @@ Opened:
   }
 
   BOOLEAN IsDir = (FileInfo->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+  /* Ordinary upper data opens do not merge children or act on the name.
+     A different, deleting handle can leave Cleanup to this handle, so
+     ResolveMutationLower still resolves the name at mutation time. */
+  if (UpperExists && (IsDir || (FileInfo->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+                      (GrantedAccess & DELETE) || (CreateOptions & FILE_DELETE_ON_CLOSE))) {
+    BOOLEAN Hidden;
+    R = QueryLowerHiddenFrom(FileName, TRUE, Checked, &Hidden);
+    if (!NT_SUCCESS(R)) {
+      CloseHandle(h);
+      free(Upper);
+      return R;
+    }
+    if (!Hidden)
+      LowerAttr = GetLowerAttributes(FileName, &Lower);
+  }
   if ((CreateOptions & FILE_DELETE_ON_CLOSE) &&
       (FileInfo->FileAttributes & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY |
                                    FILE_ATTRIBUTE_REPARSE_POINT)) == FILE_ATTRIBUTE_READONLY) {

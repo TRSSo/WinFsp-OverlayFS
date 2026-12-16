@@ -292,7 +292,11 @@ static NTSTATUS GetFileInfoFromHandle(HANDLE h, FSP_FSCTL_FILE_INFO *Fi) {
   Fi->CreationTime = *(UINT64 *)&Bh.ftCreationTime;
   Fi->LastAccessTime = *(UINT64 *)&Bh.ftLastAccessTime;
   Fi->LastWriteTime = *(UINT64 *)&Bh.ftLastWriteTime;
-  Fi->ChangeTime = *(UINT64 *)&Bh.ftLastWriteTime;
+  FILE_BASIC_INFO Basic;
+  /* Some backing handles cannot supply basic information; retain the old
+     fallback on those providers rather than failing unrelated operations. */
+  Fi->ChangeTime = GetFileInformationByHandleEx(h, FileBasicInfo, &Basic, sizeof Basic)
+                       ? (UINT64)Basic.ChangeTime.QuadPart : Fi->LastWriteTime;
   if (g_UpperHasEas && !(Bh.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
     IO_STATUS_BLOCK Io = {0};
     ULONG NativeSize = 0;
@@ -3991,14 +3995,13 @@ static NTSTATUS OvlSetBasicInfo(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
                                 UINT64 ChangeTime,
                                 FSP_FSCTL_FILE_INFO *FileInfo) {
   (void)Fs;
-  (void)ChangeTime;
   OVL_DESC *Desc = FileContext;
   NTSTATUS R = EnsureUpperWritable(Desc);
   if (!NT_SUCCESS(R))
     return R;
 
   if (FileAttributes != INVALID_FILE_ATTRIBUTES || CreationTime || LastAccessTime ||
-      LastWriteTime) {
+      LastWriteTime || ChangeTime) {
     FILE_BASIC_INFO Basic = {0};
     Basic.FileAttributes = FileAttributes != INVALID_FILE_ATTRIBUTES
                                ? (FileAttributes ? FileAttributes : FILE_ATTRIBUTE_NORMAL)
@@ -4006,6 +4009,7 @@ static NTSTATUS OvlSetBasicInfo(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
     Basic.CreationTime.QuadPart = (LONGLONG)CreationTime;
     Basic.LastAccessTime.QuadPart = (LONGLONG)LastAccessTime;
     Basic.LastWriteTime.QuadPart = (LONGLONG)LastWriteTime;
+    Basic.ChangeTime.QuadPart = (LONGLONG)ChangeTime;
     if (!SetFileInformationByHandle(Desc->Handle, FileBasicInfo, &Basic, sizeof Basic))
       return W32Err(GetLastError());
   }

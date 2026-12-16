@@ -12,6 +12,11 @@ function New-PackagedAppFixture([string] $Seed, [string] $BuildDir) {
         if ($LASTEXITCODE -ne 0) { throw 'Could not build application fixture DLL' }
         & cl.exe /nologo /O2 /W3 /MT (Join-Path $native 'app-fixture.c') $lib /link "/OUT:$exe"
         if ($LASTEXITCODE -ne 0) { throw 'Could not build application fixture EXE' }
+        $sqlite = Join-Path $folder 'ovl-fixture-sqlite.exe'
+        & cl.exe /nologo /O2 /W3 /MT (Join-Path $native 'app-fixture-sqlite.c') winsqlite3.lib /link "/OUT:$sqlite"
+        if ($LASTEXITCODE -ne 0) { throw 'Could not build SQLite application fixture' }
+        & $sqlite 'seed'
+        if ($LASTEXITCODE -ne 0) { throw 'Could not initialize SQLite database fixture' }
     } finally {
         Pop-Location
     }
@@ -34,10 +39,17 @@ function Test-PackagedAppFixture([string] $Mount, [string] $Lower, [string] $Upp
         $upperValue = $expected
     }
 
+    $appDbUpper = Join-Path $Upper 'packaged-app\saved.sqlite3'
+    Invoke-PackagedSqlite $Mount @('read', 'factory')
+    foreach ($related in @($appDbUpper, "$appDbUpper-wal", "$appDbUpper-shm")) {
+        if (Test-Path -LiteralPath $related) { throw "Read-only database check copied up $related" }
+    }
+    Write-Host "PASS packaged SQLite factory read without copy-up / $Label / $Phase"
+
     Invoke-PackagedApp $Mount $expected $replacement "$Label / $Phase"
 
     $upperFolder = Join-Path $Upper 'packaged-app'
-    foreach ($leaf in @('ovl-fixture.exe', 'ovl-fixture-sidecar.dll', 'assets\message.txt')) {
+    foreach ($leaf in @('ovl-fixture.exe', 'ovl-fixture-sidecar.dll', 'ovl-fixture-sqlite.exe', 'assets\message.txt')) {
         if ([IO.File]::Exists((Join-Path $upperFolder $leaf))) { throw "App launch copied up read-only payload: $leaf" }
     }
     if ($upperValue) {
@@ -58,6 +70,12 @@ function Test-PackagedAppFixture([string] $Mount, [string] $Lower, [string] $Upp
         throw 'Application save created a backup in the read-only image'
     }
     Write-Host "PASS packaged application DLL, resource and configuration / $Label / $Phase"
+}
+
+function Invoke-PackagedSqlite([string] $Mount, [string[]] $DbArguments) {
+    $exe = Join-Path $Mount 'packaged-app\ovl-fixture-sqlite.exe'
+    & $exe @DbArguments
+    if ($LASTEXITCODE -ne 0) { throw "SQLite fixture failed: $Mount $DbArguments ($LASTEXITCODE)" }
 }
 
 function Invoke-PackagedApp([string] $Mount, [string] $expected, [string] $replacement, [string] $Label) {
@@ -113,6 +131,7 @@ function Test-PackagedDwarfsApp($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $Owner, 
     try {
         Wait-Path $lowerReady $dwarfsChild
         Invoke-PackagedApp $lower 'factory' '-' 'direct DwarFS'
+        Invoke-PackagedSqlite $lower @('read', 'factory')
         Write-Host 'PASS direct DwarFS launches executable and adjacent DLL'
         $upper = [IO.Directory]::CreateDirectory((Join-Path $Root 'application-ntfs-upper')).FullName
         & $oneCase $upper 'ntfs' 'write'

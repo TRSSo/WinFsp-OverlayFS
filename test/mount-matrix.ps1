@@ -550,9 +550,6 @@ try {
     New-PosixSeed $seed
     New-DirectoryNotifySeed $seed 'notify-write'
     New-DirectoryNotifySeed $seed 'notify-remount'
-    $notifyControl = Join-Path $root 'native-notify-control'
-    New-DirectoryNotifySeed $notifyControl 'notify-write'
-    Test-DirectoryNotify $notifyControl '' '' 'notify-write' $copyProbe 'native NTFS'
     foreach ($writeMode in 0,1) {
         [IO.File]::WriteAllText((Join-Path $seed "write-mode-file-$writeMode"), 'lower mode file')
         $modeDir = [IO.Directory]::CreateDirectory((Join-Path $seed "write-mode-dir-$writeMode")).FullName
@@ -705,6 +702,9 @@ try {
             if ($LASTEXITCODE -ne 0) { throw "Direct stream overwrite failed on ${Label}: $LASTEXITCODE" }
         } finally { Pop-Location }
     }
+    $notifyControl = Join-Path $root 'native-notify-control'
+    New-DirectoryNotifySeed $notifyControl 'notify-write'
+    Test-DirectoryNotify $notifyControl '' '' 'notify-write' $copyProbe 'native NTFS'
     Test-DirectStreamOverwrite $root 'NTFS'
     Invoke-Memfs 'memfs-stream-control' -Body { param($Upper) Test-DirectStreamOverwrite $Upper 'MemFS' }
     Test-RestrictedUpper

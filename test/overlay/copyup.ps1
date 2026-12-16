@@ -111,6 +111,30 @@ function Assert-CopySecurity($Expected, [string] $Path, [switch] $RequireProtect
     }
 }
 
+function Test-DataCopySecurity([string] $Mount, [string] $Upper, [string] $Lower,
+                               [string] $Label, [string] $Phase, [hashtable] $Snapshots) {
+    $name = 'acl-data-copy.txt'
+    $mounted = Join-Path $Mount $name
+    $backing = Join-Path $Upper $name
+    $source = Join-Path $Lower $name
+    if ($Phase -eq 'write') {
+        $Snapshots[$name] = @{
+            Visible = Get-CopySecuritySnapshot $mounted
+            Source = Get-CopySecuritySnapshot $source
+        }
+        if ([IO.File]::Exists($backing)) { throw 'Reading the lower ACL caused copy-up' }
+        [IO.File]::AppendAllText($mounted, ' + upper')
+    }
+
+    $state = $Snapshots[$name]
+    Assert-CopySecurity $state.Visible $backing -RequireProtected
+    Assert-CopySecurity $state.Visible $mounted -RequireProtected
+    Assert-CopySecurity $state.Source $source
+    Assert-Content $Mount $name 'lower + upper'
+    Assert-Content $Lower $name 'lower'
+    Write-Host "PASS file data copy-up preserves owner, group and DACL / $Label / $Phase"
+}
+
 function Test-MountedAclEdit([string] $Mount, [string] $Upper, [string] $Lower,
                              [string] $Label, [string] $Phase, [hashtable] $Snapshots, [string] $Probe) {
     foreach ($name in @('acl-edit.txt', 'acl-edit-dir')) {

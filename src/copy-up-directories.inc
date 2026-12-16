@@ -43,7 +43,7 @@ static NTSTATUS CopyUpperDirectory(PCWSTR Lower, DWORD LowerAttr, PCWSTR Upper) 
 
   SECURITY_DESCRIPTOR Sd;
   PVOID Backing;
-  NTSTATUS R = GetCopySecurity(Lower, &Sd, &Backing);
+  NTSTATUS R = GetCopySecurity(Lower, INVALID_HANDLE_VALUE, &Sd, &Backing);
   if (!NT_SUCCESS(R)) {
     CloseHandle(Sh);
     return R;

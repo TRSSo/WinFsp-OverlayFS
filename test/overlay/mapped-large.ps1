@@ -179,7 +179,7 @@ function Test-MappedPublishWhileHeld($Root, $Lower, $Upper, $OverlayExe, $Probe,
 
 function Test-WritableMappingBoundary($Root, $Lower, $Upper, $OverlayExe, $Probe, $Backend) {
     $leaf = 'map-paging.bin'
-    foreach ($mode in @('held', 'prime')) {
+    foreach ($mode in @('held', 'prime', 'write-first')) {
         $label = "$Backend-$mode"
         $workingUpper = [IO.Directory]::CreateDirectory((Join-Path $Upper "map-write-$mode")).FullName
         $mount = Join-Path $Root "map-write-$Backend-view"
@@ -211,7 +211,11 @@ function Test-WritableMappingBoundary($Root, $Lower, $Upper, $OverlayExe, $Probe
             Stop-Filesystem $overlay
         }
         Wait-Path $file $null -Unmounted
-        Write-Host "PASS writable-map backing outcome verified after remount / $label"
+        if ($mode -eq 'write-first') {
+            Write-Host "PASS first writable mapping persists both writes after remount / $label"
+        } else {
+            Write-Host "PASS reproduced first-read-only mapping writeback denial; regular writes preserved / $label"
+        }
     }
 }
 

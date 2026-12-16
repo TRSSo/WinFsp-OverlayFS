@@ -226,7 +226,8 @@ static int CheckWritableProbeAfterRemount(PCWSTR Path, PCWSTR Hex) {
   return !Ok;
 }
 
-static int ProbeWritableMapping(PCWSTR Path, PCWSTR Lower, PCWSTR Backing, PCWSTR Label, BOOL Strict, BOOL Prime) {
+static int ProbeWritableMapping(PCWSTR Path, PCWSTR Lower, PCWSTR Backing, PCWSTR Label,
+                                BOOL Strict, BOOL Prime, BOOL WritableFirst) {
   HANDLE Writer = INVALID_HANDLE_VALUE, Old = NULL, Writable = NULL;
   PBYTE A = NULL, B = NULL;
   SIZE_T IndexA = 0, IndexB = 0;
@@ -239,10 +240,19 @@ static int ProbeWritableMapping(PCWSTR Path, PCWSTR Lower, PCWSTR Backing, PCWST
       goto Done;
     CloseHandle(H);
   }
-  Old = OpenProbeSection(Path);
+  if (WritableFirst) {
+    HANDLE First = CreateFileW(Path, GENERIC_READ | GENERIC_WRITE, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+    if (First == INVALID_HANDLE_VALUE)
+      goto Done;
+    Old = CreateFileMappingW(First, NULL, PAGE_READWRITE, 0, 0, NULL);
+    CloseHandle(First);
+  } else {
+    Old = OpenProbeSection(Path);
+  }
   A = Old ? LargeSparseMapView(Old, FILE_MAP_READ, MapOffsets[0], &IndexA) : NULL;
   if (!ReadProbePage(A, IndexA, &Warm) || Warm != 'L' ||
-      (Lower && !Prime && (GetFileAttributesW(Backing) != INVALID_FILE_ATTRIBUTES || !MissingPath(GetLastError()))))
+      (Lower && !Prime && !WritableFirst &&
+       (GetFileAttributesW(Backing) != INVALID_FILE_ATTRIBUTES || !MissingPath(GetLastError()))))
     goto Done;
   Step = 2;
   if (!WriteMapProbeBytes(Path, OPEN_EXISTING, 'P'))
@@ -287,9 +297,10 @@ Done:
          MountedError, BackingOk, LowerOk);
   if (!BackingOk || !LowerOk)
     return 5;
-  if (Strict || Prime)
+  if (Strict || WritableFirst)
     return !(Before == 'P' && !FlushViewError && !FlushFileError && MountedOk &&
              Upper[0] == 'P' && Upper[1] == 'M' && Mounted[0] == 'P' && Mounted[1] == 'M');
-  return !((Upper[0] == 'P' && (Upper[1] == 0 || Upper[1] == 'M')) ||
-           (Upper[0] == 'L' && Upper[1] == 'M'));
+  /* The first read-only section controls paging writeback even on a primed upper. */
+  return !(Before == (Prime ? 'P' : 'L') && FlushViewError == ERROR_ACCESS_DENIED &&
+           FlushFileError == ERROR_ACCESS_DENIED && Upper[0] == 'P' && Upper[1] == 0);
 }

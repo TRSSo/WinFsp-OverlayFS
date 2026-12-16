@@ -1505,7 +1505,7 @@ static BOOL SparseControlUnsupported(DWORD Error) {
   return Error == ERROR_INVALID_FUNCTION || Error == ERROR_NOT_SUPPORTED;
 }
 
-/* This runs only for an existing sparse unnamed stream. If either backing
+/* This runs only for an existing sparse data stream. If either backing
    filesystem lacks sparse support, preserve the data through the dense path. */
 static NTSTATUS CopySparseBytes(HANDLE Src, HANDLE Dst, PVOID Buffer) {
   LARGE_INTEGER Size;
@@ -1603,7 +1603,8 @@ static NTSTATUS CopyNamedStream(PCWSTR Src, PCWSTR Stage, PCWSTR Stream,
       if (Out == INVALID_HANDLE_VALUE)
         R = W32Err(GetLastError());
       else {
-        R = CopyStreamBytes(In, Out, Buffer);
+        R = Info.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE ?
+            CopySparseBytes(In, Out, Buffer) : CopyStreamBytes(In, Out, Buffer);
         CloseHandle(Out);
       }
     }

@@ -183,6 +183,9 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                     & $copyProbe '--sparse-copy-up' $mount $Lower $Upper $phase
                     if ($LASTEXITCODE -ne 0) { throw "NTFS sparse copy-up regression: $LASTEXITCODE" }
                     Write-Host "PASS sparse copy-up retains holes / $Label / $phase"
+                    & $copyProbe '--sparse-copy-up' $mount $Lower $Upper "ads-$phase"
+                    if ($LASTEXITCODE -ne 0) { throw "NTFS sparse named-stream copy-up regression: $LASTEXITCODE" }
+                    Write-Host "PASS sparse named stream retains holes without changing the main stream / $Label / $phase"
                     if ($phase -eq 'write') {
                         & $copyProbe $Lower $Upper 'copy-sparse-failure-retry'
                         if ($LASTEXITCODE -ne 0) { throw "Sparse copy-up fallback/retry regression: $LASTEXITCODE" }

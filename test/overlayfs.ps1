@@ -418,7 +418,7 @@ function Assert-CopySecurity($Expected, [string] $Path, [switch] $RequireProtect
 }
 
 function Test-MountedAclEdit([string] $Mount, [string] $Upper, [string] $Lower,
-                             [string] $Label, [string] $Phase, [hashtable] $Snapshots) {
+                             [string] $Label, [string] $Phase, [hashtable] $Snapshots, [string] $Probe) {
     foreach ($name in @('acl-edit.txt', 'acl-edit-dir')) {
         $mounted = Join-Path $Mount $name
         $backing = Join-Path $Upper $name
@@ -436,7 +436,10 @@ function Test-MountedAclEdit([string] $Mount, [string] $Upper, [string] $Lower,
             $acl.AddAccessRule($rule)
             $entry.Updated = ConvertTo-CopySecuritySnapshot $acl
             $Snapshots[$name] = $entry
-            Set-Acl -LiteralPath $mounted -AclObject $acl
+            # Set-Acl can also request SACL access; this probe changes only the DACL.
+            $sddl = $acl.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)
+            & $Probe '--set-dacl' $mounted $sddl
+            if ($LASTEXITCODE -ne 0) { throw "$Label could not update mounted DACL on $name" }
         }
         $entry = $Snapshots[$name]
         Assert-CopySecurity $entry.Updated $backing -RequireProtected

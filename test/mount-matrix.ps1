@@ -142,7 +142,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Write-Host "PASS DwarFS EA bytes preserved / $Label / $phase"
             }
             if ($phase -in @('write','remount')) {
-                Test-MountedAclEdit $mount $Upper $Lower $Label $phase $aclEdits
+                Test-MountedAclEdit $mount $Upper $Lower $Label $phase $aclEdits $copyProbe
                 foreach ($kind in @('file','directory')) {
                     $name = "ea-new-$kind"
                     $path = Join-Path $mount $name

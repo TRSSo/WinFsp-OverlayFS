@@ -12,9 +12,9 @@ static BOOL LargeSparseContents(HANDLE File, BYTE HighByte) {
          SparseProbeByte(File, LARGE_SPARSE_EOF - 1, FALSE, 0);
 }
 
-static BOOL LargeSparseLayout(HANDLE File) {
+static BOOL LargeSparseLayout(HANDLE File, BOOL ExpectHigh, LONGLONG End) {
   FILE_ALLOCATED_RANGE_BUFFER Query = {0}, Ranges[8];
-  Query.Length.QuadPart = LARGE_SPARSE_EOF;
+  Query.Length.QuadPart = End;
   DWORD Bytes = 0;
   if (!DeviceIoControl(File, FSCTL_QUERY_ALLOCATED_RANGES, &Query, sizeof Query,
                        Ranges, sizeof Ranges, &Bytes, NULL) ||
@@ -29,7 +29,7 @@ static BOOL LargeSparseLayout(HANDLE File) {
     Low |= Start <= LARGE_SPARSE_LOW && LARGE_SPARSE_LOW - Start < Length;
     High |= Start <= LARGE_SPARSE_HIGH && LARGE_SPARSE_HIGH - Start < Length;
   }
-  return Low && High && Allocated < (1LL << 20);
+  return Low && High == ExpectHigh && Allocated < (1LL << 20);
 }
 
 static BOOL LargeSparseEnd(HANDLE File, LONGLONG Expected) {
@@ -57,6 +57,31 @@ static BOOL LargeSparseAppend(PCWSTR Path, HANDLE View, HANDLE Copy) {
   BOOL Written = WriteFile(Append, &Value, 1, &Bytes, NULL) && Bytes == 1;
   CloseHandle(Append);
   return Written && LargeSparseAppended(View) && LargeSparseAppended(Copy);
+}
+
+static BOOL LargeSparseSetEnd(HANDLE File, LONGLONG Size) {
+  LARGE_INTEGER Position;
+  Position.QuadPart = Size;
+  return SetFilePointerEx(File, Position, NULL, FILE_BEGIN) && SetEndOfFile(File);
+}
+
+static BOOL LargeSparseRegrown(HANDLE File) {
+  return LargeSparseEnd(File, LARGE_SPARSE_EOF + 1) &&
+         SparseProbeByte(File, LARGE_SPARSE_LOW, FALSE, 'L') &&
+         SparseProbeByte(File, LARGE_SPARSE_HIGH, FALSE, 0) &&
+         SparseProbeByte(File, LARGE_SPARSE_EOF, FALSE, 0);
+}
+
+static BOOL LargeSparseShrinkRegrow(PCWSTR Path, HANDLE View, HANDLE Copy) {
+  const LONGLONG Short = (1LL << 32) - 1;
+  HANDLE File = CreateFileW(Path, GENERIC_WRITE, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  if (File == INVALID_HANDLE_VALUE)
+    return FALSE;
+  BOOL Ok = LargeSparseSetEnd(File, Short) && LargeSparseEnd(Copy, Short) &&
+            LargeSparseSetEnd(File, LARGE_SPARSE_EOF + 1) && FlushFileBuffers(File);
+  CloseHandle(File);
+  return Ok && LargeSparseRegrown(View) && LargeSparseRegrown(Copy) &&
+         LargeSparseLayout(Copy, FALSE, LARGE_SPARSE_EOF + 1);
 }
 
 static int TestLargeSparseOffset(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
@@ -89,7 +114,7 @@ static int TestLargeSparseOffset(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
       goto Exit;
   }
   Step = 3;
-  if (!LargeSparseContents(Source, 'H') || !LargeSparseLayout(Source))
+  if (!LargeSparseContents(Source, 'H') || !LargeSparseLayout(Source, TRUE, LARGE_SPARSE_EOF))
     goto Exit;
   View = CreateFileW(M, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
   Step = 4;
@@ -106,12 +131,15 @@ static int TestLargeSparseOffset(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
   Step = 6;
   Copy = CreateFileW(U, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
   if (Copy == INVALID_HANDLE_VALUE || !LargeSparseContents(Copy, 'W') ||
-      !LargeSparseLayout(Copy) || !LargeSparseContents(Source, 'H') ||
+      !LargeSparseLayout(Copy, TRUE, LARGE_SPARSE_EOF) || !LargeSparseContents(Source, 'H') ||
       (Named && !SparseProbePlainMain(UpperMain, FALSE)))
     goto Exit;
   Step = 7;
-  if (!Write && (!LargeSparseAppend(M, View, Copy) || !LargeSparseContents(Source, 'H') ||
-                  (Named && !SparseProbePlainMain(UpperMain, FALSE))))
+  if (!Write && (!LargeSparseAppend(M, View, Copy) || !LargeSparseContents(Source, 'H')))
+    goto Exit;
+  Step = 8;
+  if (!Write && (!LargeSparseShrinkRegrow(M, View, Copy) || !LargeSparseContents(Source, 'H') ||
+                 (Named && !SparseProbePlainMain(UpperMain, FALSE))))
     goto Exit;
   Step = 0;
 

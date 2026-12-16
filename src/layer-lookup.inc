@@ -163,11 +163,14 @@ static NTSTATUS QueryWhiteout(PCWSTR Rel, BOOLEAN *Hidden) {
 
 /* A directory recreated in upper keeps its entry's whiteout. Upper
    names still win, but no backing lower entry below it is visible. */
-static NTSTATUS QueryLowerHidden(PCWSTR Rel, BOOLEAN IncludeLeaf, BOOLEAN *Hidden) {
+/* Checked is the length of a prefix already found unmasked in this request.
+   Only callers walking successively longer components of the same name use it. */
+static NTSTATUS QueryLowerHiddenFrom(PCWSTR Rel, BOOLEAN IncludeLeaf,
+                                    SIZE_T Checked, BOOLEAN *Hidden) {
   *Hidden = FALSE;
   if (!*Rel || (Rel[0] == L'\\' && !Rel[1]))
     return STATUS_SUCCESS;
-  PCWSTR First = wcschr(Rel + 1, L'\\');
+  PCWSTR First = wcschr(Rel + Checked + 1, L'\\');
   if (First) {
     PWSTR Copy = StrDup(Rel);
     if (!Copy)
@@ -187,3 +190,6 @@ static NTSTATUS QueryLowerHidden(PCWSTR Rel, BOOLEAN IncludeLeaf, BOOLEAN *Hidde
   return IncludeLeaf ? QueryWhiteout(Rel, Hidden) : STATUS_SUCCESS;
 }
 
+static NTSTATUS QueryLowerHidden(PCWSTR Rel, BOOLEAN IncludeLeaf, BOOLEAN *Hidden) {
+  return QueryLowerHiddenFrom(Rel, IncludeLeaf, 0, Hidden);
+}

@@ -414,6 +414,62 @@ function Assert-CopySecurity($Expected, [string] $Path, [switch] $RequireProtect
     }
 }
 
+function Test-CopyChildSecurity([string] $Mount, [string] $Upper, [string] $Lower,
+                                [string] $Label, [string] $Phase) {
+    $name = 'dir-copy-published'
+    $mountedParent = Join-Path $Mount $name
+    $upperParent = Join-Path $Upper $name
+    foreach ($kind in @('file', 'directory')) {
+        $leaf = if ($kind -eq 'file') { 'new.txt' } else { 'acl-new-directory' }
+        $direct = Join-Path $upperParent "acl-direct-$kind"
+        $mounted = Join-Path $mountedParent $leaf
+        $backing = Join-Path $upperParent $leaf
+        if ($Phase -eq 'write') {
+            if ($kind -eq 'file') {
+                [IO.File]::WriteAllText($direct, 'native control')
+            } else {
+                $null = [IO.Directory]::CreateDirectory($direct)
+                $null = [IO.Directory]::CreateDirectory($mounted)
+            }
+        }
+        $expected = Get-CopySecuritySnapshot $direct
+        Assert-CopySecurity $expected $mounted
+        Assert-CopySecurity $expected $backing
+
+        if ($Label -eq 'ntfs-ntfs') {
+            $lowerControl = Join-Path (Join-Path $Lower $name) "acl-lower-control-$kind"
+            # Native NTFS can materialize CREATOR OWNER differently under the
+            # protected copied parent. Compare the whole descriptor to the
+            # upper native child above, and the actual deny ACE to both.
+            $sidType = [Security.Principal.SecurityIdentifier]
+            $denyCount = {
+                param([string] $Path)
+                $acl = Get-Acl -LiteralPath $Path
+                @($acl.GetAccessRules(($kind -eq 'directory'), $true, $sidType) | Where-Object {
+                    $_.IdentityReference.Value -eq 'S-1-5-32-546' -and
+                    $_.AccessControlType -eq 'Deny' -and
+                    ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::CreateFiles)
+                }).Count
+            }
+            $nativeDenyCount = & $denyCount $lowerControl
+            if ($nativeDenyCount -ne 1) {
+                throw "NTFS fixture did not produce the intended $kind deny"
+            }
+            foreach ($entry in @($direct, $backing, $mounted)) {
+                if ((& $denyCount $entry) -ne $nativeDenyCount) {
+                    throw "Guests write-deny rule differs from native NTFS on $entry"
+                }
+            }
+        }
+
+        $lowerChild = Join-Path (Join-Path $Lower $name) $leaf
+        if ([IO.File]::Exists($lowerChild) -or [IO.Directory]::Exists($lowerChild)) {
+            throw 'Creating a child in the merged directory changed the lower layer'
+        }
+    }
+    Write-Host "PASS copied directory children inherit native backing security / $Label / $Phase"
+}
+
 function Test-PausedDirectoryCopy([string] $Mount, [string] $Upper, [string] $Lower,
                                   [string] $Probe, [string] $Label, [switch] $Abort) {
     $name = if ($Abort) { 'dir-copy-abort' } else { 'dir-copy-published' }

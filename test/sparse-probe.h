@@ -78,22 +78,24 @@ static BOOL SparseProbePlainMain(PCWSTR Path, BOOL Seed) {
 }
 
 static int TestSparseCopyOne(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
-                             BOOL Write, BOOL Dense, BOOL HasExtents, BOOL Named) {
-  PCWSTR Leaf = Named ? L"\\sparse-copy-ads.bin" :
+                             BOOL Write, BOOL Dense, BOOL HasExtents, BOOL Named, BOOL Directory) {
+  PCWSTR Leaf = Directory ? L"\\sparse-copy-dir" : Named ? L"\\sparse-copy-ads.bin" :
       HasExtents ? L"\\sparse-copy-ranges.bin" : L"\\sparse-copy-empty.bin";
-  PWSTR LowerEntry = StrCat2(Lower, Leaf), UpperEntry = StrCat2(Upper, Leaf);
+  PCWSTR UpperLeaf = Directory && !Write ? L"\\sparse-copy-dir-moved" : Leaf;
+  DWORD Flags = Directory ? FILE_FLAG_BACKUP_SEMANTICS : 0;
+  PWSTR LowerEntry = StrCat2(Lower, Leaf), UpperEntry = StrCat2(Upper, UpperLeaf);
   PWSTR L = StrCat3(Lower, Leaf, Named ? L":payload" : L"");
-  PWSTR U = StrCat3(Upper, Leaf, Named ? L":payload" : L"");
-  PWSTR M = StrCat3(Mounted, Leaf, Named ? L":payload" : L"");
+  PWSTR U = StrCat3(Upper, UpperLeaf, Named ? L":payload" : L"");
+  PWSTR M = StrCat3(Mounted, UpperLeaf, Named ? L":payload" : L"");
   HANDLE Source = INVALID_HANDLE_VALUE, Writer = INVALID_HANDLE_VALUE, Copy = INVALID_HANDLE_VALUE;
   FILE_END_OF_FILE_INFO End = {0};
   BY_HANDLE_FILE_INFORMATION Attributes;
   int Step = 1;
   if (!L || !U || !M || !LowerEntry || !UpperEntry ||
-      (Named && Write && !SparseProbePlainMain(LowerEntry, TRUE)))
+      (Named && !Directory && Write && !SparseProbePlainMain(LowerEntry, TRUE)))
     goto Done;
   Source = CreateFileW(L, Write && !Dense ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ,
-                       OVL_SHARE, NULL, Write && !Dense ? CREATE_NEW : OPEN_EXISTING, 0, NULL);
+                       OVL_SHARE, NULL, Write && !Dense ? CREATE_NEW : OPEN_EXISTING, Flags, NULL);
   if (Source == INVALID_HANDLE_VALUE)
     goto Done;
   if (Write && !Dense) {
@@ -106,7 +108,7 @@ static int TestSparseCopyOne(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
       if (!SparseProbeByte(Source, (I + 1LL) * SPARSE_TEST_STEP, TRUE, (BYTE)(I + 1)))
         goto Done;
     CloseHandle(Source);
-    Source = CreateFileW(L, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+    Source = CreateFileW(L, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, Flags, NULL);
   }
 
   if (Source == INVALID_HANDLE_VALUE)
@@ -119,7 +121,7 @@ static int TestSparseCopyOne(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
   }
   Step = 2;
   Writer = CreateFileW(M, Write ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ,
-                       OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+                       OVL_SHARE, NULL, OPEN_EXISTING, Flags, NULL);
   if (Writer == INVALID_HANDLE_VALUE || !SparseProbeContents(Writer, HasExtents, !Write && HasExtents) ||
       (Write && HasExtents && !SparseProbeByte(Writer, SPARSE_TEST_STEP, TRUE, 0xA5)))
     goto Done;
@@ -127,9 +129,9 @@ static int TestSparseCopyOne(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
   Writer = INVALID_HANDLE_VALUE;
 
   Step = 3;
-  Copy = CreateFileW(U, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  Copy = CreateFileW(U, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, Flags, NULL);
   if (Copy == INVALID_HANDLE_VALUE ||
-      (Named && (!SparseProbePlainMain(LowerEntry, FALSE) || !SparseProbePlainMain(UpperEntry, FALSE))) ||
+      (Named && !Directory && (!SparseProbePlainMain(LowerEntry, FALSE) || !SparseProbePlainMain(UpperEntry, FALSE))) ||
       !SparseProbeContents(Copy, HasExtents, HasExtents) ||
       !SparseProbeContents(Source, HasExtents, FALSE) ||
       !GetFileInformationByHandle(Copy, &Attributes))
@@ -163,11 +165,13 @@ Done:
 
 static int TestSparseCopyUp(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper, PCWSTR Phase) {
   BOOL Dense = !wcscmp(Phase, L"dense-write");
-  BOOL Write = Dense || !wcscmp(Phase, L"write") || !wcscmp(Phase, L"ads-write");
-  if (!wcsncmp(Phase, L"ads-", 4))
-    return TestSparseCopyOne(Mounted, Lower, Upper, Write, FALSE, TRUE, TRUE);
-  int Result = TestSparseCopyOne(Mounted, Lower, Upper, Write, Dense, TRUE, FALSE);
-  return Result ? Result : TestSparseCopyOne(Mounted, Lower, Upper, Write, Dense, FALSE, FALSE);
+  BOOL Directory = !wcsncmp(Phase, L"dir-", 4);
+  BOOL Write = Dense || !wcscmp(Phase, L"write") || !wcscmp(Phase, L"ads-write") ||
+      !wcscmp(Phase, L"dir-write");
+  if (Directory || !wcsncmp(Phase, L"ads-", 4))
+    return TestSparseCopyOne(Mounted, Lower, Upper, Write, FALSE, TRUE, TRUE, Directory);
+  int Result = TestSparseCopyOne(Mounted, Lower, Upper, Write, Dense, TRUE, FALSE, FALSE);
+  return Result ? Result : TestSparseCopyOne(Mounted, Lower, Upper, Write, Dense, FALSE, FALSE, FALSE);
 }
 
 static BOOL SparseStageHasNoFile(void) {

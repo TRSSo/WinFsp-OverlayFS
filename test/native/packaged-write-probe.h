@@ -102,5 +102,8 @@ static int TestLockedSave(PCWSTR Temp, PCWSTR Target, PCWSTR Backup, BOOL Expect
       MoveFileExW(Temp, Target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
   DWORD Error = Ok ? ERROR_SUCCESS : GetLastError();
   printf("Config publication via %s: Win32 %lu\n", Backup ? "ReplaceFileW" : "MoveFileExW", Error);
-  return ExpectSharingViolation ? Error != ERROR_SHARING_VIOLATION : !Ok;
+  /* MoveFileExW can translate a busy destination into ACCESS_DENIED (including on NTFS).
+   * The caller verifies no publication before retrying without the conflicting handle. */
+  return ExpectSharingViolation ?
+      (Error != ERROR_SHARING_VIOLATION && Error != ERROR_ACCESS_DENIED) : !Ok;
 }

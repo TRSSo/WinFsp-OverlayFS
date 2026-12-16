@@ -251,6 +251,82 @@ static int TestCompressedUpperSetup(PCWSTR Path) {
   return Ok ? 0 : 3;
 }
 
+/* Shrinking then growing EOF must not bring back the truncated data or ranges. */
+static int TestSparseResizeOne(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper, PCWSTR Leaf) {
+  const int Kept = SPARSE_TEST_EXTENTS / 2;
+  PWSTR M = StrCat2(Mounted, Leaf), L = StrCat2(Lower, Leaf), U = StrCat2(Upper, Leaf);
+  HANDLE Writer = INVALID_HANDLE_VALUE, Source = INVALID_HANDLE_VALUE, Backing = INVALID_HANDLE_VALUE;
+  LARGE_INTEGER Size;
+  FILE_END_OF_FILE_INFO Eof = {0};
+  int Step = 1;
+  if (!M || !L || !U)
+    goto Done;
+  Writer = CreateFileW(M, GENERIC_READ | GENERIC_WRITE, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  if (Writer == INVALID_HANDLE_VALUE || !SparseProbeContents(Writer, TRUE, TRUE))
+    goto Done;
+
+  Step = 2;
+  Eof.EndOfFile.QuadPart = Kept * (LONGLONG)SPARSE_TEST_STEP + SPARSE_TEST_STEP / 2;
+  if (!SetFileInformationByHandle(Writer, FileEndOfFileInfo, &Eof, sizeof Eof) ||
+      !GetFileSizeEx(Writer, &Size) || Size.QuadPart != Eof.EndOfFile.QuadPart)
+    goto Done;
+  Eof.EndOfFile.QuadPart = SPARSE_TEST_SIZE;
+  if (!SetFileInformationByHandle(Writer, FileEndOfFileInfo, &Eof, sizeof Eof) ||
+      !GetFileSizeEx(Writer, &Size) || Size.QuadPart != SPARSE_TEST_SIZE)
+    goto Done;
+  for (int I = 0; I < SPARSE_TEST_EXTENTS; ++I) {
+    BYTE Value = I == 0 ? 0xA5 : I < Kept ? (BYTE)(I + 1) : 0;
+    if (!SparseProbeByte(Writer, (I + 1LL) * SPARSE_TEST_STEP, FALSE, Value))
+      goto Done;
+  }
+  if (!SparseProbeByte(Writer, SPARSE_TEST_SIZE - 1, FALSE, 0))
+    goto Done;
+  CloseHandle(Writer);
+  Writer = INVALID_HANDLE_VALUE;
+
+  Step = 3;
+  Backing = CreateFileW(U, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  Source = CreateFileW(L, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  if (Backing == INVALID_HANDLE_VALUE || Source == INVALID_HANDLE_VALUE ||
+      !SparseProbeContents(Source, TRUE, FALSE))
+    goto Done;
+
+  FILE_ALLOCATED_RANGE_BUFFER Query = {0}, Ranges[64];
+  DWORD Bytes;
+  Query.Length.QuadPart = SPARSE_TEST_SIZE;
+  if (!GetFileSizeEx(Backing, &Size) || Size.QuadPart != SPARSE_TEST_SIZE ||
+      !DeviceIoControl(Backing, FSCTL_QUERY_ALLOCATED_RANGES, &Query, sizeof Query,
+                       Ranges, sizeof Ranges, &Bytes, NULL) ||
+      Bytes != Kept * sizeof Ranges[0])
+    goto Done;
+  for (int I = 0; I < Kept; ++I) {
+    LONGLONG Offset = (I + 1LL) * SPARSE_TEST_STEP;
+    if (Ranges[I].FileOffset.QuadPart != Offset ||
+        Ranges[I].Length.QuadPart <= 0 || Ranges[I].Length.QuadPart > SPARSE_TEST_STEP / 2 ||
+        !SparseProbeByte(Backing, Offset, FALSE, I == 0 ? 0xA5 : (BYTE)(I + 1)))
+      goto Done;
+  }
+  printf("Sparse resize %ls: retained %d/%d ranges, EOF=%lld\n", Leaf, Kept,
+         SPARSE_TEST_EXTENTS, Size.QuadPart);
+  Step = 0;
+
+Done:
+  if (Step)
+    fprintf(stderr, "Sparse resize %ls: step=%d Win32=%lu\n", Leaf, Step, GetLastError());
+  if (Backing != INVALID_HANDLE_VALUE) CloseHandle(Backing);
+  if (Source != INVALID_HANDLE_VALUE) CloseHandle(Source);
+  if (Writer != INVALID_HANDLE_VALUE) CloseHandle(Writer);
+  free(U);
+  free(L);
+  free(M);
+  return Step;
+}
+
+static int TestSparseResize(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper) {
+  int Result = TestSparseResizeOne(Mounted, Lower, Upper, L"\\sparse-copy-ranges.bin");
+  return Result ? Result : TestSparseResizeOne(Mounted, Lower, Upper, L"\\sparse-copy-ads.bin:payload");
+}
+
 static BOOL SparseStageHasNoFile(void) {
   PWSTR Pattern = StrCat2(g_UpperRoot, L"\\" COPY_STAGE_DIR L"\\*.tmp");
   if (!Pattern)

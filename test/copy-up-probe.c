@@ -2400,7 +2400,7 @@ static int GetMountedDacl(PCWSTR Path) {
   return Ok ? 0 : 224;
 }
 
-static int SetMountedDacl(PCWSTR Path, PCWSTR Sddl, BOOL ReadOnly) {
+static int SetMountedDacl(PCWSTR Path, PCWSTR Sddl, BOOL ReadOnly, BOOL LowerLink) {
   PSECURITY_DESCRIPTOR Sd;
   if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(Sddl, SDDL_REVISION_1, &Sd, NULL)) {
     fprintf(stderr, "Could not parse test DACL: %lu\n", GetLastError());
@@ -2409,15 +2409,18 @@ static int SetMountedDacl(PCWSTR Path, PCWSTR Sddl, BOOL ReadOnly) {
   HANDLE H = CreateFileW(Path, ReadOnly ? READ_CONTROL : WRITE_DAC, OVL_SHARE, NULL, OPEN_EXISTING,
                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
   if (H == INVALID_HANDLE_VALUE) {
-    fprintf(stderr, "Could not open test path for DACL probe: %lu\n", GetLastError());
+    DWORD Error = GetLastError();
     LocalFree(Sd);
+    if (LowerLink && Error == ERROR_ACCESS_DENIED)
+      return 0;
+    fprintf(stderr, "Could not open test path for DACL probe: %lu\n", Error);
     return 221;
   }
   BOOL Ok = SetKernelObjectSecurity(H, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, Sd);
   DWORD Error = Ok ? ERROR_SUCCESS : GetLastError();
   CloseHandle(H);
   LocalFree(Sd);
-  if (ReadOnly ? Error == ERROR_ACCESS_DENIED : Ok)
+  if (LowerLink ? Error == ERROR_NOT_SUPPORTED : (ReadOnly ? Error == ERROR_ACCESS_DENIED : Ok))
     return 0;
   fprintf(stderr, "Unexpected DACL update result (read only=%d): %lu\n", ReadOnly, Error);
   return 222;
@@ -2427,9 +2430,11 @@ int wmain(int argc, wchar_t **argv) {
   if (argc == 3 && !wcscmp(argv[1], L"--get-dacl"))
     return GetMountedDacl(argv[2]);
   if (argc == 4 && !wcscmp(argv[1], L"--set-dacl"))
-    return SetMountedDacl(argv[2], argv[3], FALSE);
+    return SetMountedDacl(argv[2], argv[3], FALSE, FALSE);
   if (argc == 4 && !wcscmp(argv[1], L"--set-dacl-readonly"))
-    return SetMountedDacl(argv[2], argv[3], TRUE);
+    return SetMountedDacl(argv[2], argv[3], TRUE, FALSE);
+  if (argc == 4 && !wcscmp(argv[1], L"--deny-lower-link-dacl"))
+    return SetMountedDacl(argv[2], argv[3], FALSE, TRUE);
   if (argc == 3 && !wcscmp(argv[1], L"--clean-copy-stages")) {
     g_UpperRoot = NormalizeRootDir(argv[2]);
     if (!g_UpperRoot)

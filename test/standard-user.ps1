@@ -52,13 +52,20 @@ function Test-PackagedAppAsStandardUser($Root, $Seed, $Image, $OverlayExe, $Dwar
         $stdout = $worker.StandardOutput.ReadToEndAsync()
         $stderr = $worker.StandardError.ReadToEndAsync()
         if (!$worker.WaitForExit(180000)) { throw 'Timed out waiting for the standard-user filesystem smoke test' }
-        Write-Host ($stdout.GetAwaiter().GetResult())
-        Write-Host ($stderr.GetAwaiter().GetResult())
+        # A child launched by a filesystem can inherit a standard-stream pipe.
+        # Do not wait indefinitely for EOF after the actual smoke worker exits.
+        foreach ($task in @($stdout, $stderr)) {
+            if ($task.Wait(3000)) { Write-Host $task.GetAwaiter().GetResult() }
+            else { Write-Host 'Standard-user output pipe did not close; using the worker result file' }
+        }
         $resultPath = Join-Path $work 'results.json'
         $rows = @()
         if (Test-Path -LiteralPath $resultPath) {
             $rows = @(Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json)
-            if ($CiSummary) { foreach ($row in $rows) { $CiSummary.Matrix.Add($row) } }
+            foreach ($row in $rows) {
+                Write-Host "$($row.Status) $($row.Backend) / $($row.Phase): $($row.Errors -join '; ')"
+                if ($CiSummary) { $CiSummary.Matrix.Add($row) }
+            }
         }
         if ($worker.ExitCode -ne 0) { throw "The standard-user filesystem smoke test failed (exit $($worker.ExitCode))" }
         if ($rows.Count -ne 8) { throw 'The standard-user worker did not report all eight cases' }

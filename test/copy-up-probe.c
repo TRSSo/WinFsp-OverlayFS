@@ -1597,6 +1597,34 @@ static int NativeEaProbe(PCWSTR Mode, PCWSTR Path) {
   return Good ? 0 : 152;
 }
 
+static int TestNativeLinkEa(PCWSTR Path) {
+  BYTE Entry[] = {0,0,0,0, 0,3,1,0, 'E','A','1',0, 42};
+  HANDLE H = CreateFileW(Path, FILE_READ_ATTRIBUTES | FILE_READ_EA | FILE_WRITE_EA,
+                          OVL_SHARE, NULL, OPEN_EXISTING,
+                          FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (H == INVALID_HANDLE_VALUE) {
+    fprintf(stderr, "Cannot open NTFS link itself for EA: %lu\n", GetLastError());
+    return 225;
+  }
+  FILE_ATTRIBUTE_TAG_INFO Tag;
+  IO_STATUS_BLOCK Io = {0};
+  BYTE Buffer[256] = {0};
+  NTSTATUS Set = g_SetEa(H, &Io, Entry, sizeof Entry);
+  Io.Information = 0;
+  NTSTATUS Query = g_QueryEa(H, &Io, Buffer, sizeof Buffer, FALSE, NULL, 0, NULL, TRUE);
+  BOOL Good = NT_SUCCESS(Set) && NT_SUCCESS(Query) && Io.Information >= sizeof Entry &&
+      !memcmp(Entry, Buffer, sizeof Entry) &&
+      GetFileInformationByHandleEx(H, FileAttributeTagInfo, &Tag, sizeof Tag) &&
+      Tag.ReparseTag == IO_REPARSE_TAG_SYMLINK;
+  printf("Native NTFS link EA: set=%08lX query=%08lX bytes=%llu\n",
+         (ULONG)Set, (ULONG)Query, (unsigned long long)Io.Information);
+  /* Leave the link fixture unchanged for the independent DACL move check. */
+  Entry[6] = 0;
+  Set = g_SetEa(H, &Io, Entry, sizeof Entry - 1);
+  CloseHandle(H);
+  return Good && NT_SUCCESS(Set) ? 0 : 226;
+}
+
 /* The DwarFS fixture has one or more real entries. Match the full list
    length and bytes, using zeroed buffers for backing alignment padding. */
 static int MatchBackingEas(PCWSTR Source, PCWSTR Copy) {
@@ -2473,6 +2501,8 @@ int wmain(int argc, wchar_t **argv) {
     return TestMountedEaOverwrite(argv[2]);
   if (argc == 4 && !wcscmp(argv[1], L"--create-with-ea"))
     return TestEaCreate(argv[3], !wcscmp(argv[2], L"directory"));
+  if (argc == 3 && !wcscmp(argv[1], L"--ntfs-link-ea"))
+    return LoadEaFunctions() ? TestNativeLinkEa(argv[2]) : 150;
   if (argc == 4 && !wcscmp(argv[1], L"--native-ea"))
     return LoadEaFunctions() ? NativeEaProbe(argv[2], argv[3]) : 150;
   if (argc == 4 && !wcscmp(argv[1], L"--match-eas"))

@@ -406,7 +406,8 @@ static NTSTATUS ReadSecurity(HANDLE H, PSECURITY_DESCRIPTOR Sd, SIZE_T *Size) {
 }
 
 static NTSTATUS ReadPathSecurity(PCWSTR Path, PSECURITY_DESCRIPTOR Sd, SIZE_T *Size) {
-  HANDLE H = OpenUnderlying(Path, TRUE, READ_CONTROL, 0);
+  /* Read the final object itself. OpenUnderlying still follows backing roots. */
+  HANDLE H = OpenUnderlying(Path, TRUE, READ_CONTROL, FILE_OPEN_REPARSE_POINT);
   if (H == INVALID_HANDLE_VALUE)
     return W32Err(GetLastError());
   NTSTATUS R = ReadSecurity(H, Sd, Size);

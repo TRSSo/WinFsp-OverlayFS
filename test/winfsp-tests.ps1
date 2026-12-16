@@ -82,51 +82,88 @@ $failures = @()
 $expectedWarnings = @($cases | Where-Object { $known.ContainsKey($_) })
 $normal = @($cases | Where-Object { !$known.ContainsKey($_) })
 
-# Do not reuse the directory group's work files on the drive remount.
-$batchDir = Join-Path $Mount "winfsp-tests-$Mode"
-[IO.Directory]::CreateDirectory($batchDir) | Out-Null
-$batchArgs = $testFlags + @($normal | ForEach-Object { "+$_" })
-$stdout = Join-Path $WorkDir 'batch.stdout.log'
-$stderr = Join-Path $WorkDir 'batch.stderr.log'
-$test = Start-Process -FilePath $testExe -WorkingDirectory $batchDir -ArgumentList $batchArgs -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
-$output = (Get-Content -LiteralPath $stdout, $stderr -Raw) -join [Environment]::NewLine
-Write-Host $output
-$passed = @([regex]::Matches($output, '(?m)^\s*(\w+_test)\.{2,}\s+OK\b') | ForEach-Object { $_.Groups[1].Value })
-if ($test.ExitCode -ne 0 -or (Compare-Object $normal $passed)) {
-  $failures += "regular suite ($($test.ExitCode); $($passed.Count)/$($normal.Count) passed)"
+function Start-WinFspCaseSet([string] $Id, [string[]] $Names) {
+  $testDir = Join-Path $Mount "winfsp-$Mode-$Id"
+  $null = [IO.Directory]::CreateDirectory($testDir)
+  $outputFile = Join-Path $WorkDir "$Id.stdout.log"
+  $errorFile = Join-Path $WorkDir "$Id.stderr.log"
+  $start = @{
+    FilePath = $TestExe
+    WorkingDirectory = $testDir
+    ArgumentList = $testFlags + @($Names | ForEach-Object { "+$_" })
+    RedirectStandardOutput = $outputFile
+    RedirectStandardError = $errorFile
+    PassThru = $true
+  }
+  $child = Start-Process @start
+  [pscustomobject]@{ Id = $Id; Names = $Names; Child = $child; Out = $outputFile; Err = $errorFile }
 }
 
-foreach ($name in $expectedWarnings) {
-  $testDir = Join-Path $mount $name
-  [IO.Directory]::CreateDirectory($testDir) | Out-Null
-  $stdout = Join-Path $WorkDir "$name.stdout.log"
-  $stderr = Join-Path $WorkDir "$name.stderr.log"
-  $test = Start-Process -FilePath $testExe -WorkingDirectory $testDir -ArgumentList ($testFlags + "+$name") -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
-  $output = (Get-Content -LiteralPath $stdout, $stderr -Raw) -join [Environment]::NewLine
+function Read-WinFspCaseSet($Run) {
+  if (!$Run.Child.WaitForExit(90000)) { throw "WinFsp $($Run.Id) timed out" }
+  $output = (Get-Content -LiteralPath $Run.Out, $Run.Err -Raw) -join [Environment]::NewLine
   Write-Host $output
-  if ($test.ExitCode -eq 0 -and $output -match "(?m)^\s*$name\.{2,}\s+OK\b") {
-    continue
-  }
-  $assertion = if ($name -eq 'wsl_stat_test') {
-    'STATUS_INVALID_INFO_CLASS == Result \|\| STATUS_NOT_IMPLEMENTED == Result'
-  } else { '.+' }
-  # WSL uses NtQueryInformationFile; the printed last-error pair is not its NTSTATUS return value.
-  $errorPair = if ($name -eq 'wsl_stat_test') { '[0-9a-fA-F]+:\d+' } else { 'c0000022:5' }
-  $expected = '(?m)^\s*ASSERT\(' + $assertion + '\) failed at ' +
-              [regex]::Escape($known[$name]) + ' \(err=' + $errorPair + '\)\r?$'
-  if ($test.ExitCode -eq -1073740791 -and $output -match "(?m)^\s*$name\.{2,}\s+KO\b" -and
-      $output -match $expected) {
-    $control = if ($name -eq 'delete_access_test') {
-      'WinFsp passthrough without backup/restore privileges'
-    } elseif ($name -eq 'stream_rename_flipflop_test') {
-      'OverlayFS mapped ADS directory rename'
-    } elseif ($name -eq 'wsl_stat_test') {
-      'WinFsp passthrough without WslFeatures'
-    } else { 'WinFsp passthrough' }
-    Write-Host "::warning::Known ${control} assertion: $name at $($known[$name])"
-    continue
-  }
-  $failures += "$name ($($test.ExitCode))"
+  $output
 }
+
+# Separate working directories let the regular directory cases run in parallel.
+# Known assertions still get their own processes and exact signature checks.
+$watch = [Diagnostics.Stopwatch]::StartNew()
+$shardCount = if ($Mode -eq 'Directory') { 3 } else { 1 }
+$runs = [Collections.Generic.List[object]]::new()
+try {
+  for ($shard = 0; $shard -lt $shardCount; $shard++) {
+    $names = @(for ($i = $shard; $i -lt $normal.Count; $i += $shardCount) { $normal[$i] })
+    if ($names.Count) { $runs.Add((Start-WinFspCaseSet "batch-$shard" $names)) }
+  }
+
+  foreach ($name in $expectedWarnings) {
+    $run = Start-WinFspCaseSet $name @($name)
+    $runs.Add($run)
+    $output = Read-WinFspCaseSet $run
+    $test = $run.Child
+    if ($test.ExitCode -eq 0 -and $output -match "(?m)^\s*$name\.{2,}\s+OK\b") { continue }
+    $assertion = if ($name -eq 'wsl_stat_test') {
+      'STATUS_INVALID_INFO_CLASS == Result \|\| STATUS_NOT_IMPLEMENTED == Result'
+    } else { '.+' }
+    # WSL uses NtQueryInformationFile; the printed last-error pair is not its NTSTATUS return value.
+    $errorPair = if ($name -eq 'wsl_stat_test') { '[0-9a-fA-F]+:\d+' } else { 'c0000022:5' }
+    $expected = '(?m)^\s*ASSERT\(' + $assertion + '\) failed at ' +
+                [regex]::Escape($known[$name]) + ' \(err=' + $errorPair + '\)\r?$'
+    if ($test.ExitCode -eq -1073740791 -and $output -match "(?m)^\s*$name\.{2,}\s+KO\b" -and
+        $output -match $expected) {
+      $control = if ($name -eq 'delete_access_test') {
+        'WinFsp passthrough without backup/restore privileges'
+      } elseif ($name -eq 'stream_rename_flipflop_test') {
+        'OverlayFS mapped ADS directory rename'
+      } elseif ($name -eq 'wsl_stat_test') {
+        'WinFsp passthrough without WslFeatures'
+      } else { 'WinFsp passthrough' }
+      Write-Host "::warning::Known ${control} assertion: $name at $($known[$name])"
+      continue
+    }
+    $failures += "$name ($($test.ExitCode))"
+  }
+
+  foreach ($run in $runs | Where-Object { $_.Id -like 'batch-*' }) {
+    $output = Read-WinFspCaseSet $run
+    $passed = @([regex]::Matches($output, '(?m)^\s*(\w+_test)\.{2,}\s+OK\b') |
+      ForEach-Object { $_.Groups[1].Value })
+    if ($run.Child.ExitCode -ne 0 -or $passed.Count -ne $run.Names.Count -or
+        (Compare-Object $run.Names $passed)) {
+      $failures += "$($run.Id) ($($run.Child.ExitCode)); $($passed.Count)/$($run.Names.Count) passed"
+    }
+  }
+} finally {
+  foreach ($run in $runs) {
+    if (!$run.Child.HasExited) {
+      $run.Child.Kill($true)
+      $run.Child.WaitForExit()
+    }
+    $run.Child.Dispose()
+  }
+}
+Write-Host ('WinFsp {0} suite elapsed: {1:F2}s ({2} regular batches, {3} separate warning cases)' -f
+            $Mode, $watch.Elapsed.TotalSeconds, $shardCount, $expectedWarnings.Count)
 
 if ($failures.Count) { throw "WinFsp external tests failed: $($failures -join ', ')" }

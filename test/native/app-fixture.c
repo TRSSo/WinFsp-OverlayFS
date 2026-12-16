@@ -19,9 +19,9 @@ static BOOL ReadExpected(PCWSTR Path, const char *Expected) {
     return Ok;
 }
 
-static BOOL ReplaceConfig(PCWSTR Path, const char *Value) {
+static BOOL WriteConfig(PCWSTR Path, const char *Value, DWORD Disposition) {
     HANDLE File = CreateFileW(Path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                              NULL, TRUNCATE_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                              NULL, Disposition, FILE_ATTRIBUTE_NORMAL, NULL);
     if (File == INVALID_HANDLE_VALUE)
         return FALSE;
     DWORD Length = (DWORD)strlen(Value), Count;
@@ -31,9 +31,39 @@ static BOOL ReplaceConfig(PCWSTR Path, const char *Value) {
     return Ok;
 }
 
+static BOOL ConfigPathMissing(PCWSTR Path) {
+    if (GetFileAttributesW(Path) != INVALID_FILE_ATTRIBUTES)
+        return FALSE;
+    DWORD Error = GetLastError();
+    return Error == ERROR_FILE_NOT_FOUND || Error == ERROR_PATH_NOT_FOUND;
+}
+
+static BOOL SaveConfigByRename(PCWSTR Path, PCWSTR Temp, const char *Value) {
+    if (!WriteConfig(Temp, Value, CREATE_NEW))
+        return FALSE;
+    if (MoveFileExW(Temp, Path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        return TRUE;
+    DWORD Error = GetLastError();
+    DeleteFileW(Temp);
+    SetLastError(Error);
+    return FALSE;
+}
+
+static BOOL SaveConfigWithBackup(PCWSTR Path, PCWSTR Temp, PCWSTR Backup, const char *Value) {
+    if (!WriteConfig(Temp, Value, CREATE_NEW))
+        return FALSE;
+    if (ReplaceFileW(Path, Temp, Backup, 0, NULL, NULL))
+        return TRUE;
+    DWORD Error = GetLastError();
+    DeleteFileW(Temp);
+    SetLastError(Error);
+    return FALSE;
+}
+
 int main(int argc, char **argv) {
     WCHAR Directory[MAX_PATH], DllPath[MAX_PATH], Loaded[MAX_PATH];
-    WCHAR Resource[MAX_PATH], Config[MAX_PATH];
+    WCHAR Resource[MAX_PATH], Config[MAX_PATH], Atomic[MAX_PATH], Temp[MAX_PATH];
+    WCHAR Replace[MAX_PATH], ReplaceTemp[MAX_PATH], Backup[MAX_PATH];
     DWORD Length = GetModuleFileNameW(NULL, Directory, ARRAYSIZE(Directory));
     if (argc != 3 || !Length || Length >= ARRAYSIZE(Directory))
         return 1;
@@ -43,7 +73,12 @@ int main(int argc, char **argv) {
     *Slash = 0;
     if (swprintf_s(DllPath, ARRAYSIZE(DllPath), L"%ls\\ovl-fixture-sidecar.dll", Directory) < 0 ||
         swprintf_s(Resource, ARRAYSIZE(Resource), L"%ls\\assets\\message.txt", Directory) < 0 ||
-        swprintf_s(Config, ARRAYSIZE(Config), L"%ls\\settings.ini", Directory) < 0)
+        swprintf_s(Config, ARRAYSIZE(Config), L"%ls\\settings.ini", Directory) < 0 ||
+        swprintf_s(Atomic, ARRAYSIZE(Atomic), L"%ls\\settings-atomic.ini", Directory) < 0 ||
+        swprintf_s(Temp, ARRAYSIZE(Temp), L"%ls\\settings-atomic.tmp", Directory) < 0 ||
+        swprintf_s(Replace, ARRAYSIZE(Replace), L"%ls\\settings-replaced.ini", Directory) < 0 ||
+        swprintf_s(ReplaceTemp, ARRAYSIZE(ReplaceTemp), L"%ls\\settings-replaced.tmp", Directory) < 0 ||
+        swprintf_s(Backup, ARRAYSIZE(Backup), L"%ls\\settings-replaced.bak", Directory) < 0)
         return 3;
 
     /* Import through the real PE loader, and prove where it found the DLL. */
@@ -56,8 +91,28 @@ int main(int argc, char **argv) {
         return 5;
     if (!ReadExpected(Config, argv[1]))
         return 6;
-    if (strcmp(argv[2], "-") && (!ReplaceConfig(Config, argv[2]) || !ReadExpected(Config, argv[2])))
+    if (strcmp(argv[2], "-") && (!WriteConfig(Config, argv[2], TRUNCATE_EXISTING) || !ReadExpected(Config, argv[2])))
         return 7;
+    if (!ReadExpected(Atomic, argv[1]) || !ConfigPathMissing(Temp))
+        return 8;
+    if (strcmp(argv[2], "-") &&
+        (!SaveConfigByRename(Atomic, Temp, argv[2]) || !ReadExpected(Atomic, argv[2]) ||
+         !ConfigPathMissing(Temp))) {
+        fprintf(stderr, "MoveFileExW config save failed: Win32 %lu\n", GetLastError());
+        return 9;
+    }
+    if (!ReadExpected(Replace, argv[1]) || !ConfigPathMissing(ReplaceTemp))
+        return 10;
+    if (strcmp(argv[2], "-")) {
+        if (!SaveConfigWithBackup(Replace, ReplaceTemp, Backup, argv[2]) ||
+            !ReadExpected(Replace, argv[2]) || !ReadExpected(Backup, argv[1]) ||
+            !ConfigPathMissing(ReplaceTemp)) {
+            fprintf(stderr, "ReplaceFileW config save failed: Win32 %lu\n", GetLastError());
+            return 11;
+        }
+    } else if (!strcmp(argv[1], "factory") ? !ConfigPathMissing(Backup) : !ReadExpected(Backup, "factory")) {
+        return 12;
+    }
     printf("Application fixture loaded adjacent DLL and resource, configuration=%s\n",
            strcmp(argv[2], "-") ? argv[2] : argv[1]);
     return 0;

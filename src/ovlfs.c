@@ -336,6 +336,10 @@ int wmain(int argc, wchar_t **argv) {
 
   FSP_FILE_SYSTEM *FileSystem = NULL;
   int ExitCode = 1;
+  if (!SetConsoleCtrlHandler(CtrlHandler, TRUE)) {
+    fprintf(stderr, "无法注册控制台退出处理: %lu\n", GetLastError());
+    goto Exit;
+  }
   R = FspFileSystemCreate(OVL_DISK_DEVICE_NAME, &Vp, &Iface, &FileSystem);
   if (!NT_SUCCESS(R)) {
     fprintf(stderr, "Create 失败: %08lX\n", R);
@@ -356,22 +360,18 @@ int wmain(int argc, wchar_t **argv) {
     goto Exit;
   }
 
-  if (!SetConsoleCtrlHandler(CtrlHandler, TRUE)) {
-    fprintf(stderr, "无法注册控制台退出处理: %lu\n", GetLastError());
-    goto Exit;
-  }
   printf(OVL_NAME " 已挂载: %ls (顶层: %ls, 底层: %ls)\n",
          FspFileSystemMountPoint(FileSystem), g_UpperRoot, g_LowerRoot);
   fflush(stdout);
 
   ExitCode = WaitForSingleObject(g_StopEvent, INFINITE) == WAIT_OBJECT_0 ? 0 : 1;
-  SetConsoleCtrlHandler(CtrlHandler, FALSE);
 
 Exit:
   if (FileSystem) {
     FspFileSystemStopDispatcher(FileSystem);
     FspFileSystemDelete(FileSystem); /* Also removes the mount point, if any. */
   }
+  SetConsoleCtrlHandler(CtrlHandler, FALSE);
   free(g_MountRoot);
   CloseHandle(g_StopEvent);
   DeleteCriticalSection(&g_CopyUpCs);

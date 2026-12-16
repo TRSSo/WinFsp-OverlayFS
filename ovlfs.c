@@ -2682,9 +2682,13 @@ static NTSTATUS OvlSetSecurity(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
                UNPROTECTED_DACL_SECURITY_INFORMATION))
     return STATUS_NOT_SUPPORTED;
   OVL_DESC *Desc = FileContext;
-  NTSTATUS R = EnsureUpperWritable(Desc);
-  if (!NT_SUCCESS(R))
-    return R;
+  /* The upper handle already identifies the link itself, not its target.
+     Lower link copy-up for ACL edits is deliberately not enabled here. */
+  if (!Desc->UpperExists) {
+    NTSTATUS R = EnsureUpperWritable(Desc);
+    if (!NT_SUCCESS(R))
+      return R;
+  }
   return SetKernelObjectSecurity(Desc->Handle, Info, Sd)
              ? STATUS_SUCCESS : W32Err(GetLastError());
 }

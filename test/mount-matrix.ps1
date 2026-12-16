@@ -17,6 +17,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'posix.ps1')
 . (Join-Path $PSScriptRoot 'restricted-upper.ps1')
 . (Join-Path $PSScriptRoot 'stage-recovery.ps1')
+. (Join-Path $PSScriptRoot 'link-security.ps1')
 if (!$WinFspVersion -or !$WinFspArchive -or !$WinFspSha256 -or
     !$DwarfsVersion -or !$DwarfsArchive -or !$DwarfsSha256) {
     throw 'The pinned WinFsp test and DwarFS release inputs are required'
@@ -94,6 +95,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
     $phases = if ($DeniedOnly) { @('denied') } elseif ($FreshOnly) { @('fresh') } else { @('write', 'remount') }
     $errors = [Collections.Generic.List[string]]::new()
     $aclEdits = @{}
+    $linkAclEdits = @{}
     foreach ($phase in $phases) {
         # Exercise normal file operations through a real directory mount.
         # Remount the same upper on O: for tests that assume a volume root.
@@ -367,6 +369,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-RecreatedDirectory $mount $Lower $phase
                 Test-RelativeLinks $mount $Upper $Lower $phase
                 Test-UpperLinkMutation $mount $copyProbe $phase
+                Test-MountedLinkSecurity $mount $Upper $copyProbe $Label $phase $linkAclEdits
                 Test-LowerLinkMove $mount $Lower $phase
                 Test-VolumeAbsoluteLinks $mount $Lower $copyProbe $phase
                 Test-OpaqueReparseData $mount (Join-Path $root "$Label-host-targets") $Upper $copyProbe $phase

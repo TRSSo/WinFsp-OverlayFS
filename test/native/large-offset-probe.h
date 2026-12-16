@@ -233,9 +233,21 @@ static BOOL CheckDwarfsLargeView(PCWSTR Path, BYTE Expected) {
   HANDLE File = CreateFileW(Path, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
   if (File == INVALID_HANDLE_VALUE)
     return FALSE;
-  BOOL Ok = LargeSparseContents(File, Expected) && LargeSparseMappedRead(File, Expected);
+  BOOL ReadOk = LargeSparseContents(File, Expected);
+  BOOL MapOk = LargeSparseMappedRead(File, Expected);
+  if (!ReadOk || !MapOk) {
+    LARGE_INTEGER Size = {0}, Position;
+    BYTE Actual = 0;
+    DWORD Bytes = 0;
+    Position.QuadPart = LARGE_SPARSE_HIGH;
+    GetFileSizeEx(File, &Size);
+    if (SetFilePointerEx(File, Position, NULL, FILE_BEGIN))
+      ReadFile(File, &Actual, 1, &Bytes, NULL);
+    fprintf(stderr, "DwarFS view %ls: EOF=%lld high=%u expected=%u read=%d map=%d bytes=%lu\n",
+            Path, Size.QuadPart, Actual, Expected, ReadOk, MapOk, Bytes);
+  }
   CloseHandle(File);
-  return Ok;
+  return ReadOk && MapOk;
 }
 
 static int TestDwarfsLargeWrite(PCWSTR Mounted, PCWSTR Lower, PCWSTR Backing, BOOL Write) {
@@ -254,8 +266,10 @@ static int TestDwarfsLargeWrite(PCWSTR Mounted, PCWSTR Lower, PCWSTR Backing, BO
     if (!Ok)
       return 3;
   }
-  if (!CheckDwarfsLargeView(Mounted, 'W') || !CheckDwarfsLargeView(Backing, 'W') ||
-      !CheckDwarfsLargeView(Lower, 'H'))
+  BOOL MountedOk = CheckDwarfsLargeView(Mounted, 'W');
+  BOOL BackingOk = CheckDwarfsLargeView(Backing, 'W');
+  BOOL LowerOk = CheckDwarfsLargeView(Lower, 'H');
+  if (!MountedOk || !BackingOk || !LowerOk)
     return 4;
 
   /* The Windows DwarFS mount cannot advertise holes. Copy-up may stream the

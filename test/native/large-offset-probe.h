@@ -261,27 +261,49 @@ static BOOL CheckDwarfsLargeView(PCWSTR Path, BYTE Expected, BYTE *MappedByte) {
   return ReadOk && (MapOk || (High && MappedByte));
 }
 
-static int TestDwarfsLargeWrite(PCWSTR Mounted, PCWSTR Lower, PCWSTR Backing, BOOL Write) {
-  if (!CheckDwarfsLargeView(Lower, 'H', NULL) ||
-      !CheckDwarfsLargeView(Mounted, Write ? 'H' : 'W', NULL))
+static BOOL WriteLargeMappedControl(PCWSTR Path) {
+  HANDLE File = CreateFileW(Path, GENERIC_READ | GENERIC_WRITE, OVL_SHARE,
+                            NULL, OPEN_EXISTING, 0, NULL);
+  if (File == INVALID_HANDLE_VALUE)
+    return FALSE;
+  BOOL Ok = SparseProbeByte(File, LARGE_SPARSE_HIGH, TRUE, 'W') && FlushFileBuffers(File);
+  CloseHandle(File);
+  return Ok;
+}
+
+static int TestNativeLargeMappedControl(PCWSTR Path) {
+  return SeedDwarfsLargeFile(Path) == 0 &&
+         CheckDwarfsLargeView(Path, 'H', NULL) &&
+         WriteLargeMappedControl(Path) &&
+         CheckDwarfsLargeView(Path, 'W', NULL) ? 0 : 1;
+}
+
+/* Record either of the two valid diagnostic outcomes; ordinary reads and
+   backing data must be correct regardless of the section-cache result. */
+static int TestNtfsCopyUpMappedControl(PCWSTR Mounted, PCWSTR Lower, PCWSTR Backing) {
+  BYTE Mapped = 0;
+  if (!CheckDwarfsLargeView(Mounted, 'H', NULL) ||
+      !WriteLargeMappedControl(Mounted) ||
+      !CheckDwarfsLargeView(Mounted, 'W', &Mapped) ||
+      !CheckDwarfsLargeView(Lower, 'H', NULL) ||
+      !CheckDwarfsLargeView(Backing, 'W', NULL) ||
+      (Mapped != 'W' && Mapped != 'H'))
     return 1;
-  if (Write) {
-    HANDLE File = CreateFileW(Mounted, GENERIC_READ | GENERIC_WRITE, OVL_SHARE,
-                              NULL, OPEN_EXISTING, 0, NULL);
-    if (File == INVALID_HANDLE_VALUE) {
-      fprintf(stderr, "DwarFS copy-up open failed: Win32 %lu\n", GetLastError());
-      return 2;
-    }
-    BOOL Ok = SparseProbeByte(File, LARGE_SPARSE_HIGH, TRUE, 'W') && FlushFileBuffers(File);
-    CloseHandle(File);
-    if (!Ok)
-      return 3;
-  }
+  printf("NTFS overlay warmed mapping after copy-up: %s\n", Mapped == 'W' ? "new upper byte" : "old lower byte");
+  return 0;
+}
+
+static int TestDwarfsLargeWrite(PCWSTR Mounted, PCWSTR Lower, PCWSTR Backing, BOOL Write, BOOL Warm) {
+  if (!CheckDwarfsLargeView(Lower, 'H', NULL) ||
+      ((!Write || Warm) && !CheckDwarfsLargeView(Mounted, Write ? 'H' : 'W', NULL)))
+    return 1;
+  if (Write && !WriteLargeMappedControl(Mounted))
+    return 3;
   BYTE Mapped = 0;
   BOOL MountedOk = CheckDwarfsLargeView(Mounted, 'W', &Mapped);
   BOOL BackingOk = CheckDwarfsLargeView(Backing, 'W', NULL);
   BOOL LowerOk = CheckDwarfsLargeView(Lower, 'H', NULL);
-  if (!MountedOk || !BackingOk || !LowerOk || (Mapped != 'W' && (!Write || Mapped != 'H')))
+  if (!MountedOk || !BackingOk || !LowerOk || (Mapped != 'W' && (!Write || !Warm || Mapped != 'H')))
     return 4;
   if (Mapped != 'W') {
     /* The WinFsp view can retain the page from before copy-up. Only this

@@ -452,6 +452,9 @@ static BOOL SetDirectoryProbeEa(PCWSTR Path) {
 #include "retained-directory-probe.h"
 
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 7 && !wcscmp(argv[1], L"--publish-with-live-map"))
+    return TestPublishWithLiveMap(argv[2], !wcscmp(argv[3], L"-") ? NULL : argv[3], argv[4], argv[5],
+                                  !wcscmp(argv[6], L"already-copied"));
   if (argc > 2 && !wcscmp(argv[1], L"--mount-trace-map")) {
     DiagnosticTraceMap = TRUE;
     return OverlayProductionMain(argc - 1, argv + 1);

@@ -141,3 +141,68 @@ static int ProbeMapPaging(PCWSTR Path, PCWSTR Lower, PCWSTR Backing, PCWSTR Labe
                (Cold == 'L' || Cold == 'W') && (New == 'L' || New == 'W');
   return !Ok;
 }
+
+/* Publish a different file object rather than changing the backing of the mapped one. */
+static int TestPublishWithLiveMap(PCWSTR Path, PCWSTR Lower, PCWSTR Backing, PCWSTR Label,
+                                  BOOL InPlaceFirst) {
+  PWSTR Staged = StrCat2(Path, L".stage"), Retired = StrCat2(Path, L".retired");
+  HANDLE Old = OpenProbeSection(Path);
+  SIZE_T IndexA = 0, IndexB = 0;
+  PBYTE A = Old ? LargeSparseMapView(Old, FILE_MAP_READ, MapOffsets[0], &IndexA) : NULL;
+  PBYTE B = Old ? LargeSparseMapView(Old, FILE_MAP_READ, MapOffsets[1], &IndexB) : NULL;
+  BOOL RetiredExists = FALSE;
+  DWORD DirectError = ERROR_SUCCESS;
+  BYTE Warm = 0, Cold = 0, BeforeWarm = 'L', BeforeCold = 'L';
+  BYTE PreviousFile = InPlaceFirst ? 'P' : 'L';
+  int Step = 1;
+  if (!Staged || !Retired || !B || !ReadProbePage(A, IndexA, &Warm) || Warm != 'L')
+    goto Done;
+  if (Lower && (GetFileAttributesW(Backing) != INVALID_FILE_ATTRIBUTES || !MissingPath(GetLastError())))
+    goto Done;
+
+  Step = 2;
+  if (InPlaceFirst && (!WriteMapProbeBytes(Path, OPEN_EXISTING, PreviousFile) ||
+      !ReadMapProbeBytes(Path, PreviousFile) || !ReadProbePage(A, IndexA, &BeforeWarm) ||
+      !ReadProbePage(B, IndexB, &BeforeCold)))
+    goto Done;
+  if (!WriteMapProbeBytes(Staged, CREATE_NEW, 'W'))
+    goto Done;
+
+  Step = 3;
+  if (!MoveFileExW(Staged, Path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    DirectError = GetLastError();
+    if (DirectError != ERROR_ACCESS_DENIED && DirectError != ERROR_SHARING_VIOLATION &&
+        DirectError != ERROR_USER_MAPPED_FILE)
+      goto Done;
+    if (!ReadMapProbeBytes(Path, PreviousFile) || !ReadMapProbeBytes(Staged, 'W') ||
+        !MoveFileExW(Path, Retired, MOVEFILE_WRITE_THROUGH))
+      goto Done;
+    RetiredExists = TRUE;
+    if (!MoveFileExW(Staged, Path, MOVEFILE_WRITE_THROUGH) || !ReadMapProbeBytes(Retired, PreviousFile))
+      goto Done;
+  }
+
+  Step = 4;
+  if (!ReadProbePage(A, IndexA, &Warm) || Warm != BeforeWarm ||
+      !ReadProbePage(B, IndexB, &Cold) || Cold != BeforeCold ||
+      VerifyMapPaging(Path) || !ReadMapProbeBytes(Backing, 'W') ||
+      (Lower && !ReadMapProbeBytes(Lower, 'L')) ||
+      GetFileAttributesW(Staged) != INVALID_FILE_ATTRIBUTES || !MissingPath(GetLastError()))
+    goto Done;
+  Step = 0;
+Done:
+  if (A) UnmapViewOfFile(A);
+  if (B) UnmapViewOfFile(B);
+  if (Old) CloseHandle(Old);
+  if (!Step && RetiredExists && !DeleteFileW(Retired))
+    Step = 5;
+  if (Step)
+    fprintf(stderr, "Mapped publish %ls failed at step %d: initial replace Win32 %lu; last Win32 %lu\n",
+            Label, Step, DirectError, GetLastError());
+  else
+    printf("Mapped publish %ls: direct replace Win32 %lu, mode=%s, retained=%c/%c, fresh=W/W/W\n",
+           Label, DirectError, RetiredExists ? "rename-aside" : "one-step", Warm, Cold);
+  free(Staged);
+  free(Retired);
+  return Step;
+}

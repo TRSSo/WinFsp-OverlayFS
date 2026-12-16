@@ -2736,7 +2736,8 @@ static BOOL DirectoryRecord(PCWSTR Path, PCWSTR Name, PLONGLONG Time, PLONGLONG 
   return Found;
 }
 
-static BOOL ExactDirectoryRecord(PCWSTR Path, PCWSTR Name, PLONGLONG Time, PLONGLONG Allocation, PDWORD EaSize) {
+static BOOL ExactDirectoryRecordEx(PCWSTR Path, PCWSTR Name, PLONGLONG Time,
+                                   PLONGLONG Allocation, PDWORD EaSize, PWSTR ReturnedName) {
   HANDLE H = CreateFileW(Path, FILE_LIST_DIRECTORY, OVL_SHARE, NULL, OPEN_EXISTING,
                           FILE_FLAG_BACKUP_SEMANTICS, NULL);
   if (H == INVALID_HANDLE_VALUE)
@@ -2766,7 +2767,31 @@ static BOOL ExactDirectoryRecord(PCWSTR Path, PCWSTR Name, PLONGLONG Time, PLONG
     *Allocation = Entry->AllocationSize.QuadPart;
   if (EaSize)
     *EaSize = Entry->EaSize;
+  if (ReturnedName) {
+    memcpy(ReturnedName, Entry->FileName, Length);
+    ReturnedName[Length / sizeof(WCHAR)] = 0;
+  }
   return TRUE;
+}
+
+static BOOL ExactDirectoryRecord(PCWSTR Path, PCWSTR Name, PLONGLONG Time,
+                                 PLONGLONG Allocation, PDWORD EaSize) {
+  return ExactDirectoryRecordEx(Path, Name, Time, Allocation, EaSize, NULL);
+}
+
+static int TestDirectoryNameCasing(PCWSTR Mounted, PCWSTR Backing) {
+  static PCWSTR Inputs[] = {L"CaseNeedle.TxT", L"caseneedle.txt", L"CASENEEDLE.TXT"};
+  BOOL Good = DirectoryRecord(Backing, Inputs[0], NULL, NULL, NULL) &&
+      DirectoryRecord(Mounted, Inputs[0], NULL, NULL, NULL);
+  for (SIZE_T I = 0; I < ARRAYSIZE(Inputs); ++I) {
+    WCHAR Native[MAX_PATH] = L"", Overlay[MAX_PATH] = L"";
+    BOOL Found = ExactDirectoryRecordEx(Backing, Inputs[I], NULL, NULL, NULL, Native) &&
+        ExactDirectoryRecordEx(Mounted, Inputs[I], NULL, NULL, NULL, Overlay);
+    printf("Directory name query: input=%ls native=%ls mounted=%ls bulk=%ls\n",
+           Inputs[I], Native, Overlay, Inputs[0]);
+    Good = Good && Found && !wcscmp(Overlay, Inputs[0]);
+  }
+  return Good ? 0 : 240;
 }
 
 static int TestExactChangeTime(PCWSTR Mounted, PCWSTR Upper) {
@@ -2961,6 +2986,8 @@ static int TestLowerDirectoryEaSizes(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
 }
 
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 4 && !wcscmp(argv[1], L"--directory-name-casing"))
+    return LoadEaFunctions() && g_QueryDirectory ? TestDirectoryNameCasing(argv[2], argv[3]) : 150;
   if (argc == 6 && !wcscmp(argv[1], L"--lower-directory-ea-sizes"))
     return LoadEaFunctions() && g_QueryDirectory ?
         TestLowerDirectoryEaSizes(argv[2], argv[3], argv[4], !wcscmp(argv[5], L"write")) : 150;

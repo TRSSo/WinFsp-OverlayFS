@@ -259,9 +259,12 @@ int wmain(int argc, wchar_t **argv) {
     }
   }
 
-  CleanCopyStages();
+  g_StopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+  if (!g_StopEvent) {
+    fprintf(stderr, "无法创建停止事件: %lu\n", GetLastError());
+    return 1;
+  }
   InitializeCriticalSection(&g_CopyUpCs);
-  g_StopEvent = CreateEventW(0, TRUE, FALSE, 0);
 
   /* WinFsp 卷参数 */
   FSP_FSCTL_VOLUME_PARAMS Vp;
@@ -331,37 +334,48 @@ int wmain(int argc, wchar_t **argv) {
   Iface.GetDirInfoByName = OvlGetDirInfoByName;
   Iface.DispatcherStopped = OvlDispatcherStopped;
 
-  FSP_FILE_SYSTEM *FileSystem;
+  FSP_FILE_SYSTEM *FileSystem = NULL;
+  int ExitCode = 1;
   R = FspFileSystemCreate(OVL_DISK_DEVICE_NAME, &Vp, &Iface, &FileSystem);
   if (!NT_SUCCESS(R)) {
     fprintf(stderr, "Create 失败: %08lX\n", R);
-    return 1;
+    goto Exit;
   }
   if (DebugLog)
     FspFileSystemSetDebugLog(FileSystem, DebugLog);
   R = FspFileSystemSetMountPoint(FileSystem, MountPoint);
   if (!NT_SUCCESS(R)) {
     fprintf(stderr, "挂载失败: %08lX\n", R);
-    return 1;
+    goto Exit;
   }
   g_MountRoot = NormalizeMountRoot(FspFileSystemMountPoint(FileSystem));
+  CleanCopyStages();
   R = FspFileSystemStartDispatcher(FileSystem, Threads);
   if (!NT_SUCCESS(R)) {
     fprintf(stderr, "启动分发器失败: %08lX\n", R);
-    return 1;
+    goto Exit;
   }
 
-  SetConsoleCtrlHandler(CtrlHandler, TRUE);
+  if (!SetConsoleCtrlHandler(CtrlHandler, TRUE)) {
+    fprintf(stderr, "无法注册控制台退出处理: %lu\n", GetLastError());
+    goto Exit;
+  }
   printf(OVL_NAME " 已挂载: %ls (顶层: %ls, 底层: %ls)\n",
          FspFileSystemMountPoint(FileSystem), g_UpperRoot, g_LowerRoot);
   fflush(stdout);
 
-  WaitForSingleObject(g_StopEvent, INFINITE);
+  ExitCode = WaitForSingleObject(g_StopEvent, INFINITE) == WAIT_OBJECT_0 ? 0 : 1;
+  SetConsoleCtrlHandler(CtrlHandler, FALSE);
 
-  FspFileSystemStopDispatcher(FileSystem);
+Exit:
+  if (FileSystem) {
+    FspFileSystemStopDispatcher(FileSystem);
+    FspFileSystemDelete(FileSystem); /* Also removes the mount point, if any. */
+  }
   free(g_MountRoot);
-  FspFileSystemRemoveMountPoint(FileSystem);
-  FspFileSystemDelete(FileSystem);
-  printf(OVL_NAME " 已卸载\n");
-  return 0;
+  CloseHandle(g_StopEvent);
+  DeleteCriticalSection(&g_CopyUpCs);
+  if (!ExitCode)
+    printf(OVL_NAME " 已卸载\n");
+  return ExitCode;
 }

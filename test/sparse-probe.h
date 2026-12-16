@@ -64,7 +64,7 @@ static BOOL SparseProbeLayout(HANDLE Source, HANDLE Upper, BOOL HasExtents) {
 }
 
 static int TestSparseCopyOne(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
-                             BOOL Seed, BOOL HasExtents) {
+                             BOOL Write, BOOL Dense, BOOL HasExtents) {
   PCWSTR Leaf = HasExtents ? L"\\sparse-copy-ranges.bin" : L"\\sparse-copy-empty.bin";
   PWSTR L = StrCat2(Lower, Leaf), U = StrCat2(Upper, Leaf), M = StrCat2(Mounted, Leaf);
   HANDLE Source = INVALID_HANDLE_VALUE, Writer = INVALID_HANDLE_VALUE, Copy = INVALID_HANDLE_VALUE;
@@ -73,11 +73,11 @@ static int TestSparseCopyOne(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
   int Step = 1;
   if (!L || !U || !M)
     goto Done;
-  Source = CreateFileW(L, Seed ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ,
-                       OVL_SHARE, NULL, Seed ? CREATE_NEW : OPEN_EXISTING, 0, NULL);
+  Source = CreateFileW(L, Write && !Dense ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ,
+                       OVL_SHARE, NULL, Write && !Dense ? CREATE_NEW : OPEN_EXISTING, 0, NULL);
   if (Source == INVALID_HANDLE_VALUE)
     goto Done;
-  if (Seed) {
+  if (Write && !Dense) {
     DWORD Bytes;
     End.EndOfFile.QuadPart = SPARSE_TEST_SIZE;
     if (!DeviceIoControl(Source, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &Bytes, NULL) ||
@@ -88,19 +88,21 @@ static int TestSparseCopyOne(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
         goto Done;
     CloseHandle(Source);
     Source = CreateFileW(L, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
-    DWORD UpperAttr = GetFileAttributesW(U);
-    if (Source == INVALID_HANDLE_VALUE || UpperAttr != INVALID_FILE_ATTRIBUTES ||
-        !MissingPath(GetLastError()))
-      goto Done;
   }
 
-  if (Seed && HasExtents && !SparseProbeNativeRanges(Source))
+  if (Source == INVALID_HANDLE_VALUE)
     goto Done;
+  if (Write) {
+    DWORD UpperAttr = GetFileAttributesW(U);
+    if (UpperAttr != INVALID_FILE_ATTRIBUTES || !MissingPath(GetLastError()) ||
+        (HasExtents && !SparseProbeNativeRanges(Source)))
+      goto Done;
+  }
   Step = 2;
-  Writer = CreateFileW(M, Seed ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ,
+  Writer = CreateFileW(M, Write ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ,
                        OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
-  if (Writer == INVALID_HANDLE_VALUE || !SparseProbeContents(Writer, HasExtents, !Seed && HasExtents) ||
-      (Seed && HasExtents && !SparseProbeByte(Writer, SPARSE_TEST_STEP, TRUE, 0xA5)))
+  if (Writer == INVALID_HANDLE_VALUE || !SparseProbeContents(Writer, HasExtents, !Write && HasExtents) ||
+      (Write && HasExtents && !SparseProbeByte(Writer, SPARSE_TEST_STEP, TRUE, 0xA5)))
     goto Done;
   CloseHandle(Writer);
   Writer = INVALID_HANDLE_VALUE;
@@ -111,9 +113,19 @@ static int TestSparseCopyOne(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
       !SparseProbeContents(Source, HasExtents, FALSE) ||
       !GetFileInformationByHandle(Copy, &Attributes))
     goto Done;
-  if ((Attributes.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE) &&
-      SparseProbeLayout(Source, Copy, HasExtents))
+  if (Dense) {
+    FILE_STANDARD_INFO Info;
+    if (!(Attributes.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE) &&
+        GetFileInformationByHandleEx(Copy, FileStandardInfo, &Info, sizeof Info) &&
+        Info.AllocationSize.QuadPart >= SPARSE_TEST_SIZE) {
+      printf("Dense sparse-copy fallback %ls: allocation=%lld EOF=%lld\n", Leaf,
+             Info.AllocationSize.QuadPart, Info.EndOfFile.QuadPart);
+      Step = 0;
+    }
+  } else if ((Attributes.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE) &&
+             SparseProbeLayout(Source, Copy, HasExtents)) {
     Step = 0;
+  }
 Done:
   if (Step)
     fprintf(stderr, "Sparse copy-up %ls: step=%d Win32=%lu\n", Leaf, Step, GetLastError());
@@ -126,7 +138,9 @@ Done:
   return Step;
 }
 
-static int TestSparseCopyUp(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper, BOOL Seed) {
-  int Result = TestSparseCopyOne(Mounted, Lower, Upper, Seed, TRUE);
-  return Result ? Result : TestSparseCopyOne(Mounted, Lower, Upper, Seed, FALSE);
+static int TestSparseCopyUp(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper, PCWSTR Phase) {
+  BOOL Dense = !wcscmp(Phase, L"dense-write");
+  BOOL Write = Dense || !wcscmp(Phase, L"write");
+  int Result = TestSparseCopyOne(Mounted, Lower, Upper, Write, Dense, TRUE);
+  return Result ? Result : TestSparseCopyOne(Mounted, Lower, Upper, Write, Dense, FALSE);
 }

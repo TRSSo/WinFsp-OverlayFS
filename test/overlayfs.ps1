@@ -417,6 +417,24 @@ function Assert-CopySecurity($Expected, [string] $Path, [switch] $RequireProtect
     }
 }
 
+function Test-MountedChangeTime([string] $Mount, [string] $Upper, [string] $Probe,
+                                [string] $Label, [string] $Phase) {
+    $name = 'change-time-upper-only.txt'
+    $visible = Join-Path $Mount $name
+    $backing = Join-Path $Upper $name
+    if ($Phase -eq 'write') {
+        $native = Join-Path $Upper 'change-time-native-control.txt'
+        [IO.File]::WriteAllText($backing, 'unchanged data')
+        [IO.File]::WriteAllText($native, 'unchanged data')
+        & $Probe '--test-change-time' $visible $backing $native
+    } else {
+        & $Probe '--check-change-time' $visible $backing
+    }
+    if ($LASTEXITCODE -ne 0) { throw "$Label mounted metadata ChangeTime differs from native ($LASTEXITCODE)" }
+    Assert-Content $Mount $name 'unchanged data'
+    Write-Host "PASS handle ChangeTime matches native backing / $Label / $Phase"
+}
+
 function Test-MountedAclEdit([string] $Mount, [string] $Upper, [string] $Lower,
                              [string] $Label, [string] $Phase, [hashtable] $Snapshots, [string] $Probe) {
     foreach ($name in @('acl-edit.txt', 'acl-edit-dir')) {

@@ -2991,7 +2991,100 @@ static int TestLowerDirectoryEaSizes(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
   return Good ? 0 : 239;
 }
 
+static BOOL QueryDirectoryId(PCWSTR Root, PCWSTR Name, BOOL Exact, ULONGLONG *Id) {
+  HANDLE H = CreateFileW(Root, FILE_LIST_DIRECTORY | SYNCHRONIZE, OVL_SHARE, NULL, OPEN_EXISTING,
+                         FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (H == INVALID_HANDLE_VALUE)
+    return FALSE;
+  UINT64 Buffer[1024];
+  SIZE_T Bytes = wcslen(Name) * sizeof(WCHAR);
+  UNICODE_STRING Filter = {(USHORT)Bytes, (USHORT)(Bytes + sizeof(WCHAR)), (PWSTR)Name};
+  IO_STATUS_BLOCK Io = {0};
+  BOOL Found = FALSE;
+  FILE_INFO_BY_HANDLE_CLASS Class = FileIdFullDirectoryRestartInfo;
+  for (;;) {
+    if (Exact) {
+      NTSTATUS R = g_QueryDirectory(H, NULL, NULL, NULL, &Io, Buffer, sizeof Buffer,
+                                   (FILE_INFORMATION_CLASS)38, TRUE, &Filter, TRUE);
+      if (!NT_SUCCESS(R) || Io.Information < FIELD_OFFSET(FILE_ID_FULL_DIR_INFO, FileName) + Bytes)
+        break;
+    } else if (!GetFileInformationByHandleEx(H, Class, Buffer, sizeof Buffer)) {
+      break;
+    }
+    Class = FileIdFullDirectoryInfo;
+    const FILE_ID_FULL_DIR_INFO *Entry = (PVOID)Buffer;
+    for (;;) {
+      if (Entry->FileNameLength == Bytes &&
+          CompareStringOrdinal(Entry->FileName, (int)(Bytes / sizeof(WCHAR)),
+                               Name, (int)(Bytes / sizeof(WCHAR)), TRUE) == CSTR_EQUAL) {
+        *Id = Entry->FileId.QuadPart;
+        Found = TRUE;
+        break;
+      }
+      if (Exact || !Entry->NextEntryOffset)
+        break;
+      Entry = (PVOID)((PBYTE)Entry + Entry->NextEntryOffset);
+    }
+    if (Exact || Found)
+      break;
+  }
+  CloseHandle(H);
+  return Found;
+}
+
+static BOOL QueryFileId(PCWSTR Root, PCWSTR Name, ULONGLONG *Id) {
+  PWSTR Path = StrCat3(Root, L"\\", Name);
+  if (!Path)
+    return FALSE;
+  HANDLE H = CreateFileW(Path, FILE_READ_ATTRIBUTES, OVL_SHARE, NULL, OPEN_EXISTING,
+                         FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  free(Path);
+  if (H == INVALID_HANDLE_VALUE)
+    return FALSE;
+  BY_HANDLE_FILE_INFORMATION Info;
+  BOOL Result = GetFileInformationByHandle(H, &Info);
+  if (Result)
+    *Id = ((ULONGLONG)Info.nFileIndexHigh << 32) | Info.nFileIndexLow;
+  CloseHandle(H);
+  return Result;
+}
+
+static int TestDirectoryFileIds(PCWSTR Mount, PCWSTR Lower, PCWSTR Upper) {
+  const PCWSTR Names[] = {L"ea-new-file", L"ea-new-directory", L"ea-directory-view", L"CaseNeedle.TxT"};
+  PCWSTR LowerDir = StrCat2(Lower, L"\\ea-directory-view");
+  PCWSTR MountedDir = StrCat2(Mount, L"\\ea-directory-view");
+  if (!LowerDir || !MountedDir) {
+    free((PVOID)MountedDir);
+    free((PVOID)LowerDir);
+    return 241;
+  }
+  BOOL Good = TRUE;
+  /* ea-directory-view itself was copied up while installing the earlier fixture. */
+  for (SIZE_T I = 0; I < ARRAYSIZE(Names); ++I) {
+    PCWSTR Backing = I == 3 ? LowerDir : Upper, Merged = I == 3 ? MountedDir : Mount;
+    PCWSTR Name = Names[I];
+    ULONGLONG NativeBulk = 0, NativeExact = 0, NativeHandle = 0;
+    ULONGLONG Bulk = 0, Exact = 0, Handle = 0;
+    BOOL Found = QueryDirectoryId(Backing, Name, FALSE, &NativeBulk) &&
+        QueryDirectoryId(Backing, Name, TRUE, &NativeExact) &&
+        QueryFileId(Backing, Name, &NativeHandle) &&
+        QueryDirectoryId(Merged, Name, FALSE, &Bulk) &&
+        QueryDirectoryId(Merged, Name, TRUE, &Exact) &&
+        QueryFileId(Merged, Name, &Handle);
+    printf("File ID %ls (bulk/exact/handle): native=%llx/%llx/%llx mounted=%llx/%llx/%llx\n",
+           Name, NativeBulk, NativeExact, NativeHandle, Bulk, Exact, Handle);
+    Good = Good && Found && NativeHandle && NativeBulk == NativeHandle &&
+        NativeExact == NativeHandle && Bulk == NativeHandle && Exact == NativeHandle &&
+        Handle == NativeHandle;
+  }
+  free((PVOID)MountedDir);
+  free((PVOID)LowerDir);
+  return Good ? 0 : 241;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 5 && !wcscmp(argv[1], L"--directory-file-ids"))
+    return LoadEaFunctions() && g_QueryDirectory ? TestDirectoryFileIds(argv[2], argv[3], argv[4]) : 150;
   if (argc == 4 && !wcscmp(argv[1], L"--directory-name-casing"))
     return LoadEaFunctions() && g_QueryDirectory ? TestDirectoryNameCasing(argv[2], argv[3]) : 150;
   if (argc == 6 && !wcscmp(argv[1], L"--lower-directory-ea-sizes"))

@@ -99,6 +99,16 @@ function Test-PurgeMappedUnlink($Root, $Lower, $OverlayExe, $CopyProbe) {
         & $CopyProbe '--mapped-unlink-control' (Join-Path $nativeDir "$mapping.bin") 'native' $mapping
         if ($LASTEXITCODE -ne 0) { throw "Native mapped unlink control failed / $mapping" }
     }
+    # Stock WinFsp passthrough does not advertise POSIX unlink. Use the
+    # upstream MemFS server, which does, for a second driver-level control.
+    Invoke-Memfs 'mapped-unlink-upstream-memfs' -Body {
+        param($Mounted)
+        foreach ($mapping in @('clean', 'dirty')) {
+            & $CopyProbe '--mapped-unlink-control' (Join-Path $Mounted "$mapping.bin") 'upstream-memfs' $mapping
+            if ($LASTEXITCODE -ne 0) { throw "Upstream MemFS mapped unlink control failed / $mapping" }
+        }
+    }
+
     $heldLeaf = 'held-map.bin'
     $heldLower = Join-Path $Lower $heldLeaf
     & $CopyProbe '--dwarfs-large-seed' $heldLower

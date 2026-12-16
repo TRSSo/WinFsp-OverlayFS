@@ -10,7 +10,10 @@
   X(CopySource, "Copy.source_open") \
   X(CopySecurity, "Copy.security_open") \
   X(CopyStage, "Copy.stage_create") \
-  X(CopyRead, "Copy.read_data") \
+  X(CopyReadFull, "Copy.read_full") \
+  X(CopyReadShort, "Copy.read_short") \
+  X(CopyReadEof, "Copy.read_eof") \
+  X(CopyReadFailed, "Copy.read_failed") \
   X(CopyWrite, "Copy.write_data") \
   X(CopyMetadata, "Copy.set_basic_info") \
   X(CopyPublish, "Copy.publish_rename") \
@@ -187,7 +190,8 @@ static BOOL WINAPI ProfileReadFile(HANDLE H, LPVOID Buffer, DWORD Size, LPDWORD 
                                    LPOVERLAPPED Overlapped) {
   LONGLONG Start = InOpen ? Begin() : 0;
   BOOL Result = ReadFile(H, Buffer, Size, Bytes, Overlapped);
-  TIMED_END(CopyRead);
+  TIMED_END(!Result || !Bytes ? CopyReadFailed :
+            !*Bytes ? CopyReadEof : *Bytes < Size ? CopyReadShort : CopyReadFull);
   return Result;
 }
 

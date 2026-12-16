@@ -187,6 +187,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Assert-CopySecurity $directorySecurity (Join-Path $Upper 'dir-copy-published') -RequireProtected
                 Assert-CopySecurity $directorySecurity (Join-Path $mount 'dir-copy-published') -RequireProtected
                 Write-Host "PASS directory copy-up preserves security / $Label / $phase"
+                Test-CopyChildSecurity $mount $Upper $Lower $Label $phase
                 Test-AtomicCopyUp $mount $Upper $Lower $copyProbe $Label
                 Test-PausedDirectoryCopy $mount $Upper $Lower $copyProbe $Label -Abort
                 & $copyProbe '--guid-identity' (Join-Path $mount 'guid-identity-probe')
@@ -345,6 +346,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Assert-CopySecurity $directorySecurity (Join-Path $Upper 'dir-copy-published') -RequireProtected
                 Assert-CopySecurity $directorySecurity (Join-Path $mount 'dir-copy-published') -RequireProtected
                 Write-Host "PASS directory copy-up preserves security / $Label / $phase"
+                Test-CopyChildSecurity $mount $Upper $Lower $Label $phase
                 Write-Host "PASS directory recovery removes only unpublished staging / $Label"
             }
             if ($phase -in @('write', 'remount')) {

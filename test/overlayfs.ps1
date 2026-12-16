@@ -414,6 +414,51 @@ function Assert-CopySecurity($Expected, [string] $Path, [switch] $RequireProtect
     }
 }
 
+function Test-CopyChildSecurity([string] $Mount, [string] $Upper, [string] $Lower,
+                                [string] $Label, [string] $Phase) {
+    $name = 'dir-copy-published'
+    $mountedParent = Join-Path $Mount $name
+    $upperParent = Join-Path $Upper $name
+    foreach ($kind in @('file', 'directory')) {
+        $leaf = if ($kind -eq 'file') { 'new.txt' } else { 'acl-new-directory' }
+        $direct = Join-Path $upperParent "acl-direct-$kind"
+        $mounted = Join-Path $mountedParent $leaf
+        $backing = Join-Path $upperParent $leaf
+        if ($Phase -eq 'write') {
+            if ($kind -eq 'file') {
+                [IO.File]::WriteAllText($direct, 'native control')
+            } else {
+                $null = [IO.Directory]::CreateDirectory($direct)
+                $null = [IO.Directory]::CreateDirectory($mounted)
+            }
+        }
+        $expected = Get-CopySecuritySnapshot $direct
+        Assert-CopySecurity $expected $mounted
+        Assert-CopySecurity $expected $backing
+
+        if ($Label -eq 'ntfs-ntfs') {
+            $sidType = [Security.Principal.SecurityIdentifier]
+            foreach ($entry in @($direct, $backing, $mounted)) {
+                $acl = Get-Acl -LiteralPath $entry
+                $deny = @($acl.GetAccessRules($false, $true, $sidType) | Where-Object {
+                    $_.IdentityReference.Value -eq 'S-1-5-32-546' -and
+                    $_.AccessControlType -eq 'Deny' -and
+                    ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::CreateFiles)
+                })
+                if ($deny.Count -ne 1) {
+                    throw "Expected one inherited Guests write-deny rule on ${entry}; got $($deny.Count)"
+                }
+            }
+        }
+
+        $lowerChild = Join-Path (Join-Path $Lower $name) $leaf
+        if ([IO.File]::Exists($lowerChild) -or [IO.Directory]::Exists($lowerChild)) {
+            throw 'Creating a child in the merged directory changed the lower layer'
+        }
+    }
+    Write-Host "PASS copied directory children inherit native backing security / $Label / $Phase"
+}
+
 function Test-PausedDirectoryCopy([string] $Mount, [string] $Upper, [string] $Lower,
                                   [string] $Probe, [string] $Label, [switch] $Abort) {
     $name = if ($Abort) { 'dir-copy-abort' } else { 'dir-copy-published' }

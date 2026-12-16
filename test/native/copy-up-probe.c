@@ -286,7 +286,13 @@ static BOOL WINAPI TestDeviceIoControl(HANDLE Handle, DWORD Code, LPVOID Input, 
 }
 
 /* Only the probe's diagnostic mount commands can reach this wrapper. */
-static BOOL DiagnosticPurge, DiagnosticTraceDelete;
+static BOOL DiagnosticPurge, DiagnosticTraceDelete, DiagnosticTraceMap;
+static NTSTATUS (*OriginalMapRead)(FSP_FILE_SYSTEM *, PVOID, PVOID, UINT64, ULONG, PULONG);
+static NTSTATUS (*OriginalMapWrite)(FSP_FILE_SYSTEM *, PVOID, PVOID, UINT64, ULONG, BOOLEAN, BOOLEAN,
+                                   PULONG, FSP_FSCTL_FILE_INFO *);
+static NTSTATUS TraceMapRead(FSP_FILE_SYSTEM *, PVOID, PVOID, UINT64, ULONG, PULONG);
+static NTSTATUS TraceMapWrite(FSP_FILE_SYSTEM *, PVOID, PVOID, UINT64, ULONG, BOOLEAN, BOOLEAN,
+                              PULONG, FSP_FSCTL_FILE_INFO *);
 static FSP_FILE_SYSTEM_INTERFACE TraceInterface;
 static NTSTATUS (*OriginalSetDelete)(FSP_FILE_SYSTEM *, PVOID, PCWSTR, BOOLEAN);
 
@@ -303,6 +309,14 @@ static NTSTATUS TestCreateDiagnosticFilesystem(PWSTR Device,
   FSP_FSCTL_VOLUME_PARAMS Diagnostic = *Params;
   if (DiagnosticPurge)
     Diagnostic.FlushAndPurgeOnCleanup = 1;
+  if (DiagnosticTraceMap) {
+    TraceInterface = *Interface;
+    OriginalMapRead = TraceInterface.Read;
+    OriginalMapWrite = TraceInterface.Write;
+    TraceInterface.Read = TraceMapRead;
+    TraceInterface.Write = TraceMapWrite;
+    Interface = &TraceInterface;
+  }
   if (DiagnosticTraceDelete) {
     TraceInterface = *Interface;
     OriginalSetDelete = TraceInterface.SetDelete;
@@ -386,6 +400,7 @@ static BOOL ProbeHandleId(HANDLE H, ULONGLONG *Id) {
 #include "sparse-probe.h"
 #include "large-offset-probe.h"
 #include "purge-mapping-probe.h"
+#include "map-paging-probe.h"
 
 static BOOL ReadDirectoryEaPair(PCWSTR Root, PCWSTR Name, DWORD Size[2]) {
   BOOL Bulk = DirectoryRecord(Root, Name, NULL, NULL, Size);
@@ -437,6 +452,18 @@ static BOOL SetDirectoryProbeEa(PCWSTR Path) {
 #include "retained-directory-probe.h"
 
 int wmain(int argc, wchar_t **argv) {
+  if (argc > 2 && !wcscmp(argv[1], L"--mount-trace-map")) {
+    DiagnosticTraceMap = TRUE;
+    return OverlayProductionMain(argc - 1, argv + 1);
+  }
+  if (argc == 3 && !wcscmp(argv[1], L"--seed-map-paging"))
+    return SeedMapPaging(argv[2]);
+  if (argc == 3 && !wcscmp(argv[1], L"--check-map-paging"))
+    return VerifyMapPaging(argv[2]);
+  if (argc == 7 && !wcscmp(argv[1], L"--map-paging"))
+    return ProbeMapPaging(argv[2], !wcscmp(argv[3], L"-") ? NULL : argv[3],
+                          argv[4], argv[5], !wcscmp(argv[6], L"strict"),
+                          !wcscmp(argv[6], L"prime"));
   if (argc == 5 && !wcscmp(argv[1], L"--retained-directory-rename"))
     return TestRetainedDirectoryRename(argv[2], argv[3], !wcscmp(argv[4], L"parent"));
   if (argc == 3 && !wcscmp(argv[1], L"--check-close-deleted"))

@@ -1,5 +1,6 @@
 /* Test-only barriers and injected backing I/O failures. */
 #include <windows.h>
+#include <winioctl.h>
 #include <aclapi.h>
 #include <sddl.h>
 #include <wchar.h>
@@ -262,6 +263,21 @@ static BOOL WINAPI TestSetKernelSecurity(HANDLE Handle, SECURITY_INFORMATION Inf
   return SetKernelObjectSecurity(Handle, Info, Sd);
 }
 
+static DWORD SparseQueryError, SparseFailAt, SparseQueries;
+
+static BOOL WINAPI TestDeviceIoControl(HANDLE Handle, DWORD Code, LPVOID Input, DWORD InputSize,
+                                       LPVOID Output, DWORD OutputSize, LPDWORD Bytes,
+                                       LPOVERLAPPED Overlapped) {
+  if (SparseFailAt && Code == FSCTL_QUERY_ALLOCATED_RANGES &&
+      ++SparseQueries == SparseFailAt) {
+    *Bytes = 0;
+    SetLastError(SparseQueryError);
+    return FALSE;
+  }
+  return DeviceIoControl(Handle, Code, Input, InputSize, Output, OutputSize, Bytes, Overlapped);
+}
+
+#define DeviceIoControl TestDeviceIoControl
 #define wmain OverlayProductionMain
 #define WriteFile TestWriteFile
 #define MoveFileExW TestMoveFileEx
@@ -280,6 +296,7 @@ static BOOL WINAPI TestSetKernelSecurity(HANDLE Handle, SECURITY_INFORMATION Inf
 #define FindFirstFileExW TestFindFirstFileEx
 #define GetFileAttributesW TestGetFileAttributes
 #include "../ovlfs.c"
+#undef DeviceIoControl
 #undef GetFileAttributesW
 #undef FindFirstFileExW
 #undef FindNextFileW
@@ -3314,6 +3331,8 @@ int wmain(int argc, wchar_t **argv) {
       Result = TestRenameLookupError();
     } else if (!wcscmp(argv[3], L"copy-directory-time")) {
       Result = TestCopyDirectoryMetadata();
+    } else if (!wcscmp(argv[3], L"copy-sparse-failure-retry")) {
+      Result = TestSparseFailureRetry();
     } else if (!wcscmp(argv[3], L"copy-stream-failure")) {
       Result = TestStreamCopy(FALSE);
     } else if (!wcscmp(argv[3], L"copy-stream-success")) {

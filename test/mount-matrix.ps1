@@ -183,6 +183,11 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                     & $copyProbe '--sparse-copy-up' $mount $Lower $Upper $phase
                     if ($LASTEXITCODE -ne 0) { throw "NTFS sparse copy-up regression: $LASTEXITCODE" }
                     Write-Host "PASS sparse copy-up retains holes / $Label / $phase"
+                    if ($phase -eq 'write') {
+                        & $copyProbe $Lower $Upper 'copy-sparse-failure-retry'
+                        if ($LASTEXITCODE -ne 0) { throw "Sparse copy-up fallback/retry regression: $LASTEXITCODE" }
+                        Write-Host 'PASS sparse range-query faults leave no staged file; unsupported query falls back; retry preserves holes'
+                    }
                 }
                 if ($Label -in @('ntfs-ntfs', 'dwarfs-ntfs')) {
                     & $copyProbe '--sparse-allocation' $mount $Upper $phase

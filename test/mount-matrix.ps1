@@ -15,6 +15,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '../scripts/download.ps1')
 . (Join-Path $PSScriptRoot 'overlayfs.ps1')
 . (Join-Path $PSScriptRoot 'posix.ps1')
 . (Join-Path $PSScriptRoot 'restricted-upper.ps1')
@@ -34,13 +35,6 @@ $sdk = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'W
 $bin = Join-Path $sdk 'bin'
 $seed = Join-Path $root 'seed'
 $null = [IO.Directory]::CreateDirectory($seed)
-
-function Get-PinnedFile([string] $Url, [string] $Path, [string] $Sha256) {
-    Invoke-WebRequest -Uri $Url -OutFile $Path
-    if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Sha256) {
-        throw "SHA256 mismatch: $Url"
-    }
-}
 
 function Invoke-Memfs([string] $Name, [scriptblock] $Body, [uint32] $MaxFileBytes = 268435456) {
     $upper = Join-Path $root $Name
@@ -658,7 +652,7 @@ try {
 
     $winfspZip = Join-Path $root $WinFspArchive
     $winfspSuite = Join-Path $root 'winfsp-suite'
-    Get-PinnedFile "https://github.com/winfsp/winfsp/releases/download/$WinFspVersion/$WinFspArchive" $winfspZip $WinFspSha256
+    Get-VerifiedDownload -Uri "https://github.com/winfsp/winfsp/releases/download/$WinFspVersion/$WinFspArchive" -Path $winfspZip -Sha256 $WinFspSha256
     Expand-Archive -LiteralPath $winfspZip -DestinationPath $winfspSuite
     $env:PATH = "$bin;$env:PATH"
 
@@ -730,7 +724,7 @@ try {
     if ($Posix) { Test-NativePosixControl $root $winfspTestExe $copyProbe }
 
     $archive = Join-Path $root $DwarfsArchive
-    Get-PinnedFile "https://github.com/mhx/dwarfs/releases/download/$DwarfsVersion/$DwarfsArchive" $archive $DwarfsSha256
+    Get-VerifiedDownload -Uri "https://github.com/mhx/dwarfs/releases/download/$DwarfsVersion/$DwarfsArchive" -Path $archive -Sha256 $DwarfsSha256
     $dwarfsTools = Join-Path $root 'dwarfs-tools'
     & 7z x $archive "-o$dwarfsTools" -y
     if ($LASTEXITCODE -ne 0) { throw "DwarFS archive extraction failed: $LASTEXITCODE" }
@@ -901,6 +895,10 @@ public static class MatrixWinFsp {
         & (Join-Path $PSScriptRoot 'benchmark/mount.ps1') -OverlayPath $overlayExe `
             -Dwarfs $dwarfsExe[0].FullName -MkDwarfs $mkdwarfsExe[0].FullName -Sdk $sdk -FixtureOwner $owner `
             -WorkDir (Join-Path $root 'benchmark') -ResultPath (Join-Path $env:GITHUB_WORKSPACE 'windows-mount-bench.csv')
+        & (Join-Path $PSScriptRoot 'benchmark/copy-buffer.ps1') -OverlayPath $overlayExe `
+            -Dwarfs $dwarfsExe[0].FullName -MkDwarfs $mkdwarfsExe[0].FullName -Sdk $sdk -FixtureOwner $owner `
+            -WorkDir (Join-Path $root 'buffer-benchmark') `
+            -ResultPath (Join-Path $env:GITHUB_WORKSPACE 'windows-mount-bench.profile-buffer-sweep.csv')
     }
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue

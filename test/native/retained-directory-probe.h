@@ -1,0 +1,95 @@
+static HANDLE OpenRetainedDirectory(PCWSTR Path) {
+  return CreateFileW(Path, FILE_LIST_DIRECTORY, OVL_SHARE, NULL, OPEN_EXISTING,
+                     FILE_FLAG_BACKUP_SEMANTICS, NULL);
+}
+
+static BOOL DirectoryContentsMatch(HANDLE Directory, unsigned Expected, const char *Label) {
+  static PCWSTR Names[] = {L"first.txt", L"second.txt", L"arrived.txt", L"replacement.txt"};
+  union {
+    FILE_ID_BOTH_DIR_INFO Align;
+    BYTE Bytes[4096];
+  } Buffer;
+  unsigned Found = 0;
+  for (UINT Batch = 0; Batch != 8; ++Batch) {
+    FILE_INFO_BY_HANDLE_CLASS Class = Batch ? FileIdBothDirectoryInfo : FileIdBothDirectoryRestartInfo;
+    if (!GetFileInformationByHandleEx(Directory, Class, Buffer.Bytes, sizeof Buffer.Bytes)) {
+      DWORD Error = GetLastError();
+      BOOL Match = (Error == ERROR_NO_MORE_FILES || Error == ERROR_FILE_NOT_FOUND) && Found == Expected;
+      if (!Match)
+        fprintf(stderr, "Directory contents (%s): expected mask 0x%x, got 0x%x (Win32 %lu)\n",
+                Label, Expected, Found, Error);
+      return Match;
+    }
+    for (DWORD Offset = 0;;) {
+      const DWORD Header = FIELD_OFFSET(FILE_ID_BOTH_DIR_INFO, FileName);
+      const FILE_ID_BOTH_DIR_INFO *Entry = (const void *)(Buffer.Bytes + Offset);
+      DWORD Size = Entry->NextEntryOffset ? Entry->NextEntryOffset : sizeof Buffer.Bytes - Offset;
+      DWORD Len = Entry->FileNameLength;
+      if (Size < Header || Size > sizeof Buffer.Bytes - Offset || Len % sizeof(WCHAR) || Len > Size - Header)
+        return FALSE;
+      if (!(Len == sizeof(WCHAR) && Entry->FileName[0] == L'.') &&
+          !(Len == 2 * sizeof(WCHAR) && !wmemcmp(Entry->FileName, L"..", 2))) {
+        UINT I;
+        for (I = 0; I != ARRAYSIZE(Names); ++I)
+          if (Len == wcslen(Names[I]) * sizeof(WCHAR) && !wmemcmp(Entry->FileName, Names[I], Len / sizeof(WCHAR)))
+            break;
+        if (I == ARRAYSIZE(Names) || (Found & (1u << I))) {
+          fprintf(stderr, "Unexpected or duplicate directory entry (%s): %.*ls\n", Label,
+                  (int)(Len / sizeof(WCHAR)), Entry->FileName);
+          return FALSE;
+        }
+        Found |= 1u << I;
+      }
+      if (!Entry->NextEntryOffset)
+        break;
+      if (Size % 8 || Size >= sizeof Buffer.Bytes - Offset - Header)
+        return FALSE;
+      Offset += Size;
+    }
+  }
+  return FALSE;
+}
+
+static BOOL CreateRetainedDirectoryEntry(PCWSTR Parent, PCWSTR Name) {
+  PWSTR Path = StrCat3(Parent, L"\\", Name);
+  if (!Path)
+    return FALSE;
+  HANDLE File = CreateFileW(Path, GENERIC_WRITE, OVL_SHARE, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+  free(Path);
+  return File != INVALID_HANDLE_VALUE && CloseHandle(File);
+}
+
+static int TestRetainedDirectoryRename(PCWSTR Source, PCWSTR Destination) {
+  HANDLE Held = OpenRetainedDirectory(Source);
+  HANDLE FreshSource = INVALID_HANDLE_VALUE, FreshDestination = INVALID_HANDLE_VALUE;
+  int Step = 1;
+  if (Held == INVALID_HANDLE_VALUE || !DirectoryContentsMatch(Held, 3, "initial"))
+    goto Done;
+  Step = 2;
+  if (!MoveFileExW(Source, Destination, MOVEFILE_WRITE_THROUGH) ||
+      !CreateDirectoryW(Source, NULL) ||
+      !CreateRetainedDirectoryEntry(Source, L"replacement.txt") ||
+      !CreateRetainedDirectoryEntry(Destination, L"arrived.txt"))
+    goto Done;
+  Step = 3;
+  FreshSource = OpenRetainedDirectory(Source);
+  FreshDestination = OpenRetainedDirectory(Destination);
+  if (FreshSource == INVALID_HANDLE_VALUE || FreshDestination == INVALID_HANDLE_VALUE ||
+      !DirectoryContentsMatch(FreshSource, 8, "fresh old name") ||
+      !DirectoryContentsMatch(FreshDestination, 7, "fresh destination"))
+    goto Done;
+  Step = 4;
+  /* The new child was added after the first enumeration, so cached old results cannot pass. */
+  if (DirectoryContentsMatch(Held, 7, "retained after rename"))
+    Step = 0;
+Done:
+  if (Step)
+    fprintf(stderr, "Retained directory rename failed at step %d: Win32 %lu\n", Step, GetLastError());
+  if (FreshDestination != INVALID_HANDLE_VALUE)
+    CloseHandle(FreshDestination);
+  if (FreshSource != INVALID_HANDLE_VALUE)
+    CloseHandle(FreshSource);
+  if (Held != INVALID_HANDLE_VALUE)
+    CloseHandle(Held);
+  return Step;
+}

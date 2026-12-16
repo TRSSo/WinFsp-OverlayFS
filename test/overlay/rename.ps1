@@ -269,3 +269,23 @@ function Test-LateLowerDirectoryRename($Mount, $Lower, $Upper, $CopyProbe, $Labe
     Assert-Content $Lower 'rename-late-target\from-lower.txt' 'lower destination'
     Write-Host "PASS late lower directory collision rejected and opaque target preserved / $Label / $phase"
 }
+
+function Test-RetainedDirectoryRename($Mount, $Lower, $Probe, $Phase, $Label) {
+    $cases = if ($Lower) { @('upper', 'merged') } else { @('native') }
+    foreach ($kind in $cases) {
+        $leaf = "retained-dir-$Phase-$kind"
+        $from = Join-Path $Mount $leaf
+        $to = Join-Path $Mount "$leaf-moved"
+        if ($kind -ne 'merged') {
+            $null = [IO.Directory]::CreateDirectory($from)
+            [IO.File]::WriteAllText((Join-Path $from 'first.txt'), 'first')
+        }
+        [IO.File]::WriteAllText((Join-Path $from 'second.txt'), 'second')
+        & $Probe '--retained-directory-rename' $from $to
+        if ($LASTEXITCODE -ne 0) {
+            throw "Retained directory rename failed / $Label / $Phase / $kind ($LASTEXITCODE)"
+        }
+        if ($kind -eq 'merged') { Assert-Content (Join-Path $Lower $leaf) 'first.txt' 'first' }
+        Write-Host "PASS restarted enumeration follows the directory handle, not the reused name / $Label / $Phase / $kind"
+    }
+}

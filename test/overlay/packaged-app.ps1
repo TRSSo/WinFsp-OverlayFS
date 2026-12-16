@@ -331,15 +331,54 @@ function Test-PackagedAppProfiles($Root, $Lower, $OverlayExe, $MemfsUpper) {
     foreach ($profile in $profiles) { Wait-Path $profile.Ready $null -Unmounted }
 }
 
+function New-PackagedAppImage($Seed, $Image, $MkDwarfs, $Owner, $Group) {
+    # Grant execute only in the application images, not in the general fixture.
+    & $MkDwarfs -i $Seed -o $Image "--set-owner=$Owner" "--set-group=$Group" '--chmod=u+w,a+x'
+    if ($LASTEXITCODE -ne 0) { throw "Could not create application image: $Image" }
+}
+
+function Test-PackagedAppUpgrade($Mount, $NewLower, $Backend) {
+    $saved = if ($Backend -eq 'ntfs') { 'ntfs-user' } else { 'memfs-user' }
+    $visible = Join-Path $Mount 'packaged-app'
+    $factory = Join-Path $NewLower 'packaged-app'
+    Invoke-PackagedApp $Mount @($saved, '-') "$Backend / upgraded image"
+    Invoke-PackagedSqlite $Mount @('read', 'factory,saved,cross-process,crash-committed')
+    Assert-Content $visible 'settings-interrupted.ini' 'saved-after-restart'
+    Assert-Content $factory 'settings.ini' 'factory-v2'
+    Invoke-PackagedSqlite $NewLower @('read', 'factory')
+    Assert-Content $visible 'assets\release.txt' 'version-2'
+    Assert-Content $visible 'assets\new.txt' 'new-in-v2'
+    Assert-Content $factory 'assets\optional.txt' 'optional-v2'
+    foreach ($leaf in @('assets\legacy.txt', 'assets\optional.txt')) {
+        if (Test-Path -LiteralPath (Join-Path $visible $leaf)) {
+            throw "Image update unexpectedly revealed $leaf / $Backend"
+        }
+    }
+    Write-Host "PASS image upgrade keeps user config, SQLite and deletions; picks up new assets / $Backend"
+}
+
 function Test-PackagedDwarfsApp($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $Owner, $Group) {
     $appSeed = [IO.Directory]::CreateDirectory((Join-Path $Root 'application-seed')).FullName
     New-PackagedAppFixture $appSeed (Join-Path $Root 'app-fixture-build')
     $image = Join-Path $Root 'application.dwarfs'
-    # Grant execute in this image only. The general filesystem fixture keeps
-    # its existing permissions. Windows image loading enforces the mode bits.
-    & $MkDwarfs -i $appSeed -o $image "--set-owner=$Owner" "--set-group=$Group" '--chmod=u+w,a+x'
-    if ($LASTEXITCODE -ne 0) { throw 'Could not create packaged application image' }
+    $assets = Join-Path $appSeed 'packaged-app\assets'
+    [IO.File]::WriteAllText((Join-Path $assets 'release.txt'), 'version-1')
+    [IO.File]::WriteAllText((Join-Path $assets 'legacy.txt'), 'only-in-v1')
+    [IO.File]::WriteAllText((Join-Path $assets 'optional.txt'), 'optional-v1')
+    New-PackagedAppImage $appSeed $image $MkDwarfs $Owner $Group
     $hash = (Get-FileHash -LiteralPath $image).Hash
+
+    $upgradeSeed = Join-Path $Root 'application-upgrade-seed'
+    Copy-Item -LiteralPath $appSeed -Destination $upgradeSeed -Recurse
+    $upgradeAssets = Join-Path $upgradeSeed 'packaged-app\assets'
+    [IO.File]::WriteAllText((Join-Path $upgradeSeed 'packaged-app\settings.ini'), 'factory-v2')
+    [IO.File]::WriteAllText((Join-Path $upgradeAssets 'release.txt'), 'version-2')
+    [IO.File]::WriteAllText((Join-Path $upgradeAssets 'optional.txt'), 'optional-v2')
+    [IO.File]::WriteAllText((Join-Path $upgradeAssets 'new.txt'), 'new-in-v2')
+    [IO.File]::Delete((Join-Path $upgradeAssets 'legacy.txt'))
+    $upgradeImage = Join-Path $Root 'application-upgrade.dwarfs'
+    New-PackagedAppImage $upgradeSeed $upgradeImage $MkDwarfs $Owner $Group
+    $upgradeHash = (Get-FileHash -LiteralPath $upgradeImage).Hash
     $rollbackDigest = (Get-FileHash -LiteralPath (Join-Path $appSeed 'packaged-app\rollback.sqlite3')).Hash
     Test-PackagedSqliteRollbackCrash $appSeed $appSeed $rollbackDigest 'direct NTFS'
     Test-PackagedSqliteRollbackRecovery $appSeed $appSeed 'direct NTFS'
@@ -349,15 +388,31 @@ function Test-PackagedDwarfsApp($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $Owner, 
     $leaf = 'packaged-app\ovl-fixture.exe'
     $lowerReady = Join-Path $lower $leaf
     $dwarfsChild = Start-Filesystem $Dwarfs @($image, 'application-lower', '-o', 'case_insensitive')
+    $upgradeLower = Join-Path $Root 'application-upgrade-lower'
+    $upgradeReady = Join-Path $upgradeLower $leaf
+    $upgradeChild = $null
     $oneCase = {
         param($Backing, $Backend, $Phase)
         $mount = if ($Phase -eq 'remount') { 'O:' } else { Join-Path $Root "application-$Backend-view" }
         $mountRoot = if ($mount -eq 'O:') { 'O:\' } else { $mount }
         $ready = [IO.Path]::Combine($mountRoot, $leaf)
-        $overlay = Start-Filesystem $OverlayExe @('-l', $lower, '-u', $Backing, '-m', $mount)
+        $backingLower = if ($Phase -eq 'upgrade') { $upgradeLower } else { $lower }
+        $overlay = Start-Filesystem $OverlayExe @('-l', $backingLower, '-u', $Backing, '-m', $mount)
         try {
             Wait-Path $ready $overlay
-            Test-PackagedAppFixture $mountRoot $lower $Backing "dwarfs-$Backend" $Phase
+            if ($Phase -eq 'upgrade') {
+                Test-PackagedAppUpgrade $mountRoot $backingLower $Backend
+            } else {
+                Test-PackagedAppFixture $mountRoot $lower $Backing "dwarfs-$Backend" $Phase
+                if ($Phase -eq 'write') {
+                    $optional = 'packaged-app\assets\optional.txt'
+                    Assert-Content $mountRoot $optional 'optional-v1'
+                    [IO.File]::Delete((Join-Path $mountRoot $optional))
+                    if (Test-Path -LiteralPath (Join-Path $mountRoot $optional)) {
+                        throw "Optional lower asset was not hidden / $Backend"
+                    }
+                }
+            }
         } finally {
             Stop-Filesystem $overlay
         }
@@ -365,16 +420,20 @@ function Test-PackagedDwarfsApp($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $Owner, 
     }
     try {
         Wait-Path $lowerReady $dwarfsChild
+        $upgradeChild = Start-Filesystem $Dwarfs @($upgradeImage, 'application-upgrade-lower', '-o', 'case_insensitive')
+        Wait-Path $upgradeReady $upgradeChild
         Invoke-PackagedApp $lower @('factory', '-') 'direct DwarFS'
         Invoke-PackagedSqlite $lower @('read', 'factory')
         Write-Host 'PASS direct DwarFS launches executable and adjacent DLL'
         $upper = [IO.Directory]::CreateDirectory((Join-Path $Root 'application-ntfs-upper')).FullName
         & $oneCase $upper 'ntfs' 'write'
         & $oneCase $upper 'ntfs' 'remount'
+        & $oneCase $upper 'ntfs' 'upgrade'
         Invoke-Memfs 'application-memfs-upper' -Body {
             param($Upper)
             & $oneCase $Upper 'memfs-live' 'write'
             & $oneCase $Upper 'memfs-live' 'remount'
+            & $oneCase $Upper 'memfs-live' 'upgrade'
         }
         Invoke-Memfs 'application-memfs-upper' -Body {
             param($Upper)
@@ -393,8 +452,13 @@ function Test-PackagedDwarfsApp($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $Owner, 
         }
         Assert-Content (Join-Path $lower 'packaged-app') 'settings.ini' 'factory'
     } finally {
+        if ($upgradeChild) { Stop-Filesystem $upgradeChild }
         Stop-Filesystem $dwarfsChild
     }
+    Wait-Path $upgradeReady $null -Unmounted
     Wait-Path $lowerReady $null -Unmounted
-    if ((Get-FileHash -LiteralPath $image).Hash -ne $hash) { throw 'Packaged application source image changed' }
+    if ((Get-FileHash -LiteralPath $image).Hash -ne $hash -or
+        (Get-FileHash -LiteralPath $upgradeImage).Hash -ne $upgradeHash) {
+        throw 'Packaged application source image changed'
+    }
 }

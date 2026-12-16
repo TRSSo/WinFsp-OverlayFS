@@ -97,6 +97,23 @@ static VOID Usage(void) {
                   "  -D <文件>     调试日志文件 (标准错误用 -)\n");
 }
 
+/* Numeric mount parameters are unsigned decimal Windows ULONG values. */
+static BOOLEAN ParseMountNumber(PCWSTR Text, PULONG Value) {
+  ULONG Result = 0;
+  if (!*Text)
+    return FALSE;
+  for (; *Text; Text++) {
+    if (*Text < L'0' || *Text > L'9')
+      return FALSE;
+    ULONG Digit = (ULONG)(*Text - L'0');
+    if (Result > (ULONG_MAX - Digit) / 10)
+      return FALSE;
+    Result = Result * 10 + Digit;
+  }
+  *Value = Result;
+  return TRUE;
+}
+
 /* 程序主入口，解析参数、初始化 WinFsp 并启动文件系统 */
 int wmain(int argc, wchar_t **argv) {
   setlocale(LC_ALL, ".UTF-8");
@@ -122,17 +139,19 @@ int wmain(int argc, wchar_t **argv) {
       LowerArg = argv[++i];
     else if (wcscmp(argv[i], L"-m") == 0)
       MountPoint = argv[++i];
-    else if (wcscmp(argv[i], L"-i") == 0)
-      InfoTimeout = _wtoi(argv[++i]);
-    else if (wcscmp(argv[i], L"-t") == 0)
-      Threads = _wtoi(argv[++i]);
-    else if (wcscmp(argv[i], L"-d") == 0)
-      DebugLog = _wtoi(argv[++i]);
     else if (wcscmp(argv[i], L"-D") == 0)
       DebugLogFile = argv[++i];
     else {
-      Usage();
-      return 2;
+      PULONG Value = wcscmp(argv[i], L"-i") == 0 ? &InfoTimeout :
+                     wcscmp(argv[i], L"-t") == 0 ? &Threads :
+                     wcscmp(argv[i], L"-d") == 0 ? &DebugLog : NULL;
+      if (!Value || !ParseMountNumber(argv[i + 1], Value)) {
+        Usage();
+        if (Value)
+          fprintf(stderr, "无效的数值参数: %ls（需要 0 到 4294967295 的十进制整数）\n", argv[i]);
+        return 2;
+      }
+      i++;
     }
   }
   if (!UpperArg || !LowerArg) {

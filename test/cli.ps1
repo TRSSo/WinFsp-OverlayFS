@@ -27,7 +27,19 @@ try {
     Assert-OverlayUsage -ExpectedExitCode 2 -Arguments @()
     Assert-OverlayUsage -ExpectedExitCode 2 -Arguments @('-u')
     Assert-OverlayUsage -ExpectedExitCode 2 -Arguments @('--not-an-option', 'unused')
-    Write-Host "PASS CLI help, invalid arguments, and compiled version: $Version (4 cases)"
+    $cases = 4
+    foreach ($option in @('-i', '-t', '-d')) {
+        # With -h after the value, a parser rejection exits before help.
+        foreach ($valid in @('0', '1000', '4294967295')) {
+            Assert-OverlayUsage -ExpectedExitCode 0 -Arguments @($option, $valid, '-h')
+            $cases++
+        }
+        foreach ($invalid in @('', '-1', '+1', '1junk', 'abc', '4294967296')) {
+            Assert-OverlayUsage -ExpectedExitCode 2 -Arguments @($option, $invalid, '-h')
+            $cases++
+        }
+    }
+    Write-Host "PASS CLI help, argument validation, and compiled version: $Version ($cases cases)"
 } finally {
     $env:PATH = $originalPath
 }

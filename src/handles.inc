@@ -222,8 +222,52 @@ static BOOLEAN IsOpaqueTag(DWORD Tag) {
 
 static DWORD VisibleGuidTag(HANDLE Handle, BOOLEAN Async);
 
-/* 从句柄获取文件信息并填充到 FSP_FSCTL_FILE_INFO 结构 */
-static NTSTATUS GetFileInfoFromHandle(HANDLE h, FSP_FSCTL_FILE_INFO *Fi) {
+/* User-mode layout of the fixed FileAllInformation prefix and name tail. */
+enum { OVL_FILE_ALL_CLASS = 18 };
+typedef struct {
+  FILE_BASIC_INFO Basic;
+  struct { LARGE_INTEGER Allocation, Eof; ULONG Links; BOOLEAN DeletePending, Directory; } Standard;
+  LARGE_INTEGER Index;
+  ULONG Ea, Access;
+  LARGE_INTEGER Position;
+  ULONG Mode, Alignment, NameBytes;
+  WCHAR Name[1024];
+} OVL_FILE_ALL_INFO;
+C_ASSERT(FIELD_OFFSET(OVL_FILE_ALL_INFO, Name) == 100);
+
+static BOOL TryFileAllInfo(HANDLE h, FSP_FSCTL_FILE_INFO *Fi) {
+  OVL_FILE_ALL_INFO Info;
+  IO_STATUS_BLOCK Io = {0};
+  const ULONG Prefix = FIELD_OFFSET(OVL_FILE_ALL_INFO, Name);
+  /* A long name or a backing filesystem without this class uses the original
+     queries. Keep reparse tag handling on that path as well. */
+  if (!g_QueryInfo ||
+      g_QueryInfo(h, &Io, &Info, sizeof Info, (FILE_INFORMATION_CLASS)OVL_FILE_ALL_CLASS) != STATUS_SUCCESS ||
+      Io.Information < Prefix || Io.Information > sizeof Info ||
+      Info.NameBytes > Io.Information - Prefix || Info.NameBytes % sizeof(WCHAR) ||
+      !Info.Basic.FileAttributes || (Info.Basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+      !Info.Basic.ChangeTime.QuadPart || Info.Standard.Eof.QuadPart < 0)
+    return FALSE;
+
+  memset(Fi, 0, sizeof *Fi);
+  UINT64 Size = (UINT64)Info.Standard.Eof.QuadPart;
+  Fi->FileAttributes = Info.Basic.FileAttributes;
+  Fi->FileSize = Size;
+  Fi->AllocationSize = (Size + g_AllocUnit - 1) & ~(g_AllocUnit - 1);
+  if (!(Fi->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+      Info.Standard.Allocation.QuadPart >= 0 && (UINT64)Info.Standard.Allocation.QuadPart >= Size)
+    Fi->AllocationSize = (UINT64)Info.Standard.Allocation.QuadPart;
+  Fi->CreationTime = (UINT64)Info.Basic.CreationTime.QuadPart;
+  Fi->LastAccessTime = (UINT64)Info.Basic.LastAccessTime.QuadPart;
+  Fi->LastWriteTime = (UINT64)Info.Basic.LastWriteTime.QuadPart;
+  Fi->ChangeTime = (UINT64)Info.Basic.ChangeTime.QuadPart;
+  Fi->IndexNumber = (UINT64)Info.Index.QuadPart;
+  if (g_UpperHasEas && Info.Ea > sizeof(ULONG))
+    Fi->EaSize = Info.Ea - sizeof(ULONG);
+  return TRUE;
+}
+
+static NTSTATUS GetFileInfoFromHandleLegacy(HANDLE h, FSP_FSCTL_FILE_INFO *Fi) {
   BY_HANDLE_FILE_INFORMATION Bh;
   memset(Fi, 0, sizeof *Fi);
   if (!GetFileInformationByHandle(h, &Bh))
@@ -265,6 +309,11 @@ static NTSTATUS GetFileInfoFromHandle(HANDLE h, FSP_FSCTL_FILE_INFO *Fi) {
       Fi->AllocationSize = (UINT64)Info.AllocationSize.QuadPart;
   }
   return STATUS_SUCCESS;
+}
+
+/* 从句柄获取文件信息并填充到 FSP_FSCTL_FILE_INFO 结构 */
+static NTSTATUS GetFileInfoFromHandle(HANDLE h, FSP_FSCTL_FILE_INFO *Fi) {
+  return TryFileAllInfo(h, Fi) ? STATUS_SUCCESS : GetFileInfoFromHandleLegacy(h, Fi);
 }
 
 /* Without a normalized name WinFsp upcases its internal path; a later

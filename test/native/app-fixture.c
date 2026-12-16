@@ -60,12 +60,34 @@ static BOOL SaveConfigWithBackup(PCWSTR Path, PCWSTR Temp, PCWSTR Backup, const 
     return FALSE;
 }
 
+static BOOL TestInterruptedSave(PCWSTR Directory, const char *Mode, const char *ReadyName) {
+    WCHAR Config[MAX_PATH], Temp[MAX_PATH];
+    if (swprintf_s(Config, ARRAYSIZE(Config), L"%ls\\settings-interrupted.ini", Directory) < 0 ||
+        swprintf_s(Temp, ARRAYSIZE(Temp), L"%ls\\settings-interrupted.tmp", Directory) < 0 ||
+        !ReadExpected(Config, "factory"))
+        return FALSE;
+    if (!strcmp(Mode, "stage")) {
+        HANDLE Ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, ReadyName);
+        if (!Ready)
+            return FALSE;
+        /* The temp file is flushed and closed, but the target is not replaced. */
+        BOOL Ok = WriteConfig(Temp, "partial", CREATE_NEW) && SetEvent(Ready);
+        CloseHandle(Ready);
+        if (Ok)
+            Sleep(INFINITE);
+        return FALSE;
+    }
+    return !strcmp(Mode, "retry") && ReadExpected(Temp, "partial") && DeleteFileW(Temp) &&
+           SaveConfigByRename(Config, Temp, "saved-after-restart") &&
+           ReadExpected(Config, "saved-after-restart") && ConfigPathMissing(Temp);
+}
+
 int main(int argc, char **argv) {
     WCHAR Directory[MAX_PATH], DllPath[MAX_PATH], Loaded[MAX_PATH];
     WCHAR Resource[MAX_PATH], Config[MAX_PATH], Atomic[MAX_PATH], Temp[MAX_PATH];
     WCHAR Replace[MAX_PATH], ReplaceTemp[MAX_PATH], Backup[MAX_PATH];
     DWORD Length = GetModuleFileNameW(NULL, Directory, ARRAYSIZE(Directory));
-    if (argc != 3 || !Length || Length >= ARRAYSIZE(Directory))
+    if ((argc != 3 && argc != 4) || !Length || Length >= ARRAYSIZE(Directory))
         return 1;
     PWSTR Slash = wcsrchr(Directory, L'\\');
     if (!Slash)
@@ -89,6 +111,12 @@ int main(int argc, char **argv) {
         return 4;
     if (!ReadExpected(Resource, "dwarfs asset"))
         return 5;
+    if (argc == 4) {
+        if (TestInterruptedSave(Directory, argv[2], argv[3]))
+            return 0;
+        fprintf(stderr, "Interrupted config save fixture failed: %s / Win32 %lu\n", argv[2], GetLastError());
+        return 13;
+    }
     if (!ReadExpected(Config, argv[1]))
         return 6;
     if (strcmp(argv[2], "-") && (!WriteConfig(Config, argv[2], TRUNCATE_EXISTING) || !ReadExpected(Config, argv[2])))

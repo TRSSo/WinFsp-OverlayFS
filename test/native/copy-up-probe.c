@@ -452,6 +452,12 @@ static BOOL SetDirectoryProbeEa(PCWSTR Path) {
 #include "retained-directory-probe.h"
 
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 7 && !wcscmp(argv[1], L"--probe-writable-map"))
+    return ProbeWritableMapping(argv[2], !wcscmp(argv[3], L"-") ? NULL : argv[3],
+                                argv[4], argv[5], !wcscmp(argv[6], L"strict"),
+                                !wcscmp(argv[6], L"prime"));
+  if (argc == 4 && !wcscmp(argv[1], L"--check-writable-map"))
+    return CheckWritableProbeAfterRemount(argv[2], argv[3]);
   if (argc == 7 && !wcscmp(argv[1], L"--publish-with-live-map"))
     return TestPublishWithLiveMap(argv[2], !wcscmp(argv[3], L"-") ? NULL : argv[3], argv[4], argv[5],
                                   !wcscmp(argv[6], L"already-copied"));

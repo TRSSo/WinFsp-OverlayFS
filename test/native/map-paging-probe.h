@@ -190,3 +190,99 @@ Done:
   free(Staged);
   return Step;
 }
+
+/* Mix an ordinary write and a mapped write into adjacent bytes of one page.
+   Two distant pages tell us whether writeback changed anything outside it. */
+static BOOL ReadWritableProbePair(PCWSTR Path, BYTE Pair[2], BYTE Distant) {
+  HANDLE H = CreateFileW(Path, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (H == INVALID_HANDLE_VALUE)
+    return FALSE;
+  BYTE B, C;
+  BOOL Ok = MapByteIo(H, MapOffsets[0], Pair, FALSE) &&
+            MapByteIo(H, MapOffsets[0] + 1, Pair + 1, FALSE) &&
+            MapByteIo(H, MapOffsets[1], &B, FALSE) && B == Distant &&
+            MapByteIo(H, MapOffsets[2], &C, FALSE) && C == Distant;
+  CloseHandle(H);
+  return Ok;
+}
+
+static int CheckWritableProbeAfterRemount(PCWSTR Path, PCWSTR Hex) {
+  BYTE Pair[2];
+  unsigned First, Second;
+  if (swscanf_s(Hex, L"%2x%2x", &First, &Second) != 2 ||
+      !ReadWritableProbePair(Path, Pair, 'P') || Pair[0] != First || Pair[1] != Second)
+    return 1;
+  HANDLE Section = OpenProbeSection(Path);
+  SIZE_T Index = 0;
+  PBYTE View = Section ? LargeSparseMapView(Section, FILE_MAP_READ, MapOffsets[0] + 1, &Index) : NULL;
+  BYTE A, B;
+  BOOL Ok = ReadProbePage(View, Index - 1, &A) && A == First &&
+            ReadProbePage(View, Index, &B) && B == Second;
+  if (View) UnmapViewOfFile(View);
+  if (Section) CloseHandle(Section);
+  return !Ok;
+}
+
+static int ProbeWritableMapping(PCWSTR Path, PCWSTR Lower, PCWSTR Backing, PCWSTR Label, BOOL Strict, BOOL Prime) {
+  HANDLE Writer = INVALID_HANDLE_VALUE, Old = NULL, Writable = NULL;
+  PBYTE A = NULL, B = NULL;
+  SIZE_T IndexA = 0, IndexB = 0;
+  DWORD FlushViewError = 0, FlushFileError = 0;
+  BYTE Warm, Before = 0, Upper[2] = {0}, Mounted[2] = {0}, Original[2] = {0};
+  int Step = 1;
+  if (Prime) {
+    HANDLE H = CreateFileW(Path, GENERIC_READ | GENERIC_WRITE, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+    if (H == INVALID_HANDLE_VALUE)
+      goto Done;
+    CloseHandle(H);
+  }
+  Old = OpenProbeSection(Path);
+  A = Old ? LargeSparseMapView(Old, FILE_MAP_READ, MapOffsets[0], &IndexA) : NULL;
+  if (!ReadProbePage(A, IndexA, &Warm) || Warm != 'L' ||
+      (Lower && !Prime && (GetFileAttributesW(Backing) != INVALID_FILE_ATTRIBUTES || !MissingPath(GetLastError()))))
+    goto Done;
+  Step = 2;
+  if (!WriteMapProbeBytes(Path, OPEN_EXISTING, 'P'))
+    goto Done;
+
+  Step = 3;
+  Writer = CreateFileW(Path, GENERIC_READ | GENERIC_WRITE, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  if (Writer == INVALID_HANDLE_VALUE)
+    goto Done;
+  Writable = CreateFileMappingW(Writer, NULL, PAGE_READWRITE, 0, 0, NULL);
+  B = Writable ? LargeSparseMapView(Writable, FILE_MAP_WRITE, MapOffsets[0] + 1, &IndexB) : NULL;
+  if (!ReadProbePage(B, IndexB - 1, &Before) || (Before != 'P' && Before != 'L'))
+    goto Done;
+  __try {
+    ((volatile BYTE *)B)[IndexB] = 'M';
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    goto Done;
+  }
+
+  Step = 4;
+  if (!FlushViewOfFile(B, IndexB + 1))
+    FlushViewError = GetLastError();
+  if (!FlushFileBuffers(Writer))
+    FlushFileError = GetLastError();
+  Step = 0;
+Done:
+  if (Step)
+    fprintf(stderr, "Writable mapping probe %ls failed at step %d: Win32 %lu\n", Label, Step, GetLastError());
+  if (B) UnmapViewOfFile(B);
+  if (A) UnmapViewOfFile(A);
+  if (Writable) CloseHandle(Writable);
+  if (Old) CloseHandle(Old);
+  if (Writer != INVALID_HANDLE_VALUE) CloseHandle(Writer);
+  if (Step)
+    return Step;
+  if (!ReadWritableProbePair(Backing, Upper, 'P') || !ReadWritableProbePair(Path, Mounted, 'P') ||
+      (Lower && (!ReadWritableProbePair(Lower, Original, 'L') || Original[0] != 'L' || Original[1] != 0)))
+    return 5;
+  printf("Writable map %ls: mapped-before=%02X flush-view=%lu flush-file=%lu backing=%02X%02X mounted=%02X%02X\n",
+         Label, Before, FlushViewError, FlushFileError, Upper[0], Upper[1], Mounted[0], Mounted[1]);
+  if (Strict || Prime)
+    return !(Before == 'P' && !FlushViewError && !FlushFileError &&
+             Upper[0] == 'P' && Upper[1] == 'M' && Mounted[0] == 'P' && Mounted[1] == 'M');
+  return !((Upper[0] == 'P' && (Upper[1] == 0 || Upper[1] == 'M')) ||
+           (Upper[0] == 'L' && Upper[1] == 'M'));
+}

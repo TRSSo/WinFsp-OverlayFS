@@ -1,3 +1,16 @@
+function Assert-CopyUpUnsupported([string] $Case, [scriptblock] $Operation) {
+    try {
+        & $Operation
+    } catch {
+        $code = $_.Exception.GetBaseException().HResult -band 0xffff
+        # Invalid function/name, not supported, or EAs not supported.
+        if ($code -notin @(1, 50, 123, 282)) { throw }
+        Write-Host "Copy-up refused unsupported metadata / $Case / error=$code"
+        return
+    }
+    throw "Unrepresentable metadata did not block copy-up: $Case"
+}
+
 # Stock WinFsp passthrough provides persistent ACLs, but not ADS or EA.
 function Test-RestrictedUpper {
     if ([IO.DriveInfo]::GetDrives().Name -contains 'P:\') { throw 'Test drive P: is already occupied' }
@@ -29,6 +42,14 @@ function Test-RestrictedUpper {
     Set-Content -LiteralPath (Join-Path $lower 'with-stream') -Stream payload -Value 'lower ADS' -NoNewline
     & $copyProbe '--native-ea' 'set' (Join-Path $lower 'with-ea')
     if ($LASTEXITCODE -ne 0) { throw 'Could not initialize lower EA fixture' }
+    foreach ($name in @('dir-plain', 'dir-with-stream', 'dir-with-ea')) {
+        $dir = Join-Path $lower $name
+        $null = [IO.Directory]::CreateDirectory($dir)
+        [IO.File]::WriteAllText((Join-Path $dir 'child.txt'), $name)
+    }
+    Invoke-DirectoryStreamProbe $copyProbe 'set' (Join-Path $lower 'dir-with-stream') 'payload' 'lower directory ADS'
+    & $copyProbe '--native-ea' 'set' (Join-Path $lower 'dir-with-ea')
+    if ($LASTEXITCODE -ne 0) { throw 'Could not initialize lower directory EA fixture' }
     [IO.File]::WriteAllText((Join-Path $backing '.ready'), 'ready')
     [IO.File]::WriteAllText((Join-Path $backing 'plain-upper'), 'upper')
     $pass = Start-Filesystem $exe @('-p', $backing, '-m', 'P:')
@@ -41,19 +62,12 @@ function Test-RestrictedUpper {
             if ($LASTEXITCODE -ne 0) { throw "Restricted upper capability check failed: $LASTEXITCODE" }
             foreach ($name in @('with-stream', 'with-ea')) {
                 Assert-Content $mount $name $name
-                $opened = $false
-                try {
+                Assert-CopyUpUnsupported $name {
                     $handle = [IO.File]::Open((Join-Path $mount $name), [IO.FileMode]::Open, [IO.FileAccess]::Write)
                     $handle.Dispose()
-                    $opened = $true
-                } catch {
-                    $errorCode = $_.Exception.GetBaseException().HResult -band 0xffff
-                    # Not supported, invalid function/name, or EAs not supported.
-                    if ($errorCode -notin @(1, 50, 123, 282)) { throw }
-                    Write-Host "Copy-up refused unsupported metadata / $name / error=$errorCode"
                 }
-                if ($opened -or [IO.File]::Exists((Join-Path $backing $name))) {
-                    throw "Unrepresentable metadata did not block copy-up: $name"
+                if ([IO.File]::Exists((Join-Path $backing $name))) {
+                    throw "Failed copy-up published an upper file: $name"
                 }
                 Assert-Content $lower $name $name
             }
@@ -62,7 +76,39 @@ function Test-RestrictedUpper {
             }
             & $copyProbe '--native-ea' 'check' (Join-Path $lower 'with-ea')
             if ($LASTEXITCODE -ne 0) { throw 'Failed copy-up modified the lower EA' }
-            $staging = Join-Path $backing "$([char]0xF03A)copy-up$([char]0xF02E)"
+            $markers = Join-Path $backing "$([char]0xF03A)whiteout$([char]0xF02E)"
+            foreach ($name in @('dir-with-stream', 'dir-with-ea')) {
+                $srcDir = Join-Path $mount $name
+                $dstDir = Join-Path $mount "$name-moved"
+                Assert-CopyUpUnsupported "$name/new child" {
+                    [IO.File]::WriteAllText((Join-Path $srcDir 'new.txt'), 'not published')
+                }
+                Assert-CopyUpUnsupported "$name/rename" {
+                    [IO.Directory]::Move($srcDir, $dstDir)
+                }
+                if ([IO.Directory]::Exists((Join-Path $backing $name)) -or
+                    [IO.Directory]::Exists((Join-Path $backing "$name-moved")) -or
+                    [IO.Directory]::Exists($dstDir) -or
+                    [IO.File]::Exists((Join-Path $srcDir 'new.txt')) -or
+                    [IO.File]::Exists((Join-Path $markers $name))) {
+                    throw "Failed directory copy-up published a mutation: $name"
+                }
+                Assert-Content $srcDir 'child.txt' $name
+                Assert-Content (Join-Path $lower $name) 'child.txt' $name
+            }
+            Invoke-DirectoryStreamProbe $copyProbe 'check' (Join-Path $lower 'dir-with-stream') 'payload' 'lower directory ADS'
+            & $copyProbe '--native-ea' 'check' (Join-Path $lower 'dir-with-ea')
+            if ($LASTEXITCODE -ne 0) { throw 'Failed copy-up modified the lower directory EA' }
+
+            [IO.File]::WriteAllText((Join-Path $mount 'dir-plain\new.txt'), 'upper child')
+            Assert-Content $backing 'dir-plain\new.txt' 'upper child'
+            Assert-Content $mount 'dir-plain\child.txt' 'dir-plain'
+            if ([IO.File]::Exists((Join-Path $lower 'dir-plain\new.txt'))) {
+                throw 'Creating a child modified the lower directory'
+            }
+            Write-Host 'PASS directory ADS/EA rejection, no directory or whiteout publication, and plain child creation'
+
+            $staging = Join-Path $backing (Get-CopyStageName)
             if ([IO.Directory]::Exists($staging) -and @(Get-ChildItem -LiteralPath $staging -Force).Count) {
                 throw 'Failed copy-up left a staging entry'
             }
@@ -70,7 +116,6 @@ function Test-RestrictedUpper {
             [IO.File]::AppendAllText((Join-Path $mount 'plain'), ' updated')
             Assert-Content $backing 'plain' 'plain updated'
             Assert-Content $lower 'plain' 'plain'
-            $markers = Join-Path $backing "$([char]0xF03A)whiteout$([char]0xF02E)"
             foreach ($name in @('hide-a', 'hide-b')) {
                 [IO.File]::Delete((Join-Path $mount $name))
                 if ([IO.File]::Exists((Join-Path $mount $name)) -or

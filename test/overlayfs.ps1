@@ -392,7 +392,10 @@ function Test-AtomicCopyUp([string] $Mount, [string] $Upper, [string] $Lower,
 # Compare the rules rather than the raw descriptor flags: copy-up protects the
 # destination DACL from inheritance at its new backing path.
 function Get-CopySecuritySnapshot([string] $Path) {
-    $acl = Get-Acl -LiteralPath $Path
+    ConvertTo-CopySecuritySnapshot (Get-Acl -LiteralPath $Path)
+}
+
+function ConvertTo-CopySecuritySnapshot($Acl) {
     $sidType = [Security.Principal.SecurityIdentifier]
     $rules = @($acl.GetAccessRules($true, $true, $sidType) | ForEach-Object {
         '{0}:{1}:{2}:{3}:{4}' -f $_.IdentityReference.Value, $_.AccessControlType,
@@ -410,8 +413,44 @@ function Assert-CopySecurity($Expected, [string] $Path, [switch] $RequireProtect
     $actual = Get-CopySecuritySnapshot $Path
     if ($actual.Owner -ne $Expected.Owner -or $actual.Group -ne $Expected.Group -or
         $actual.Rules -ne $Expected.Rules -or ($RequireProtected -and !$actual.Protected)) {
-        throw "Directory copy-up changed security at ${Path}: expected ${Expected}; got ${actual}"
+        throw "Unexpected security at ${Path}: expected ${Expected}; got ${actual}"
     }
+}
+
+function Test-MountedAclEdit([string] $Mount, [string] $Upper, [string] $Lower,
+                             [string] $Label, [string] $Phase, [hashtable] $Snapshots) {
+    foreach ($name in @('acl-edit.txt', 'acl-edit-dir')) {
+        $mounted = Join-Path $Mount $name
+        $backing = Join-Path $Upper $name
+        $source = Join-Path $Lower $name
+        if ($Phase -eq 'write') {
+            $acl = Get-Acl -LiteralPath $mounted
+            if ([IO.File]::Exists($backing) -or [IO.Directory]::Exists($backing)) {
+                throw "$Label reading $name security caused copy-up"
+            }
+            $entry = @{ Original = Get-CopySecuritySnapshot $source }
+            $guest = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-546')
+            $rule = [Security.AccessControl.FileSystemAccessRule]::new($guest, 'WriteData', 'Deny')
+            # Keep all existing rules but don't import the physical upper parent's ACL.
+            $acl.SetAccessRuleProtection($true, $true)
+            $acl.AddAccessRule($rule)
+            $entry.Updated = ConvertTo-CopySecuritySnapshot $acl
+            $Snapshots[$name] = $entry
+            Set-Acl -LiteralPath $mounted -AclObject $acl
+        }
+        $entry = $Snapshots[$name]
+        Assert-CopySecurity $entry.Updated $backing -RequireProtected
+        Assert-CopySecurity $entry.Updated $mounted -RequireProtected
+        Assert-CopySecurity $entry.Original $source
+    }
+    foreach ($view in @($Lower, $Mount)) {
+        Assert-Content $view 'acl-edit.txt' 'file data unchanged'
+        Assert-Content $view 'acl-edit-dir\child.txt' 'lower child unchanged'
+    }
+    if ([IO.File]::Exists((Join-Path $Upper 'acl-edit-dir\child.txt'))) {
+        throw 'Changing directory ACL copied an unchanged child'
+    }
+    Write-Host "PASS mounted ACL edits persist only in upper / $Label / $Phase"
 }
 
 function Test-CopyChildSecurity([string] $Mount, [string] $Upper, [string] $Lower,

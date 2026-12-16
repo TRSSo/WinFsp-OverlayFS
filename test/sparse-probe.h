@@ -78,7 +78,7 @@ static BOOL SparseProbePlainMain(PCWSTR Path, BOOL Seed) {
 }
 
 static int TestSparseCopyOne(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
-                             BOOL Write, BOOL Dense, BOOL HasExtents, BOOL Named, BOOL Directory) {
+                             BOOL Write, BOOL Seed, BOOL Dense, BOOL HasExtents, BOOL Named, BOOL Directory) {
   PCWSTR Leaf = Directory ? L"\\sparse-copy-dir" : Named ? L"\\sparse-copy-ads.bin" :
       HasExtents ? L"\\sparse-copy-ranges.bin" : L"\\sparse-copy-empty.bin";
   PCWSTR UpperLeaf = Directory && !Write ? L"\\sparse-copy-dir-moved" : Leaf;
@@ -92,13 +92,13 @@ static int TestSparseCopyOne(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
   BY_HANDLE_FILE_INFORMATION Attributes;
   int Step = 1;
   if (!L || !U || !M || !LowerEntry || !UpperEntry ||
-      (Named && !Directory && Write && !Dense && !SparseProbePlainMain(LowerEntry, TRUE)))
+      (Named && !Directory && Seed && !SparseProbePlainMain(LowerEntry, TRUE)))
     goto Done;
-  Source = CreateFileW(L, Write && !Dense ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ,
-                       OVL_SHARE, NULL, Write && !Dense ? CREATE_NEW : OPEN_EXISTING, Flags, NULL);
+  Source = CreateFileW(L, Seed ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ,
+                       OVL_SHARE, NULL, Seed ? CREATE_NEW : OPEN_EXISTING, Flags, NULL);
   if (Source == INVALID_HANDLE_VALUE)
     goto Done;
-  if (Write && !Dense) {
+  if (Seed) {
     DWORD Bytes;
     End.EndOfFile.QuadPart = SPARSE_TEST_SIZE;
     if (!DeviceIoControl(Source, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &Bytes, NULL) ||
@@ -165,15 +165,46 @@ Done:
 
 static int TestSparseCopyUp(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper, PCWSTR Phase) {
   BOOL Dense = !wcsncmp(Phase, L"dense-", 6);
+  BOOL CompressedUpper = !wcsncmp(Phase, L"compressed-", 11);
   if (Dense)
     Phase += 6;
+  else if (CompressedUpper)
+    Phase += 11;
   BOOL Directory = !wcsncmp(Phase, L"dir-", 4);
   BOOL Write = !wcscmp(Phase, L"write") || !wcscmp(Phase, L"ads-write") ||
       !wcscmp(Phase, L"dir-write");
+  BOOL Seed = Write && !Dense && !CompressedUpper;
   if (Directory || !wcsncmp(Phase, L"ads-", 4))
-    return TestSparseCopyOne(Mounted, Lower, Upper, Write, Dense, TRUE, TRUE, Directory);
-  int Result = TestSparseCopyOne(Mounted, Lower, Upper, Write, Dense, TRUE, FALSE, FALSE);
-  return Result ? Result : TestSparseCopyOne(Mounted, Lower, Upper, Write, Dense, FALSE, FALSE, FALSE);
+    return TestSparseCopyOne(Mounted, Lower, Upper, Write, Seed, Dense, TRUE, TRUE, Directory);
+  int Result = TestSparseCopyOne(Mounted, Lower, Upper, Write, Seed, Dense, TRUE, FALSE, FALSE);
+  return Result ? Result : TestSparseCopyOne(Mounted, Lower, Upper, Write, Seed, Dense, FALSE, FALSE, FALSE);
+}
+
+static int TestCompressedUpperSetup(PCWSTR Path) {
+  HANDLE Directory = CreateFileW(Path, GENERIC_READ | GENERIC_WRITE, OVL_SHARE, NULL,
+                                  OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (Directory == INVALID_HANDLE_VALUE)
+    return 1;
+  USHORT Format = COMPRESSION_FORMAT_DEFAULT;
+  DWORD Bytes;
+  BOOL Ok = DeviceIoControl(Directory, FSCTL_SET_COMPRESSION, &Format, sizeof Format,
+                             NULL, 0, &Bytes, NULL);
+  CloseHandle(Directory);
+  if (!Ok)
+    return 2;
+
+  PWSTR Child = StrCat2(Path, L"\\compression-inheritance-probe");
+  HANDLE File = Child ? CreateFileW(Child, GENERIC_READ | GENERIC_WRITE, OVL_SHARE, NULL,
+                                    CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL) : INVALID_HANDLE_VALUE;
+  BY_HANDLE_FILE_INFORMATION Info;
+  Ok = File != INVALID_HANDLE_VALUE && GetFileInformationByHandle(File, &Info) &&
+       (Info.dwFileAttributes & FILE_ATTRIBUTE_COMPRESSED);
+  if (File != INVALID_HANDLE_VALUE) {
+    CloseHandle(File);
+    DeleteFileW(Child);
+  }
+  free(Child);
+  return Ok ? 0 : 3;
 }
 
 static BOOL SparseStageHasNoFile(void) {

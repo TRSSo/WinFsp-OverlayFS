@@ -87,7 +87,7 @@ function Test-PackagedDwarfsApp($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $Owner, 
         param($Backing, $Backend, $Phase)
         $mount = if ($Phase -eq 'remount') { 'O:' } else { Join-Path $Root "application-$Backend-view" }
         $mountRoot = if ($mount -eq 'O:') { 'O:\' } else { $mount }
-        $ready = Join-Path $mountRoot $leaf
+        $ready = [IO.Path]::Combine($mountRoot, $leaf)
         $overlay = Start-Filesystem $OverlayExe @('-l', $lower, '-u', $Backing, '-m', $mount)
         try {
             Wait-Path $ready $overlay

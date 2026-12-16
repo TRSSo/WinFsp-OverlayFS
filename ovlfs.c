@@ -1472,13 +1472,17 @@ static NTSTATUS StageLowerLink(const OVL_DESC *Desc, PVOID Data, DWORD Size,
   return R;
 }
 
-static NTSTATUS CopyStreamBytes(HANDLE Src, HANDLE Dst, PVOID Buffer) {
-  for (;;) {
+/* A negative length copies to EOF; a range must supply every requested byte. */
+static NTSTATUS CopyBytes(HANDLE Src, HANDLE Dst, PVOID Buffer, LONGLONG Length) {
+  while (Length) {
+    DWORD Wanted = Length > 0 && Length < COPY_BUF_SIZE ? (DWORD)Length : COPY_BUF_SIZE;
     DWORD Got;
-    if (!ReadFile(Src, Buffer, COPY_BUF_SIZE, &Got, NULL))
+    if (!ReadFile(Src, Buffer, Wanted, &Got, NULL))
       return W32Err(GetLastError());
     if (!Got)
-      return STATUS_SUCCESS;
+      return Length < 0 ? STATUS_SUCCESS : STATUS_END_OF_FILE;
+    if (Length > 0)
+      Length -= Got;
     PUINT8 Next = Buffer;
     while (Got) {
       DWORD Written;
@@ -1490,6 +1494,75 @@ static NTSTATUS CopyStreamBytes(HANDLE Src, HANDLE Dst, PVOID Buffer) {
       Next += Written;
     }
   }
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS CopyStreamBytes(HANDLE Src, HANDLE Dst, PVOID Buffer) {
+  return CopyBytes(Src, Dst, Buffer, -1);
+}
+
+static BOOL SparseControlUnsupported(DWORD Error) {
+  return Error == ERROR_INVALID_FUNCTION || Error == ERROR_NOT_SUPPORTED;
+}
+
+/* This runs only for an existing sparse unnamed stream. If either backing
+   filesystem lacks sparse support, preserve the data through the dense path. */
+static NTSTATUS CopySparseBytes(HANDLE Src, HANDLE Dst, PVOID Buffer) {
+  LARGE_INTEGER Size;
+  if (!GetFileSizeEx(Src, &Size))
+    return W32Err(GetLastError());
+
+  FILE_ALLOCATED_RANGE_BUFFER Ranges[64];
+  LONGLONG Cursor = 0;
+  BOOL Sparse = FALSE;
+  do {
+    FILE_ALLOCATED_RANGE_BUFFER Query;
+    Query.FileOffset.QuadPart = Cursor;
+    Query.Length.QuadPart = Size.QuadPart - Cursor;
+    DWORD Bytes = 0;
+    DWORD Error = ERROR_SUCCESS;
+    if (Query.Length.QuadPart &&
+        !DeviceIoControl(Src, FSCTL_QUERY_ALLOCATED_RANGES, &Query, sizeof Query,
+                         Ranges, sizeof Ranges, &Bytes, NULL))
+      Error = GetLastError();
+    if (Error != ERROR_SUCCESS && Error != ERROR_MORE_DATA)
+      return !Sparse && SparseControlUnsupported(Error) ?
+             CopyStreamBytes(Src, Dst, Buffer) : W32Err(Error);
+    if (Bytes > sizeof Ranges || Bytes % sizeof Ranges[0] ||
+        (Error == ERROR_MORE_DATA && !Bytes))
+      return STATUS_UNEXPECTED_IO_ERROR;
+
+    if (!Sparse) {
+      DWORD Ignored;
+      if (!DeviceIoControl(Dst, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &Ignored, NULL)) {
+        DWORD SetError = GetLastError();
+        return SparseControlUnsupported(SetError) ?
+               CopyStreamBytes(Src, Dst, Buffer) : W32Err(SetError);
+      }
+      Sparse = TRUE;
+    }
+    for (DWORD I = 0; I < Bytes / sizeof Ranges[0]; ++I) {
+      LARGE_INTEGER Start = Ranges[I].FileOffset;
+      LONGLONG Length = Ranges[I].Length.QuadPart;
+      if (Start.QuadPart < Cursor || Start.QuadPart >= Size.QuadPart || Length <= 0)
+        return STATUS_UNEXPECTED_IO_ERROR;
+      if (Length > Size.QuadPart - Start.QuadPart)
+        Length = Size.QuadPart - Start.QuadPart;
+      if (!SetFilePointerEx(Src, Start, NULL, FILE_BEGIN) ||
+          !SetFilePointerEx(Dst, Start, NULL, FILE_BEGIN))
+        return W32Err(GetLastError());
+      NTSTATUS R = CopyBytes(Src, Dst, Buffer, Length);
+      if (!NT_SUCCESS(R))
+        return R;
+      Cursor = Start.QuadPart + Length;
+    }
+    if (Error != ERROR_MORE_DATA)
+      break;
+  } while (Cursor < Size.QuadPart);
+
+  FILE_END_OF_FILE_INFO Eof = {Size};
+  return SetFileInformationByHandle(Dst, FileEndOfFileInfo, &Eof, sizeof Eof) ?
+         STATUS_SUCCESS : W32Err(GetLastError());
 }
 
 /* Only copy a native named $DATA stream of the still-open source object. */
@@ -1780,7 +1853,9 @@ static NTSTATUS CopyFileRaw(PCWSTR Src, DWORD SrcAttr, PCWSTR Dst) {
     return R;
   }
   PVOID Buf = malloc(COPY_BUF_SIZE);
-  R = Buf ? CopyStreamBytes(Sh, Dh, Buf) : STATUS_NO_MEMORY;
+  R = !Buf ? STATUS_NO_MEMORY :
+      SrcAttr & FILE_ATTRIBUTE_SPARSE_FILE ? CopySparseBytes(Sh, Dh, Buf) :
+                                            CopyStreamBytes(Sh, Dh, Buf);
   if (NT_SUCCESS(R) && g_LowerHasEas)
     R = CopyFileEas(Sh, Dh, Buf);
   if (NT_SUCCESS(R))

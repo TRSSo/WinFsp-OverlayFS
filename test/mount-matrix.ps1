@@ -119,6 +119,9 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             }
             if ($phase -eq 'remount') { Test-LegacyCaseRemount $mount $Label }
             Test-OverlayState $mount $Upper $Lower $phase
+            if ($phase -in @('write', 'remount')) {
+                Test-DirectoryNotify $mount $Lower $Upper "notify-$phase" $copyProbe "$Label / $phase"
+            }
             if ($Label -eq 'ntfs-ntfs') {
                 $eaMount = Join-Path $mount 'ea-mounted.bin'
                 if ($phase -eq 'write') {
@@ -545,6 +548,11 @@ try {
         [IO.File]::WriteAllText((Join-Path $dir 'child.txt'), 'lower case child')
     }
     New-PosixSeed $seed
+    New-DirectoryNotifySeed $seed 'notify-write'
+    New-DirectoryNotifySeed $seed 'notify-remount'
+    $notifyControl = Join-Path $root 'native-notify-control'
+    New-DirectoryNotifySeed $notifyControl 'notify-write'
+    Test-DirectoryNotify $notifyControl '' '' 'notify-write' $copyProbe 'native NTFS'
     foreach ($writeMode in 0,1) {
         [IO.File]::WriteAllText((Join-Path $seed "write-mode-file-$writeMode"), 'lower mode file')
         $modeDir = [IO.Directory]::CreateDirectory((Join-Path $seed "write-mode-dir-$writeMode")).FullName

@@ -115,11 +115,62 @@ function Test-PrimeCopyUpBeforeMap($Root, $Lower, $OverlayExe, $CopyProbe, [swit
     Wait-Path $file $null -Unmounted
 }
 
+function Test-MappingPagingBoundary($Root, $Lower, $OverlayExe, $Probe, $Backend) {
+    $leaf = 'map-paging.bin'
+    $source = Join-Path $Lower $leaf
+    foreach ($mode in @('held', 'prime')) {
+        $label = "$Backend-$mode"
+        $upper = [IO.Directory]::CreateDirectory((Join-Path $Root "map-$label-upper")).FullName
+        $mount = Join-Path $Root "map-$label-view"
+        $file = Join-Path $mount $leaf
+        $backing = Join-Path $upper $leaf
+        $argsForMount = @('-l', $Lower, '-u', $upper, '-m', $mount)
+        $process = Start-Filesystem $Probe (@('--mount-trace-map') + $argsForMount) -CaptureError
+        $trace = $process.StandardError.ReadToEndAsync()
+        try {
+            Wait-Path $file $process
+            & $Probe '--map-paging' $file $source $backing $label $mode
+            if ($LASTEXITCODE -ne 0) { throw "Mapping paging probe failed / $label" }
+        } finally {
+            Stop-Filesystem $process
+            if (!$trace.Wait(5000)) { throw "Mapping trace stream did not close / $label" }
+            $output = $trace.GetAwaiter().GetResult()
+            Write-Host "Map callback trace / $label"
+            Write-Host $output
+        }
+        if ($output -notmatch 'Map trace write upper' -or
+            ($mode -eq 'held' -and $output -notmatch 'Map trace read lower') -or
+            ($mode -eq 'prime' -and $output -match 'Map trace read lower')) {
+            throw "Unexpected mapping backing trace / $label"
+        }
+        Wait-Path $file $null -Unmounted
+
+        $process = Start-Filesystem $OverlayExe $argsForMount
+        try {
+            Wait-Path $file $process
+            & $Probe '--check-map-paging' $file
+            if ($LASTEXITCODE -ne 0) { throw "New map after remount did not read all written bytes / $label" }
+        } finally {
+            Stop-Filesystem $process
+        }
+        Wait-Path $file $null -Unmounted
+        Write-Host "PASS remount exposes all updated mapped bytes / $label"
+    }
+}
+
 function Test-DwarfsLargeFile($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $CopyProbe, $Owner, $Group) {
     $largeFileLeaf = 'huge.bin'
     $seed = [IO.Directory]::CreateDirectory((Join-Path $Root 'dwarfs-large-seed')).FullName
     & $CopyProbe '--dwarfs-large-seed' (Join-Path $seed $largeFileLeaf)
     if ($LASTEXITCODE -ne 0) { throw "Could not seed sparse DwarFS file: $LASTEXITCODE" }
+    $pagingSeed = Join-Path $seed 'map-paging.bin'
+    & $CopyProbe '--seed-map-paging' $pagingSeed
+    if ($LASTEXITCODE -ne 0) { throw 'Could not seed the mapped paging fixture' }
+    $pagingControl = Join-Path $Root 'native-map-paging.bin'
+    [IO.File]::Copy($pagingSeed, $pagingControl)
+    & $CopyProbe '--map-paging' $pagingControl '-' $pagingControl 'native-ntfs' 'strict'
+    if ($LASTEXITCODE -ne 0) { throw 'Native NTFS did not expose the mapped writes' }
+    Test-MappingPagingBoundary $Root $seed $OverlayExe $CopyProbe 'ntfs'
 
     $image = Join-Path $Root 'dwarfs-large.dwarfs'
     & $MkDwarfs -i $seed -o $image "--set-owner=$Owner" "--set-group=$Group" '--chmod=u+w'
@@ -198,6 +249,7 @@ function Test-DwarfsLargeFile($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $CopyProbe
             Stop-Filesystem $coldProcess
         }
         Wait-Path $coldFile $null -Unmounted
+        Test-MappingPagingBoundary $Root $lower $OverlayExe $CopyProbe 'dwarfs'
         Test-LargePurgeDiagnostic $Root $lower $CopyProbe -Dwarfs
         Test-PrimeCopyUpBeforeMap $Root $lower $OverlayExe $CopyProbe -Dwarfs
 

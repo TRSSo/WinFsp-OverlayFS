@@ -1,6 +1,7 @@
-function Start-Filesystem([string] $Exe, [string[]] $Arguments) {
+function Start-Filesystem([string] $Exe, [string[]] $Arguments, [switch] $CaptureError) {
     $info = [Diagnostics.ProcessStartInfo]::new($Exe)
     $info.UseShellExecute = $false
+    $info.RedirectStandardError = $CaptureError.IsPresent
     $info.WorkingDirectory = $root
     foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
     [Diagnostics.Process]::Start($info)

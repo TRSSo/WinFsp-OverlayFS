@@ -30,6 +30,16 @@ static int TestPurgeMappedUnlink(PCWSTR Path, PCWSTR Label, BOOL Writable) {
       goto Done;
     printf("Mapped unlink control %ls %s: delete rejected (Win32 %lu)\n",
            Label, Writable ? "dirty" : "clean", Error);
+    /* Retry the same disposition after dropping the section. This also
+       proves whether the probe reaches SetDelete in the unmapped control. */
+    UnmapViewOfFile((LPCVOID)View);
+    View = NULL;
+    CloseHandle(Section);
+    Section = NULL;
+    if (!SetFileInformationByHandle(File, FileDispositionInfoEx, &Disposition, sizeof Disposition))
+      goto Done;
+    printf("Mapped unlink control %ls %s: delete succeeds after unmap\n",
+           Label, Writable ? "dirty" : "clean");
     Result = 0;
     goto Done;
   }

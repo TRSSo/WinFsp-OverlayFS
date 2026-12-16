@@ -99,19 +99,30 @@ function Test-PurgeMappedUnlink($Root, $Lower, $OverlayExe, $CopyProbe) {
         & $CopyProbe '--mapped-unlink-control' (Join-Path $nativeDir "$mapping.bin") 'native' $mapping
         if ($LASTEXITCODE -ne 0) { throw "Native mapped unlink control failed / $mapping" }
     }
+    # Stock WinFsp passthrough does not advertise POSIX unlink. Use the
+    # upstream MemFS server, which does, for a second driver-level control.
+    Invoke-Memfs 'mapped-unlink-upstream-memfs' -Body {
+        param($Mounted)
+        foreach ($mapping in @('clean', 'dirty')) {
+            & $CopyProbe '--mapped-unlink-control' (Join-Path $Mounted "$mapping.bin") 'upstream-memfs' $mapping
+            if ($LASTEXITCODE -ne 0) { throw "Upstream MemFS mapped unlink control failed / $mapping" }
+        }
+    }
+
     $heldLeaf = 'held-map.bin'
     $heldLower = Join-Path $Lower $heldLeaf
     & $CopyProbe '--dwarfs-large-seed' $heldLower
     if ($LASTEXITCODE -ne 0) { throw 'Could not seed the held mapping control' }
-    foreach ($label in @('default', 'purge')) {
+    foreach ($label in @('default', 'purge', 'trace')) {
         $upper = [IO.Directory]::CreateDirectory((Join-Path $Root "mapped-unlink-$label-upper")).FullName
         $alreadyUpper = Join-Path $upper 'held-already-upper.bin'
         & $CopyProbe '--dwarfs-large-seed' $alreadyUpper
         if ($LASTEXITCODE -ne 0) { throw "Could not seed an already-upper file / $label" }
         $mount = Join-Path $Root "mapped-unlink-$label-view"
-        $exe = if ($label -eq 'purge') { $CopyProbe } else { $OverlayExe }
+        $exe = if ($label -eq 'default') { $OverlayExe } else { $CopyProbe }
         $mountArgs = @('-l', $Lower, '-u', $upper, '-m', $mount, '--posix')
         if ($label -eq 'purge') { $mountArgs = @('--mount-purge-diagnostic') + $mountArgs }
+        if ($label -eq 'trace') { $mountArgs = @('--mount-trace-delete') + $mountArgs }
         $child = Start-Filesystem $exe $mountArgs
         $ready = Join-Path $mount 'huge.bin'
         try {
@@ -120,10 +131,12 @@ function Test-PurgeMappedUnlink($Root, $Lower, $OverlayExe, $CopyProbe) {
                 & $CopyProbe '--mapped-unlink-control' (Join-Path $mount "$mapping.bin") $label $mapping
                 if ($LASTEXITCODE -ne 0) { throw "Mounted unlink control failed / $label / $mapping" }
             }
-            & $CopyProbe '--held-mapping-control' (Join-Path $mount $heldLeaf) $heldLower (Join-Path $upper $heldLeaf) $label
-            if ($LASTEXITCODE -ne 0) { throw "Copy-up with held mapping failed / $label" }
-            & $CopyProbe '--held-mapping-single-file' (Join-Path $mount 'held-already-upper.bin') $alreadyUpper "$label-already-upper"
-            if ($LASTEXITCODE -ne 0) { throw "Already-upper held mapping control failed / $label" }
+            if ($label -ne 'trace') {
+                & $CopyProbe '--held-mapping-control' (Join-Path $mount $heldLeaf) $heldLower (Join-Path $upper $heldLeaf) $label
+                if ($LASTEXITCODE -ne 0) { throw "Copy-up with held mapping failed / $label" }
+                & $CopyProbe '--held-mapping-single-file' (Join-Path $mount 'held-already-upper.bin') $alreadyUpper "$label-already-upper"
+                if ($LASTEXITCODE -ne 0) { throw "Already-upper held mapping control failed / $label" }
+            }
         } finally {
             Stop-Filesystem $child
         }

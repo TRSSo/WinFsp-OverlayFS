@@ -285,16 +285,34 @@ static BOOL WINAPI TestDeviceIoControl(HANDLE Handle, DWORD Code, LPVOID Input, 
   return DeviceIoControl(Handle, Code, Input, InputSize, Output, OutputSize, Bytes, Overlapped);
 }
 
-/* Only the diagnostic executable's mount command uses this wrapper. */
-static NTSTATUS TestCreatePurgeFilesystem(PWSTR Device,
+/* Only the probe's diagnostic mount commands can reach this wrapper. */
+static BOOL DiagnosticPurge, DiagnosticTraceDelete;
+static FSP_FILE_SYSTEM_INTERFACE TraceInterface;
+static NTSTATUS (*OriginalSetDelete)(FSP_FILE_SYSTEM *, PVOID, PCWSTR, BOOLEAN);
+
+static NTSTATUS TraceSetDelete(FSP_FILE_SYSTEM *Fs, PVOID Context, PCWSTR Name, BOOLEAN Delete) {
+  NTSTATUS R = OriginalSetDelete(Fs, Context, Name, Delete);
+  fprintf(stderr, "POSIX SetDelete trace: delete=%d status=%08lX file=%ls\n", Delete, (ULONG)R, Name);
+  fflush(stderr);
+  return R;
+}
+
+static NTSTATUS TestCreateDiagnosticFilesystem(PWSTR Device,
     const FSP_FSCTL_VOLUME_PARAMS *Params, const FSP_FILE_SYSTEM_INTERFACE *Interface,
     FSP_FILE_SYSTEM **Out) {
   FSP_FSCTL_VOLUME_PARAMS Diagnostic = *Params;
-  Diagnostic.FlushAndPurgeOnCleanup = 1;
+  if (DiagnosticPurge)
+    Diagnostic.FlushAndPurgeOnCleanup = 1;
+  if (DiagnosticTraceDelete) {
+    TraceInterface = *Interface;
+    OriginalSetDelete = TraceInterface.SetDelete;
+    TraceInterface.SetDelete = TraceSetDelete;
+    Interface = &TraceInterface;
+  }
   return FspFileSystemCreate(Device, &Diagnostic, Interface, Out);
 }
 
-#define FspFileSystemCreate TestCreatePurgeFilesystem
+#define FspFileSystemCreate TestCreateDiagnosticFilesystem
 #define DeviceIoControl TestDeviceIoControl
 #define wmain OverlayProductionMain
 #define WriteFile TestWriteFile
@@ -414,8 +432,12 @@ static BOOL SetDirectoryProbeEa(PCWSTR Path) {
 #include "shutdown-probe.h"
 
 int wmain(int argc, wchar_t **argv) {
-  if (argc > 2 && !wcscmp(argv[1], L"--mount-purge-diagnostic"))
+  if (argc > 2 && (!wcscmp(argv[1], L"--mount-purge-diagnostic") ||
+                   !wcscmp(argv[1], L"--mount-trace-delete"))) {
+    DiagnosticPurge = !wcscmp(argv[1], L"--mount-purge-diagnostic");
+    DiagnosticTraceDelete = !DiagnosticPurge;
     return OverlayProductionMain(argc - 1, argv + 1);
+  }
   if (argc == 2 && !wcscmp(argv[1], L"--console-close-handler"))
     return TestCloseHandlerWait();
   if (argc == 8) {

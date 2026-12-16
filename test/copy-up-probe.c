@@ -153,7 +153,14 @@ static HANDLE WINAPI TestFindFirstFileEx(PCWSTR Path, FINDEX_INFO_LEVELS Level, 
   return H;
 }
 
+static PCWSTR MissingAttributesOnce;
+
 static DWORD WINAPI TestGetFileAttributes(PCWSTR Path) {
+  if (MissingAttributesOnce && !wcscmp(Path, MissingAttributesOnce)) {
+    MissingAttributesOnce = NULL;
+    SetLastError(ERROR_FILE_NOT_FOUND);
+    return INVALID_FILE_ATTRIBUTES;
+  }
   if (UnreadableAttributes && !wcscmp(Path, UnreadableAttributes)) {
     SetLastError(ERROR_ACCESS_DENIED);
     return INVALID_FILE_ATTRIBUTES;
@@ -698,6 +705,64 @@ static int TestRenameLookupError(void) {
   free(UpperDestination);
   free(LowerDestination);
   return 0;
+}
+
+static int TestRenameLateLowerDirectory(void) {
+  static WCHAR Old[] = L"\\rename-late-source", New[] = L"\\rename-late-target";
+  PWSTR OldUpper = StrCat2(g_UpperRoot, Old);
+  PWSTR NewUpper = StrCat2(g_UpperRoot, New);
+  PWSTR NewLower = StrCat2(g_LowerRoot, New);
+  FSP_FSCTL_OPEN_FILE_INFO Info = {0};
+  PVOID Context = NULL;
+  NTSTATUS R = STATUS_UNSUCCESSFUL;
+  int Step = 1;
+  if (!OldUpper || !NewUpper || !NewLower)
+    goto Done;
+  DWORD Attr = GetFileAttributesW(NewLower);
+  if (Attr == INVALID_FILE_ATTRIBUTES || !(Attr & FILE_ATTRIBUTE_DIRECTORY))
+    goto Done;
+  R = OvlOpen(NULL, Old, FILE_DIRECTORY_FILE, ProbeAccess | DELETE, &Context, &Info.FileInfo);
+  if (!NT_SUCCESS(R) || !Context)
+    goto Done;
+
+  Step = 2;
+  for (int Replace = 0; Replace <= 1; ++Replace) {
+    /* Simulate an absent first observation followed by the real lower directory. */
+    MissingAttributesOnce = NewLower;
+    R = OvlRename(NULL, Context, Old, New, !!Replace);
+    BOOLEAN Hidden;
+    if (MissingAttributesOnce || R != (Replace ? STATUS_ACCESS_DENIED : STATUS_OBJECT_NAME_COLLISION) ||
+        wcscmp(((OVL_DESC *)Context)->RelName, Old) ||
+        GetFileAttributesW(OldUpper) == INVALID_FILE_ATTRIBUTES ||
+        GetFileAttributesW(NewUpper) != INVALID_FILE_ATTRIBUTES ||
+        !NT_SUCCESS(QueryWhiteout(Old, &Hidden)) || Hidden ||
+        !NT_SUCCESS(QueryWhiteout(New, &Hidden)) || Hidden)
+      goto Done;
+  }
+
+  Step = 3;
+  R = MakeWhiteout(New);
+  if (!NT_SUCCESS(R))
+    goto Done;
+  R = OvlRename(NULL, Context, Old, New, FALSE);
+  BOOLEAN Hidden;
+  if (!NT_SUCCESS(R) || wcscmp(((OVL_DESC *)Context)->RelName, New) ||
+      GetFileAttributesW(OldUpper) != INVALID_FILE_ATTRIBUTES ||
+      GetFileAttributesW(NewUpper) == INVALID_FILE_ATTRIBUTES ||
+      !NT_SUCCESS(QueryWhiteout(New, &Hidden)) || !Hidden)
+    goto Done;
+  Step = 0;
+
+Done:
+  if (Step)
+    fprintf(stderr, "Late lower directory rename: step=%d status=%08lX Win32=%lu\n",
+            Step, (ULONG)R, GetLastError());
+  MissingAttributesOnce = NULL;
+  if (Context) OvlClose(NULL, Context);
+  free(NewLower);
+  free(NewUpper);
+  free(OldUpper);
+  return Step;
 }
 
 static int TestCreateLookupError(void) {
@@ -3335,6 +3400,8 @@ int wmain(int argc, wchar_t **argv) {
       Result = TestNamedLookup();
     } else if (!wcscmp(argv[3], L"rename-lookup")) {
       Result = TestRenameLookupError();
+    } else if (!wcscmp(argv[3], L"rename-late-lower-directory")) {
+      Result = TestRenameLateLowerDirectory();
     } else if (!wcscmp(argv[3], L"copy-directory-time")) {
       Result = TestCopyDirectoryMetadata();
     } else if (!wcscmp(argv[3], L"copy-sparse-failure-retry")) {

@@ -39,10 +39,7 @@ static BOOL WINAPI TestCreateDirectory(PCWSTR Path, LPSECURITY_ATTRIBUTES Sa) {
       SetFileAttributesW(Path, FILE_ATTRIBUTE_HIDDEN);
     }
   }
-  BOOL Created = CreateDirectoryW(Path, Sa);
-  if (Created && PauseDirectoryCreation && wcsstr(Path, L"\\\uF03Acopy-up\uF02E\\"))
-    return PauseDirectoryWorker();
-  return Created;
+  return CreateDirectoryW(Path, Sa);
 }
 
 static BOOL WINAPI TestGetFileTime(HANDLE File, LPFILETIME Created,
@@ -261,6 +258,22 @@ static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
 #undef MoveFileExW
 #undef WriteFile
 #undef wmain
+
+static OVL_NT_CREATE RealNtCreate;
+
+static NTSTATUS NTAPI PauseAfterStageCreate(PHANDLE Handle, ACCESS_MASK Access,
+                                           POBJECT_ATTRIBUTES Object, PIO_STATUS_BLOCK Io,
+                                           PLARGE_INTEGER Size, ULONG Attr, ULONG Share,
+                                           ULONG Disp, ULONG Options, PVOID Ea, ULONG EaLength) {
+  NTSTATUS R = RealNtCreate(Handle, Access, Object, Io, Size, Attr, Share,
+                            Disp, Options, Ea, EaLength);
+  if (NT_SUCCESS(R) && Disp == FILE_CREATE && (Options & FILE_DIRECTORY_FILE) &&
+      !PauseDirectoryWorker()) {
+    CloseHandle(*Handle);
+    return W32Err(ERROR_TIMEOUT);
+  }
+  return R;
+}
 
 static int TestRenameRollback(PCWSTR OldLeaf, PCWSTR NewLeaf) {
   PWSTR OldName = StrCat2(L"\\", OldLeaf);
@@ -2438,6 +2451,10 @@ int wmain(int argc, wchar_t **argv) {
   FailSecondWrite = wcscmp(argv[6], L"error") == 0;
   PauseDirectoryPublish = wcscmp(argv[6], L"directory-pause") == 0;
   PauseDirectoryCreation = wcscmp(argv[6], L"directory-create") == 0;
+  if (PauseDirectoryCreation) {
+    RealNtCreate = g_NtCreate;
+    g_NtCreate = PauseAfterStageCreate;
+  }
   PWSTR Src = StrCat3(g_LowerRoot, L"\\", argv[3]);
   PWSTR Dst = StrCat3(g_UpperRoot, L"\\", argv[3]);
   if (!Src || !Dst)

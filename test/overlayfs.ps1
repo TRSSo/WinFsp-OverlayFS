@@ -405,9 +405,11 @@ function Test-PausedDirectoryCopy([string] $Mount, [string] $Upper, [string] $Lo
             $abandoned = Join-Path $stage '00000000-0000000000000000-00000000.dir'
             $null = [IO.Directory]::CreateDirectory($abandoned)
             & $Probe '--clean-copy-stages' $Upper
-            if ($LASTEXITCODE -ne 0 -or [IO.Directory]::Exists($abandoned) -or
-                ![IO.Directory]::Exists($staged[0]) -or $worker.HasExited) {
-                throw "$Label did not distinguish active directory copy-up from abandoned staging"
+            if ($LASTEXITCODE -ne 0 -or [IO.Directory]::Exists($abandoned)) {
+                throw "$Label startup cleanup did not remove the abandoned sibling"
+            }
+            if (![IO.Directory]::Exists($staged[0]) -or $worker.HasExited) {
+                throw "$Label startup cleanup interrupted a live directory copy-up"
             }
             $null = $resume.Set()
             if (!$worker.WaitForExit(10000) -or $worker.ExitCode -ne 0 -or

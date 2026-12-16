@@ -1046,6 +1046,10 @@ static NTSTATUS MergedLookup(PCWSTR Rel, PDWORD Attr) {
 /* ------------------------------------------------------------------ */
 
 /* Read the lower directory before creating its upper counterpart. */
+static NTSTATUS CreateBackingFile(PCWSTR Path, UINT32 Options, UINT32 Access,
+                                  UINT32 Attr, PSECURITY_DESCRIPTOR Sd, UINT64 Size,
+                                  PVOID Ea, ULONG EaLength, ULONG Share, PHANDLE Handle);
+
 static NTSTATUS StageDirectoryMetadata(HANDLE Source, PCWSTR Lower, PCWSTR Upper,
                                       SECURITY_ATTRIBUTES *Sa, FILE_BASIC_INFO *Basic,
                                       PBOOLEAN Handled);
@@ -1620,48 +1624,41 @@ static NTSTATUS StageDirectoryMetadata(HANDLE Source, PCWSTR Lower, PCWSTR Upper
     R = STATUS_NO_MEMORY;
   else
     R = EnsureStageDirectory(&Dir);
+  HANDLE H;
   if (NT_SUCCESS(R)) {
+    DWORD Access = DELETE | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE |
+        (EaLength ? FILE_WRITE_EA : 0);
     for (int I = 0; I < 16; ++I) {
+      free(Stage);
       Stage = NewStagePath(Dir, L".dir");
       if (!Stage) {
         R = STATUS_NO_MEMORY;
         break;
       }
-      if (CreateDirectoryW(Stage, Sa))
-        break;
-      DWORD Error = GetLastError();
-      free(Stage);
-      Stage = NULL;
-      R = W32Err(Error);
-      if (Error != ERROR_ALREADY_EXISTS && Error != ERROR_FILE_EXISTS)
+      /* Protect the new stage from startup cleanup from the instant it exists. */
+      R = CreateBackingFile(Stage, FILE_DIRECTORY_FILE,
+                            Access, FILE_ATTRIBUTE_NORMAL, Sa->lpSecurityDescriptor,
+                            0, NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, &H);
+      if (R != STATUS_OBJECT_NAME_COLLISION)
         break;
     }
-    if (Stage) {
-      DWORD Access = DELETE | FILE_WRITE_ATTRIBUTES | (EaLength ? FILE_WRITE_EA : 0);
-      HANDLE H = CreateFileW(Stage, Access,
-                             FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
-                             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-      if (H == INVALID_HANDLE_VALUE) {
-        R = W32Err(GetLastError());
-        RemoveDirectoryW(Stage);
-      } else {
-        R = EaLength ? SetBackingEas(H, Eas, EaLength) : STATUS_SUCCESS;
-        if (NT_SUCCESS(R) && List)
-          R = CopyStreamList(Source, Lower, Stage, Buffer, List, Capacity);
-        if (NT_SUCCESS(R) &&
-            !SetFileInformationByHandle(H, FileBasicInfo, Basic, sizeof *Basic))
-          R = W32Err(GetLastError());
-        BOOLEAN Publishing = NT_SUCCESS(R);
-        if (Publishing)
-          R = RenameUpperHandle(H, Upper, FALSE);
-        if (!NT_SUCCESS(R)) {
-          DiscardLinkStage(H); /* Disposition targets the staged directory handle. */
-          if (Publishing && R == STATUS_OBJECT_NAME_COLLISION)
-            R = CheckUpperDirectoryCollision(Upper);
-        } else
-          CloseHandle(H);
-      }
-    }
+  }
+  if (NT_SUCCESS(R)) {
+    R = EaLength ? SetBackingEas(H, Eas, EaLength) : STATUS_SUCCESS;
+    if (NT_SUCCESS(R) && List)
+      R = CopyStreamList(Source, Lower, Stage, Buffer, List, Capacity);
+    if (NT_SUCCESS(R) &&
+        !SetFileInformationByHandle(H, FileBasicInfo, Basic, sizeof *Basic))
+      R = W32Err(GetLastError());
+    BOOLEAN Publishing = NT_SUCCESS(R);
+    if (Publishing)
+      R = RenameUpperHandle(H, Upper, FALSE);
+    if (!NT_SUCCESS(R)) {
+      DiscardLinkStage(H); /* Disposition targets the staged directory handle. */
+      if (Publishing && R == STATUS_OBJECT_NAME_COLLISION)
+        R = CheckUpperDirectoryCollision(Upper);
+    } else
+      CloseHandle(H);
   }
 done:
   free(Stage);
@@ -2721,8 +2718,8 @@ static VOID RollbackCreate(OVL_DESC *Desc) {
 
 /* Forward initial allocation and EAs as part of the backing FILE_CREATE. */
 static NTSTATUS CreateBackingFile(PCWSTR Path, UINT32 Options, UINT32 Access,
-                              UINT32 Attr, PSECURITY_DESCRIPTOR Sd, UINT64 Size,
-                              PVOID Ea, ULONG EaLength, PHANDLE Handle) {
+                                  UINT32 Attr, PSECURITY_DESCRIPTOR Sd, UINT64 Size,
+                                  PVOID Ea, ULONG EaLength, ULONG Share, PHANDLE Handle) {
   if (wcsncmp(Path, L"\\\\?\\", 4) && wcsncmp(Path, L"\\\\.\\", 4))
     return STATUS_OBJECT_PATH_SYNTAX_BAD;
   SIZE_T NameChars = wcslen(Path);
@@ -2753,7 +2750,7 @@ static NTSTATUS CreateBackingFile(PCWSTR Path, UINT32 Options, UINT32 Access,
     CreateOptions |= FILE_SYNCHRONOUS_IO_NONALERT;
   NTSTATUS R = g_NtCreate(Handle, Access, &Obj, &Io,
                           !IsDir && Size ? &Allocation : NULL,
-                          Attr ? Attr : FILE_ATTRIBUTE_NORMAL, OVL_SHARE,
+                          Attr ? Attr : FILE_ATTRIBUTE_NORMAL, Share,
                           FILE_CREATE, CreateOptions, Ea, EaLength);
   free(NtPath);
   return R;
@@ -2826,7 +2823,7 @@ static NTSTATUS OpenNamedStream(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PCWSTR Suffix,
   Desc->GrantedAccess = Access;
   if (Create && Allocation) {
     R = CreateBackingFile(Desc->UpperPath, Options, Access, FILE_ATTRIBUTE_NORMAL,
-                          NULL, Allocation, NULL, 0, &H);
+                          NULL, Allocation, NULL, 0, OVL_SHARE, &H);
     if (!NT_SUCCESS(R)) {
       FreeDesc(Desc);
       goto done;
@@ -2949,7 +2946,7 @@ static NTSTATUS OvlCreateCore(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   HANDLE h = INVALID_HANDLE_VALUE;
   if (EaLength || (!IsDir && AllocationSize))
     R = CreateBackingFile(Upper, CreateOptions, GrantedAccess, FileAttributes, SecurityDescriptor,
-                          AllocationSize, Ea, EaLength, &h);
+                          AllocationSize, Ea, EaLength, OVL_SHARE, &h);
   else {
     h = CreateFileW(Upper, GrantedAccess, OVL_SHARE, &Sa, CREATE_NEW, Flags, 0);
     if (h == INVALID_HANDLE_VALUE)

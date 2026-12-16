@@ -85,8 +85,29 @@ static PWSTR NormalizeRootDir(PCWSTR In) {
   return Root;
 }
 
+/* The kernel volume name keeps equal names on different volumes distinct.
+   Normalized names also resolve junction and drive aliases where supported. */
+static PWSTR ResolveBackingRoot(HANDLE H) {
+  const DWORD Flags = FILE_NAME_NORMALIZED | VOLUME_NAME_NT;
+  DWORD Capacity = GetFinalPathNameByHandleW(H, NULL, 0, Flags);
+  if (!Capacity)
+    return NULL;
+  PWSTR Name = malloc((SIZE_T)Capacity * sizeof(WCHAR));
+  if (!Name)
+    return NULL;
+  DWORD Count = GetFinalPathNameByHandleW(H, Name, Capacity, Flags);
+  if (!Count || Count >= Capacity) {
+    free(Name);
+    return NULL;
+  }
+  while (Count && Name[Count - 1] == L'\\')
+    Name[--Count] = 0;
+  return Name;
+}
+
 /* Follow a configured backing mount, but reject a file used as its root. */
-static DWORD CheckBackingRoot(PCWSTR Path, DWORD Access) {
+static DWORD CheckBackingRoot(PCWSTR Path, DWORD Access, PWSTR *Resolved) {
+  *Resolved = NULL;
   HANDLE H = CreateFileW(Path, Access | FILE_READ_ATTRIBUTES, OVL_SHARE, NULL,
                          OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
   if (H == INVALID_HANDLE_VALUE)
@@ -97,6 +118,8 @@ static DWORD CheckBackingRoot(PCWSTR Path, DWORD Access) {
     Error = GetLastError();
   else
     Error = (Basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? ERROR_SUCCESS : ERROR_DIRECTORY;
+  if (Error == ERROR_SUCCESS)
+    *Resolved = ResolveBackingRoot(H);
   CloseHandle(H);
   return Error;
 }

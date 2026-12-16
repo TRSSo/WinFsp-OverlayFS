@@ -758,6 +758,18 @@ try {
         [IO.File]::WriteAllText($file, 'lower')
         Assert-NativeEa 'set' $file
     }
+    & $copyProbe --handle-metadata (Join-Path $ntfsLower 'ea-copy-probe.bin') short
+    if ($LASTEXITCODE -ne 0) { throw "Held metadata fast path / fallback failed: $LASTEXITCODE" }
+    $metadataDir = Join-Path $root 'handle-metadata-long'
+    foreach ($index in 1..6) {
+        $metadataDir = Join-Path $metadataDir ("$index" + ('x' * 180))
+    }
+    $null = [IO.Directory]::CreateDirectory($metadataDir)
+    $metadataFile = Join-Path $metadataDir 'sample.bin'
+    [IO.File]::WriteAllText($metadataFile, 'metadata')
+    & $copyProbe --handle-metadata $metadataFile long
+    if ($LASTEXITCODE -ne 0) { throw "Held metadata long-name fallback failed: $LASTEXITCODE" }
+    Write-Host 'PASS held metadata fast path and unsupported, short, and long-name fallback'
     Assert-NativeEa 'set' (Join-Path $ntfsLower 'ea-directory-view\file.bin')
     Assert-NativeEa 'set' (Join-Path $ntfsLower 'ea-directory-view\sub')
     $eaDirProbe = [IO.Directory]::CreateDirectory((Join-Path $ntfsLower 'ea-copy-dir-probe')).FullName

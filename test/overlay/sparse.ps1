@@ -142,7 +142,7 @@ function Test-DwarfsLargeFile($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $CopyProbe
                 Wait-Path $file $overlay
                 & $CopyProbe '--dwarfs-large-write' $file $lowerFile (Join-Path $ntfs $largeFileLeaf) $phase
                 if ($LASTEXITCODE -ne 0) { throw "DwarFS >4 GiB NTFS write/remount failed ($phase): $LASTEXITCODE" }
-                Write-Host "PASS >4 GiB DwarFS-to-NTFS copy-up, mapping and upper data / $phase"
+                Write-Host "PASS >4 GiB DwarFS-to-NTFS copy-up and upper data / $phase"
             } finally {
                 Stop-Filesystem $overlay
             }

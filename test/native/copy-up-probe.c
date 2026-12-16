@@ -427,7 +427,7 @@ int wmain(int argc, wchar_t **argv) {
   if (argc == 3 && !wcscmp(argv[1], L"--dwarfs-large-seed"))
     return SeedDwarfsLargeFile(argv[2]);
   if (argc == 3 && !wcscmp(argv[1], L"--dwarfs-large-read"))
-    return CheckDwarfsLargeView(argv[2], 'H') ? 0 : 1;
+    return CheckDwarfsLargeView(argv[2], 'H', NULL) ? 0 : 1;
   if (argc == 6 && !wcscmp(argv[1], L"--dwarfs-large-write"))
     return TestDwarfsLargeWrite(argv[2], argv[3], argv[4], !wcscmp(argv[5], L"write"));
   if (argc == 6 && !wcscmp(argv[1], L"--large-sparse-offset"))

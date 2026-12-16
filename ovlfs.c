@@ -4489,8 +4489,39 @@ static NTSTATUS CollectMarker(PCWSTR Dir, PCWSTR Name, PVOID Context) {
 }
 
 /* 枚举 upper 或 lower 层的目录内容并填充目录缓冲区 (处理 whiteout 过滤) */
-static NTSTATUS OvlEnumLayer(PCWSTR DirPath, BOOLEAN IsUpper, NAMESET *Set,
-                             PVOID *PDirBuf, PNTSTATUS PResult) {
+static NTSTATUS FillLayerEntry(PCWSTR DirPath, PCWSTR Name, const FSP_FSCTL_FILE_INFO *Info,
+                               BOOLEAN IsUpper, PBOOLEAN HasMarkers, NAMESET *Set,
+                               PVOID *PDirBuf, PNTSTATUS PResult) {
+  if (_wcsicmp(Name, COPY_STAGE_DIR) == 0)
+    return STATUS_SUCCESS;
+  if (_wcsicmp(Name, WHITEOUT_DIR) == 0) {
+    *HasMarkers = IsUpper;
+    return STATUS_SUCCESS;
+  }
+  char Seen = NameSetInsert(Set, Name);
+  if (Seen == -1)
+    return STATUS_NO_MEMORY;
+  if (Seen == 1)
+    return STATUS_SUCCESS;
+
+  UINT8 DiBuf[FIELD_OFFSET(FSP_FSCTL_DIR_INFO, FileNameBuf) +
+              MAX_PATH * sizeof(WCHAR)];
+  FSP_FSCTL_DIR_INFO *Di = (PVOID)DiBuf;
+  memset(Di, 0, sizeof DiBuf);
+  SIZE_T Len = wcslen(Name);
+  Di->Size = (UINT16)(FIELD_OFFSET(FSP_FSCTL_DIR_INFO, FileNameBuf) + Len * sizeof(WCHAR));
+  Di->FileInfo = *Info;
+  if (Di->FileInfo.ReparseTag == OPAQUE_GUID_TAG) {
+    PWSTR Child = StrCat3(DirPath, L"\\", Name);
+    ResolveDirectoryGuidTag(Child, &Di->FileInfo);
+    free(Child);
+  }
+  memcpy(Di->FileNameBuf, Name, Len * sizeof(WCHAR));
+  return FspFileSystemFillDirectoryBuffer(PDirBuf, Di, PResult) ? STATUS_SUCCESS : *PResult;
+}
+
+static NTSTATUS EnumLegacyLayer(PCWSTR DirPath, BOOLEAN IsUpper, PBOOLEAN HasMarkers,
+                                NAMESET *Set, PVOID *PDirBuf, PNTSTATUS PResult) {
   PWSTR Pat = StrCat2(DirPath, L"\\*");
   if (!Pat)
     return STATUS_NO_MEMORY;
@@ -4500,51 +4531,95 @@ static NTSTATUS OvlEnumLayer(PCWSTR DirPath, BOOLEAN IsUpper, NAMESET *Set,
   free(Pat);
   if (F == INVALID_HANDLE_VALUE) {
     DWORD E = GetLastError();
-    if (E == ERROR_FILE_NOT_FOUND)
-      return STATUS_SUCCESS;
-    return W32Err(E);
+    return E == ERROR_FILE_NOT_FOUND ? STATUS_SUCCESS : W32Err(E);
   }
-
-  NTSTATUS R = STATUS_SUCCESS;
-  BOOLEAN HasMarkers = FALSE;
+  NTSTATUS R;
   do {
-    if (_wcsicmp(Fd.cFileName, COPY_STAGE_DIR) == 0)
-      continue;
-    if (_wcsicmp(Fd.cFileName, WHITEOUT_DIR) == 0) {
-      HasMarkers = IsUpper;
-      continue;
-    }
-    char ns = NameSetInsert(Set, Fd.cFileName);
-    if (ns == -1) {
-      R = STATUS_NO_MEMORY;
+    FSP_FSCTL_FILE_INFO Info;
+    GetFileInfoFromFindData(&Fd, &Info);
+    R = FillLayerEntry(DirPath, Fd.cFileName, &Info, IsUpper, HasMarkers, Set, PDirBuf, PResult);
+    if (!NT_SUCCESS(R))
       break;
-    } else if (ns == 1)
-      continue; /* upper 或前一个 lower 优先 */
-
-    UINT8 DiBuf[FIELD_OFFSET(FSP_FSCTL_DIR_INFO, FileNameBuf) +
-                MAX_PATH * sizeof(WCHAR)];
-    FSP_FSCTL_DIR_INFO *Di = (FSP_FSCTL_DIR_INFO *)DiBuf;
-    memset(Di, 0, sizeof DiBuf);
-
-    SIZE_T Len = wcslen(Fd.cFileName);
-    Di->Size = (UINT16)(FIELD_OFFSET(FSP_FSCTL_DIR_INFO, FileNameBuf) +
-                        Len * sizeof(WCHAR));
-    GetFileInfoFromFindData(&Fd, &Di->FileInfo);
-    if (Di->FileInfo.ReparseTag == OPAQUE_GUID_TAG) {
-      PWSTR Child = StrCat3(DirPath, L"\\", Fd.cFileName);
-      ResolveDirectoryGuidTag(Child, &Di->FileInfo);
-      free(Child);
-    }
-    memcpy(Di->FileNameBuf, Fd.cFileName, Len * sizeof(WCHAR));
-
-    if (!FspFileSystemFillDirectoryBuffer(PDirBuf, Di, PResult)) {
-      R = *PResult;
-      break;
-    }
   } while (FindNextFileW(F, &Fd));
   if (NT_SUCCESS(R) && GetLastError() != ERROR_NO_MORE_FILES)
     R = W32Err(GetLastError());
   FindClose(F);
+  return R;
+}
+
+static NTSTATUS EnumBulkLayer(PCWSTR DirPath, BOOLEAN IsUpper, PBOOLEAN HasMarkers,
+                              NAMESET *Set, PVOID *PDirBuf, PNTSTATUS PResult,
+                              PBOOLEAN Unsupported) {
+  HANDLE H = OpenUnderlying(DirPath, TRUE, FILE_LIST_DIRECTORY | SYNCHRONIZE, FILE_OPEN_REPARSE_POINT);
+  if (H == INVALID_HANDLE_VALUE)
+    return W32Err(GetLastError());
+  const DWORD Capacity = 64 * 1024;
+  BYTE *Buffer = malloc(Capacity);
+  if (!Buffer) {
+    CloseHandle(H);
+    return STATUS_NO_MEMORY;
+  }
+  NTSTATUS R = STATUS_SUCCESS;
+  FILE_INFO_BY_HANDLE_CLASS Class = FileFullDirectoryRestartInfo;
+  while (NT_SUCCESS(R)) {
+    if (!GetFileInformationByHandleEx(H, Class, Buffer, Capacity)) {
+      DWORD Error = GetLastError();
+      if (Class == FileFullDirectoryRestartInfo &&
+          (Error == ERROR_INVALID_PARAMETER || Error == ERROR_INVALID_FUNCTION || Error == ERROR_NOT_SUPPORTED))
+        *Unsupported = TRUE;
+      else if (Error != ERROR_NO_MORE_FILES && Error != ERROR_FILE_NOT_FOUND)
+        R = W32Err(Error);
+      break;
+    }
+    Class = FileFullDirectoryInfo;
+    const DWORD Header = FIELD_OFFSET(FILE_FULL_DIR_INFO, FileName);
+    for (DWORD Offset = 0;;) {
+      DWORD Remaining = Capacity - Offset;
+      if (Remaining < Header) {
+        R = STATUS_IO_DEVICE_ERROR;
+        break;
+      }
+      const FILE_FULL_DIR_INFO *Entry = (PVOID)(Buffer + Offset);
+      DWORD EntrySize = Entry->NextEntryOffset ? Entry->NextEntryOffset : Remaining;
+      DWORD NameBytes = Entry->FileNameLength;
+      if (EntrySize < Header || EntrySize > Remaining ||
+          (Entry->NextEntryOffset && (EntrySize % 8 || EntrySize == Remaining)) ||
+          !NameBytes || NameBytes > EntrySize - Header ||
+          NameBytes % sizeof(WCHAR) || NameBytes >= MAX_PATH * sizeof(WCHAR)) {
+        R = STATUS_IO_DEVICE_ERROR;
+        break;
+      }
+      WCHAR Name[MAX_PATH];
+      memcpy(Name, Entry->FileName, NameBytes);
+      Name[NameBytes / sizeof(WCHAR)] = 0;
+      FSP_FSCTL_FILE_INFO Info = {0};
+      Info.FileAttributes = Entry->FileAttributes;
+      /* FileFullDirectoryInformation uses EaSize for a reparse tag. */
+      if (Info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+        Info.ReparseTag = VisibleLinkTag(Entry->EaSize);
+      Info.FileSize = Entry->EndOfFile.QuadPart;
+      Info.AllocationSize = (Info.FileSize + g_AllocUnit - 1) & ~(g_AllocUnit - 1);
+      Info.CreationTime = Entry->CreationTime.QuadPart;
+      Info.LastAccessTime = Entry->LastAccessTime.QuadPart;
+      Info.LastWriteTime = Entry->LastWriteTime.QuadPart;
+      Info.ChangeTime = Entry->ChangeTime.QuadPart;
+      R = FillLayerEntry(DirPath, Name, &Info, IsUpper, HasMarkers, Set, PDirBuf, PResult);
+      if (!NT_SUCCESS(R) || !Entry->NextEntryOffset)
+        break;
+      Offset += EntrySize;
+    }
+  }
+  free(Buffer);
+  CloseHandle(H);
+  return R;
+}
+
+static NTSTATUS OvlEnumLayer(PCWSTR DirPath, BOOLEAN IsUpper, NAMESET *Set,
+                             PVOID *PDirBuf, PNTSTATUS PResult) {
+  BOOLEAN HasMarkers = FALSE, Unsupported = FALSE;
+  NTSTATUS R = EnumBulkLayer(DirPath, IsUpper, &HasMarkers, Set, PDirBuf, PResult, &Unsupported);
+  if (Unsupported)
+    R = EnumLegacyLayer(DirPath, IsUpper, &HasMarkers, Set, PDirBuf, PResult);
   if (NT_SUCCESS(R) && HasMarkers) {
     PWSTR MarkerDir = StrCat3(DirPath, L"\\", WHITEOUT_DIR);
     if (!MarkerDir)
@@ -4554,7 +4629,6 @@ static NTSTATUS OvlEnumLayer(PCWSTR DirPath, BOOLEAN IsUpper, NAMESET *Set,
   }
   return R;
 }
-
 
 /* A deleted directory was empty in the merged view. Its still-open handle
    must not resolve entries through a replacement pathname. Recheck only

@@ -30,7 +30,7 @@ try {
     Set-Content -LiteralPath $header -Value $define -Encoding utf8NoBOM
     Build-Executable (Join-Path $repo 'ovlfs.c') $OutputPath 'ovlfs.obj'
     if ($ProbePath) {
-        Build-Executable (Join-Path $repo 'test/copy-up-probe.c') $ProbePath 'copy-up-probe.obj'
+        Build-Executable (Join-Path $repo 'test/native/copy-up-probe.c') $ProbePath 'copy-up-probe.obj'
     }
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue

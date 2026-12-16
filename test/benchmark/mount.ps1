@@ -67,7 +67,7 @@ function Get-Median([double[]] $Values) {
 Invoke-WebRequest -Uri "https://raw.githubusercontent.com/TRSSo/WinFsp-OverlayFS/$baselineRef/ovlfs.c" -OutFile $source
 & cl.exe /nologo /utf-8 /O2 /W3 /I (Join-Path $Sdk 'inc') $source "/Fo:$(Join-Path $WorkDir 'baseline.obj')" /link "/LIBPATH:$(Join-Path $Sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$baseline"
 if ($LASTEXITCODE -ne 0) { throw 'Baseline build failed' }
-& cl.exe /nologo /O2 /W3 (Join-Path $PSScriptRoot 'open-read.c') "/Fo:$(Join-Path $WorkDir 'open-read.obj')" "/Fe:$probe"
+& cl.exe /nologo /O2 /W3 (Join-Path $PSScriptRoot 'native/open-read.c') "/Fo:$(Join-Path $WorkDir 'open-read.obj')" "/Fe:$probe"
 if ($LASTEXITCODE -ne 0) { throw 'Fixture build failed' }
 
 $bytes = [byte[]]::new(128)
@@ -132,7 +132,7 @@ try {
     # A separate binary records Win32 call timings. Do not mix its
     # instrumented timings into the ordinary startup/batch measurements.
     $profileExe = Join-Path $WorkDir 'open-profile.exe'
-    & cl.exe /nologo /utf-8 /O2 /W3 /I (Join-Path $Sdk 'inc') (Join-Path $PSScriptRoot 'profile-open.c') "/Fo:$(Join-Path $WorkDir 'open-profile.obj')" /link "/LIBPATH:$(Join-Path $Sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$profileExe"
+    & cl.exe /nologo /utf-8 /O2 /W3 /I (Join-Path $Sdk 'inc') (Join-Path $PSScriptRoot 'native/profile-open.c') "/Fo:$(Join-Path $WorkDir 'open-profile.obj')" /link "/LIBPATH:$(Join-Path $Sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$profileExe"
     if ($LASTEXITCODE -ne 0) { throw 'Profile build failed' }
 
     $profileUpper = Join-Path $WorkDir 'profile-upper'

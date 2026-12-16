@@ -430,8 +430,17 @@ static BOOL SetDirectoryProbeEa(PCWSTR Path) {
 #include "layer-transition-probe.h"
 
 #include "shutdown-probe.h"
+#include "packaged-write-probe.h"
 
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 8 && !wcscmp(argv[1], L"--first-writer"))
+    return TestFirstWriter(argv[2], argv[3], argv[4], argv[5], argv[6], !wcscmp(argv[7], L"last"));
+  if (argc == 3 && !wcscmp(argv[1], L"--bounded-write"))
+    return TestBoundedWrite(argv[2]);
+  if (argc == 3 && !wcscmp(argv[1], L"--bounded-copy-up"))
+    return TestBoundedCopyUp(argv[2]);
+  if (argc == 4 && !wcscmp(argv[1], L"--retry-small-save"))
+    return TestRetrySmallSave(argv[2], argv[3]);
   if (argc > 2 && (!wcscmp(argv[1], L"--mount-purge-diagnostic") ||
                    !wcscmp(argv[1], L"--mount-trace-delete"))) {
     DiagnosticPurge = !wcscmp(argv[1], L"--mount-purge-diagnostic");

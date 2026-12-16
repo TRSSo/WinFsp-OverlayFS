@@ -67,11 +67,11 @@ function Stop-Filesystem($Process) {
     }
 }
 
-function Invoke-Memfs([string] $Name, [scriptblock] $Body) {
+function Invoke-Memfs([string] $Name, [scriptblock] $Body, [uint32] $MaxFileBytes = 268435456) {
     $upper = Join-Path $root $Name
     $ready = Join-Path $upper '.ready'
     # Match WinAppImg's --write-memory launcher settings.
-    $server = Start-Filesystem (Join-Path $bin 'memfs-x64.exe') @('-i', '-n', '65536', '-s', '268435456', '-m', $Name)
+    $server = Start-Filesystem (Join-Path $bin 'memfs-x64.exe') @('-i', '-n', '65536', '-s', "$MaxFileBytes", '-m', $Name)
     try {
         $deadline = (Get-Date).AddSeconds(15)
         while (![IO.Directory]::Exists($upper)) {
@@ -823,7 +823,7 @@ public static class MatrixWinFsp {
     }
 
     Test-DwarfsLargeFile $root $overlayExe $dwarfsExe[0].FullName $mkdwarfsExe[0].FullName $copyProbe $owner $group
-    Test-PackagedDwarfsApp $root $overlayExe $dwarfsExe[0].FullName $mkdwarfsExe[0].FullName $owner $group
+    Test-PackagedDwarfsApp $root $overlayExe $dwarfsExe[0].FullName $mkdwarfsExe[0].FullName $owner $group $copyProbe
 
     New-RelativeLinkFixture $seed
     New-LowerLinkSecurityFixture $seed

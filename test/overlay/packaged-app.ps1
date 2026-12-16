@@ -357,9 +357,12 @@ function Test-PackagedAppUpgrade($Mount, $NewLower, $Backend) {
     Write-Host "PASS image upgrade keeps user config, SQLite and deletions; picks up new assets / $Backend"
 }
 
-function Test-PackagedDwarfsApp($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $Owner, $Group) {
+function Test-PackagedDwarfsApp($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $Owner, $Group, $Probe) {
     $appSeed = [IO.Directory]::CreateDirectory((Join-Path $Root 'application-seed')).FullName
     New-PackagedAppFixture $appSeed (Join-Path $Root 'app-fixture-build')
+    [IO.File]::WriteAllText((Join-Path $appSeed 'packaged-app\capacity.ini'), 'factory')
+    [IO.File]::WriteAllBytes((Join-Path $appSeed 'packaged-app\capacity-source.bin'), [byte[]]::new(131072))
+    [IO.File]::WriteAllBytes((Join-Path $appSeed 'packaged-app\first-writers.bin'), [byte[]]::new(1048576))
     $image = Join-Path $Root 'application.dwarfs'
     $assets = Join-Path $appSeed 'packaged-app\assets'
     [IO.File]::WriteAllText((Join-Path $assets 'release.txt'), 'version-1')
@@ -404,7 +407,12 @@ function Test-PackagedDwarfsApp($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $Owner, 
                 Test-PackagedAppUpgrade $mountRoot $backingLower $Backend
             } else {
                 Test-PackagedAppFixture $mountRoot $lower $Backing "dwarfs-$Backend" $Phase
+                if ($Phase -eq 'remount') {
+                    Assert-PackagedFirstWriters $mountRoot $Backing $lower $Backend
+                    Write-Host "PASS concurrent first writes survive remount / $Backend"
+                }
                 if ($Phase -eq 'write') {
+                    Test-PackagedFirstWriters $mountRoot $Backing $lower $Probe $Backend
                     $optional = 'packaged-app\assets\optional.txt'
                     Assert-Content $mountRoot $optional 'optional-v1'
                     [IO.File]::Delete((Join-Path $mountRoot $optional))
@@ -425,6 +433,7 @@ function Test-PackagedDwarfsApp($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $Owner, 
         Invoke-PackagedApp $lower @('factory', '-') 'direct DwarFS'
         Invoke-PackagedSqlite $lower @('read', 'factory')
         Write-Host 'PASS direct DwarFS launches executable and adjacent DLL'
+        Test-PackagedAppWriteLimit $Root $lower $OverlayExe $Probe
         $upper = [IO.Directory]::CreateDirectory((Join-Path $Root 'application-ntfs-upper')).FullName
         & $oneCase $upper 'ntfs' 'write'
         & $oneCase $upper 'ntfs' 'remount'

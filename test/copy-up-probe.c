@@ -3254,6 +3254,8 @@ int wmain(int argc, wchar_t **argv) {
   }
   if (argc == 4 && !wcscmp(argv[1], L"--restricted-upper"))
     return TestRestrictedUpper(argv[2], argv[3]);
+  if (argc == 3 && !wcscmp(argv[1], L"--volume-label-retry"))
+    return TestVolumeLabelRetry(argv[2]);
   if (argc == 4 && !wcscmp(argv[1], L"--overlay-volume"))
     return TestOverlayVolume(argv[2], argv[3]);
   if ((argc == 4 || argc == 6) && !wcscmp(argv[1], L"--legacy-case-rename"))

@@ -42,6 +42,7 @@ static PWSTR g_UpperRoot;
 static PWSTR g_LowerRoot;
 static PWSTR g_MountRoot;
 static WCHAR g_Label[ARRAYSIZE(((FSP_FSCTL_VOLUME_INFO *)0)->VolumeLabel) + 1] = L"OverlayFS";
+static SRWLOCK g_LabelLock = SRWLOCK_INIT;
 static UINT64 g_AllocUnit = ALLOC_UNIT;
 static HANDLE g_StopEvent;
 static BOOLEAN g_LowerHasAcls, g_LowerHasStreams, g_UpperHasStreams, g_LowerHasEas, g_UpperHasEas;
@@ -2323,26 +2324,46 @@ static char NameSetInsert(NAMESET *Set, PCWSTR Name) {
 /* ------------------------------------------------------------------ */
 
 /* 获取卷信息 (总大小、可用空间、卷标等) */
-static NTSTATUS OvlGetVolumeInfo(FSP_FILE_SYSTEM *Fs,
-                                 FSP_FSCTL_VOLUME_INFO *VolumeInfo) {
-  (void)Fs;
-  ULARGE_INTEGER FreeAvail, Total, TotalFree;
-  if (!GetDiskFreeSpaceExW(g_UpperRoot, &FreeAvail, &Total, &TotalFree))
+static NTSTATUS QueryUpperVolumeSpace(FSP_FSCTL_VOLUME_INFO *VolumeInfo) {
+  ULARGE_INTEGER FreeAvail, Total;
+  if (!GetDiskFreeSpaceExW(g_UpperRoot, &FreeAvail, &Total, NULL))
     return W32Err(GetLastError());
   memset(VolumeInfo, 0, sizeof *VolumeInfo);
   VolumeInfo->TotalSize = Total.QuadPart;
   VolumeInfo->FreeSize = FreeAvail.QuadPart;
-  VolumeInfo->VolumeLabelLength = (UINT16)(wcslen(g_Label) * sizeof(WCHAR));
-  memcpy(VolumeInfo->VolumeLabel, g_Label, VolumeInfo->VolumeLabelLength);
   return STATUS_SUCCESS;
 }
 
-/* 设置卷标 */
+/* The caller holds the label lock while taking this snapshot. */
+static VOID CopyVolumeLabel(FSP_FSCTL_VOLUME_INFO *VolumeInfo) {
+  VolumeInfo->VolumeLabelLength = (UINT16)(wcslen(g_Label) * sizeof(WCHAR));
+  memcpy(VolumeInfo->VolumeLabel, g_Label, VolumeInfo->VolumeLabelLength);
+}
+
+static NTSTATUS OvlGetVolumeInfo(FSP_FILE_SYSTEM *Fs,
+                                 FSP_FSCTL_VOLUME_INFO *VolumeInfo) {
+  (void)Fs;
+  NTSTATUS R = QueryUpperVolumeSpace(VolumeInfo);
+  if (NT_SUCCESS(R)) {
+    AcquireSRWLockShared(&g_LabelLock);
+    CopyVolumeLabel(VolumeInfo);
+    ReleaseSRWLockShared(&g_LabelLock);
+  }
+  return R;
+}
+
 static NTSTATUS OvlSetVolumeLabel(FSP_FILE_SYSTEM *Fs, PWSTR VolumeLabel,
                                   FSP_FSCTL_VOLUME_INFO *VolumeInfo) {
   (void)Fs;
-  wcsncpy_s(g_Label, ARRAYSIZE(g_Label), VolumeLabel, _TRUNCATE);
-  return OvlGetVolumeInfo(0, VolumeInfo);
+  /* A failing SetVolumeLabel must leave the previously visible label intact. */
+  NTSTATUS R = QueryUpperVolumeSpace(VolumeInfo);
+  if (NT_SUCCESS(R)) {
+    AcquireSRWLockExclusive(&g_LabelLock);
+    wcsncpy_s(g_Label, ARRAYSIZE(g_Label), VolumeLabel, _TRUNCATE);
+    CopyVolumeLabel(VolumeInfo);
+    ReleaseSRWLockExclusive(&g_LabelLock);
+  }
+  return R;
 }
 
 /* 判断文件或目录是否可以被删除（目录需检查合并视图是否为空） */

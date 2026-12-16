@@ -117,3 +117,54 @@ End:
   free(Path);
   return Step ? 211 : 0;
 }
+
+/* Supply a real non-directory upper path to make the space query fail. */
+static int TestVolumeLabelRetry(PCWSTR Path) {
+  PWSTR Upper = NormalizeRootDir(Path);
+  PWSTR Invalid = Upper ? StrCat2(Upper, L"\\volume-label-space-probe.tmp") : NULL;
+  HANDLE File = INVALID_HANDLE_VALUE;
+  FSP_FSCTL_VOLUME_INFO Before, Failed, After, Verified;
+  WCHAR Original[] = L"Original label", Next[] = L"Requested label";
+  NTSTATUS R = STATUS_UNSUCCESSFUL, Expected = STATUS_UNSUCCESSFUL;
+  int Step = 1;
+  if (!Invalid)
+    goto Done;
+  File = CreateFileW(Invalid, GENERIC_WRITE | DELETE, OVL_SHARE, NULL, CREATE_NEW,
+                      FILE_FLAG_DELETE_ON_CLOSE, NULL);
+  if (File == INVALID_HANDLE_VALUE)
+    goto Done;
+
+  g_UpperRoot = Upper;
+  if (!NT_SUCCESS(OvlSetVolumeLabel(NULL, Original, &Before)))
+    goto Done;
+  Step = 2;
+  g_UpperRoot = Invalid;
+  Expected = OvlGetVolumeInfo(NULL, &Failed);
+  R = OvlSetVolumeLabel(NULL, Next, &Failed);
+  g_UpperRoot = Upper;
+  if (NT_SUCCESS(Expected) || R != Expected || !NT_SUCCESS(OvlGetVolumeInfo(NULL, &After)) ||
+      Before.VolumeLabelLength != sizeof Original - sizeof(WCHAR) ||
+      After.VolumeLabelLength != Before.VolumeLabelLength ||
+      memcmp(After.VolumeLabel, Before.VolumeLabel, Before.VolumeLabelLength))
+    goto Done;
+
+  Step = 3;
+  if (!NT_SUCCESS(OvlSetVolumeLabel(NULL, Next, &After)) ||
+      !NT_SUCCESS(OvlGetVolumeInfo(NULL, &Verified)) ||
+      After.VolumeLabelLength != sizeof Next - sizeof(WCHAR) ||
+      Verified.VolumeLabelLength != After.VolumeLabelLength ||
+      memcmp(After.VolumeLabel, Next, After.VolumeLabelLength) ||
+      memcmp(Verified.VolumeLabel, Next, Verified.VolumeLabelLength))
+    goto Done;
+  printf("Volume-label failure %08lX left the label unchanged; retry applied the full label\n", (ULONG)R);
+  Step = 0;
+Done:
+  if (Step)
+    fprintf(stderr, "Volume-label rollback: step=%d expected=%08lX got=%08lX Win32=%lu\n",
+            Step, (ULONG)Expected, (ULONG)R, GetLastError());
+  g_UpperRoot = NULL;
+  if (File != INVALID_HANDLE_VALUE) CloseHandle(File);
+  free(Invalid);
+  free(Upper);
+  return Step;
+}

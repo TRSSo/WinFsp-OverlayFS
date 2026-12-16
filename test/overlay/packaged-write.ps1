@@ -50,3 +50,57 @@ function Test-PackagedAppWriteLimit($Root, $Lower, $OverlayExe, $Probe) {
         Wait-Path $ready $null -Unmounted
     }
 }
+
+function Test-PackagedFirstWriters($Mount, $Upper, $Lower, $Probe, $Label) {
+    $leaf = 'packaged-app\first-writers.bin'
+    $file = Join-Path $Mount $leaf
+    $upperFile = Join-Path $Upper $leaf
+    if (Test-Path -LiteralPath $upperFile) { throw "First writers must start with only the lower file / $Label" }
+    $key = 'Local\OverlayFirstWriters-' + [guid]::NewGuid()
+    $events = @{}
+    $children = @()
+    try {
+        foreach ($suffix in @('open', 'write', 'first-ready', 'last-ready', 'first-open', 'last-open')) {
+            $events[$suffix] = [Threading.EventWaitHandle]::new($false, 'ManualReset', "$key-$suffix")
+        }
+        foreach ($side in @('first', 'last')) {
+            $children += Start-Filesystem $Probe @('--first-writer', $file, "$key-open",
+                                                  "$key-$side-ready", "$key-$side-open", "$key-write", $side)
+        }
+        foreach ($side in @('first', 'last')) {
+            if (!$events["$side-ready"].WaitOne(10000)) { throw "First writer never reached open gate / $Label / $side" }
+        }
+        $null = $events['open'].Set()
+        foreach ($side in @('first', 'last')) {
+            if (!$events["$side-open"].WaitOne(10000)) { throw "First writer never opened the file / $Label / $side" }
+        }
+        $null = $events['write'].Set()
+        foreach ($child in $children) {
+            if (!$child.WaitForExit(10000) -or $child.ExitCode -ne 0) { throw "First writer did not finish / $Label" }
+        }
+    } finally {
+        foreach ($child in $children) { Stop-Filesystem $child }
+        foreach ($event in $events.Values) { $event.Dispose() }
+    }
+    $stage = Join-Path $Upper (Get-CopyStageName)
+    if ([IO.Directory]::Exists($stage) -and @([IO.Directory]::GetFileSystemEntries($stage)).Count) {
+        throw "Concurrent copy-up left staging entries / $Label"
+    }
+    Assert-PackagedFirstWriters $Mount $Upper $Lower $Label
+    Write-Host "PASS two processes first-write one lower file through a single mount / $Label"
+}
+
+function Assert-PackagedFirstWriters($Mount, $Upper, $Lower, $Label) {
+    $leaf = 'packaged-app\first-writers.bin'
+    # Check all bytes, not only the two modified offsets.
+    $expected = [byte[]]::new(1048576)
+    $originalHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($expected))
+    $expected[0] = [byte][char]'L'
+    $expected[-1] = [byte][char]'R'
+    $writtenHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($expected))
+    if ((Get-FileHash -LiteralPath (Join-Path $Mount $leaf)).Hash -ne $writtenHash -or
+        (Get-FileHash -LiteralPath (Join-Path $Upper $leaf)).Hash -ne $writtenHash -or
+        (Get-FileHash -LiteralPath (Join-Path $Lower $leaf)).Hash -ne $originalHash) {
+        throw "First writers lost data, changed untouched bytes, or modified lower / $Label"
+    }
+}

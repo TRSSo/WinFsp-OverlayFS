@@ -53,3 +53,45 @@ static int TestRetrySmallSave(PCWSTR Temp, PCWSTR Target) {
   }
   return 0;
 }
+
+/* Gates are host kernel events; no synchronization file touches the mount. */
+static int TestFirstWriter(PCWSTR Path, PCWSTR Gate, PCWSTR Ready, PCWSTR Opened,
+                           PCWSTR WriteGate, BOOL Last) {
+  HANDLE Start = OpenEventW(SYNCHRONIZE, FALSE, Gate);
+  HANDLE Before = OpenEventW(EVENT_MODIFY_STATE, FALSE, Ready);
+  HANDLE After = OpenEventW(EVENT_MODIFY_STATE, FALSE, Opened);
+  HANDLE Write = OpenEventW(SYNCHRONIZE, FALSE, WriteGate);
+  HANDLE File = INVALID_HANDLE_VALUE;
+  int Result = 1;
+  if (!Start || !Before || !After || !Write || !SetEvent(Before) ||
+      WaitForSingleObject(Start, 15000) != WAIT_OBJECT_0)
+    goto Done;
+  Result = 2;
+  File = CreateFileW(Path, GENERIC_WRITE, OVL_SHARE, NULL, OPEN_EXISTING,
+                     FILE_ATTRIBUTE_NORMAL, NULL);
+  if (File == INVALID_HANDLE_VALUE || !SetEvent(After) ||
+      WaitForSingleObject(Write, 15000) != WAIT_OBJECT_0)
+    goto Done;
+  Result = 3;
+  LARGE_INTEGER Offset;
+  DWORD Count;
+  char Byte = Last ? 'R' : 'L';
+  Offset.QuadPart = Last ? 1048575 : 0;
+  if (SetFilePointerEx(File, Offset, NULL, FILE_BEGIN) &&
+      WriteFile(File, &Byte, 1, &Count, NULL) && Count == 1 && FlushFileBuffers(File))
+    Result = 0;
+Done:
+  if (Result)
+    fprintf(stderr, "First writer (%s) failed at %d: Win32 %lu\n", Last ? "right" : "left", Result, GetLastError());
+  if (File != INVALID_HANDLE_VALUE)
+    CloseHandle(File);
+  if (Write)
+    CloseHandle(Write);
+  if (After)
+    CloseHandle(After);
+  if (Before)
+    CloseHandle(Before);
+  if (Start)
+    CloseHandle(Start);
+  return Result;
+}

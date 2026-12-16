@@ -20,6 +20,38 @@ function New-RelativeLinkFixture([string] $Path) {
     [IO.File]::WriteAllText((Join-Path $shadow 'old.txt'), 'lower shadowed child')
     $null = [IO.File]::CreateSymbolicLink((Join-Path $Path 'alias-shadow-file'), 'shadow-dir\old.txt')
     $null = [IO.Directory]::CreateSymbolicLink((Join-Path $Path 'alias-shadow-dir'), 'shadow-dir')
+    $deep = Join-Path $Path 'ancestor-probe\walk\deep'
+    $null = [IO.Directory]::CreateDirectory((Join-Path $deep 'last'))
+    [IO.File]::WriteAllText((Join-Path $deep 'last\leaf.txt'), 'deep lower')
+    $null = [IO.Directory]::CreateSymbolicLink((Join-Path $deep 'alias'), 'last')
+    $masked = Join-Path $Path 'ancestor-probe\outer\masked\sub'
+    $null = [IO.Directory]::CreateDirectory($masked)
+    [IO.File]::WriteAllText((Join-Path $masked 'old.txt'), 'masked lower')
+}
+
+function Test-DeepAncestorVisibility([string] $Mount, [string] $Lower, [string] $Phase) {
+    $deep = 'ancestor-probe\walk\deep'
+    Assert-Content $Mount "$deep\last\leaf.txt" 'deep lower'
+    Assert-Content $Mount "$deep\alias\leaf.txt" 'deep lower'
+    $masked = 'ancestor-probe\outer\masked'
+    $visible = Join-Path $Mount $masked
+    $old = Join-Path $visible 'sub\old.txt'
+    if ($Phase -eq 'write') {
+        Assert-Content $Mount "$masked\sub\old.txt" 'masked lower'
+        [IO.File]::Delete($old)
+        [IO.Directory]::Delete((Join-Path $visible 'sub'))
+        [IO.Directory]::Delete($visible)
+        $null = [IO.Directory]::CreateDirectory($visible)
+        $null = [IO.Directory]::CreateDirectory((Join-Path $visible 'sub'))
+        [IO.File]::WriteAllText((Join-Path $visible 'sub\upper.txt'), 'visible upper')
+    }
+    Assert-Content $Mount "$masked\sub\upper.txt" 'visible upper'
+    try {
+        $null = [IO.File]::ReadAllText($old)
+        throw 'The recreated upper ancestor exposed a masked lower descendant'
+    } catch [IO.FileNotFoundException] {}
+    Assert-Content $Lower "$masked\sub\old.txt" 'masked lower'
+    Write-Host "PASS deep ancestor visibility / $Phase / lower links and recreated upper"
 }
 
 function Test-RelativeLinks([string] $Mount, [string] $Upper, [string] $Lower, [string] $Phase) {

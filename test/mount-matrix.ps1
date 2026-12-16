@@ -387,6 +387,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             if ($phase -in @('write', 'remount')) {
                 Test-RecreatedDirectory $mount $Lower $phase
                 Test-RelativeLinks $mount $Upper $Lower $phase
+                Test-DeepAncestorVisibility $mount $Lower $phase
                 Test-UpperLinkMutation $mount $copyProbe $phase
                 Test-MountedLinkSecurity $mount $Upper $copyProbe $Label $phase $linkAclEdits
                 Test-LowerLinkSecurity $mount $Upper $Lower $copyProbe $Label $phase $lowerLinkAclEdits

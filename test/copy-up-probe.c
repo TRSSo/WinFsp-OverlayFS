@@ -1259,7 +1259,7 @@ static BOOL TestLinkRecovery(HANDLE Stage) {
 
 static NTSTATUS NTAPI DenyEaWrite(HANDLE H, PIO_STATUS_BLOCK Io, PVOID B, ULONG L);
 
-static int TestLowerLinkRollback(BOOL Directory, BOOL EaFailure) {
+static int TestLowerLinkRollback(BOOL Directory, BOOL EaFailure, BOOL StreamFailure) {
   static WCHAR OldFile[] = L"\\lower-move-file", NewFile[] = L"\\lower-move-file-dest";
   static WCHAR OldDir[] = L"\\lower-move-dir", NewDir[] = L"\\lower-move-dir-dest";
   PWSTR Old = Directory ? OldDir : OldFile, New = Directory ? NewDir : NewFile;
@@ -1278,20 +1278,30 @@ static int TestLowerLinkRollback(BOOL Directory, BOOL EaFailure) {
     return 108;
 
   OVL_SET_EA SetEa = g_SetEa;
+  PWSTR StreamPath = NULL;
   if (EaFailure)
     g_SetEa = DenyEaWrite;
-  else
+  else if (StreamFailure) {
+    StreamPath = StrCat2(Desc->LowerPath, L":LinkMeta:$DATA");
+    if (!StreamPath)
+      return 108;
+    FailedStreamPath = StreamPath;
+  } else
     FailLinkPublication = TRUE;
   SawSafeLinkRecovery = FALSE;
   R = OvlRename(NULL, Desc, Old, New, FALSE);
   FailLinkPublication = FALSE;
   g_SetEa = SetEa;
-  if (!EaFailure && !SawSafeLinkRecovery) {
+  FailedStreamPath = NULL;
+  free(StreamPath);
+  if (!EaFailure && !StreamFailure && !SawSafeLinkRecovery) {
     fprintf(stderr, "Startup cleanup did not preserve the active lower %s link stage\n",
             Directory ? "directory" : "file");
     return 109;
   }
-  if (R != (EaFailure ? STATUS_ACCESS_DENIED : W32Err(ERROR_SHARING_VIOLATION)) || Desc->UpperExists ||
+  NTSTATUS Expected = EaFailure ? STATUS_ACCESS_DENIED :
+      W32Err(StreamFailure ? ERROR_READ_FAULT : ERROR_SHARING_VIOLATION);
+  if (R != Expected || Desc->UpperExists ||
       GetFileAttributesW(Marker) != INVALID_FILE_ATTRIBUTES ||
       GetFileAttributesW(Destination) != INVALID_FILE_ATTRIBUTES) {
     fprintf(stderr, "Failed lower link rename lost rollback state: 0x%08lX\n", (ULONG)R);
@@ -2406,6 +2416,32 @@ static int TestRestrictedUpper(PCWSTR Mount, PCWSTR Upper) {
       Set == STATUS_INVALID_DEVICE_REQUEST ? 0 : 216;
 }
 
+static int ProbeLinkStream(PCWSTR Path, BOOL Write, PCWSTR Value) {
+  PWSTR Stream = StrCat2(Path, L":LinkMeta:$DATA");
+  if (!Stream)
+    return 227;
+  DWORD Flags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
+  HANDLE H = CreateFileW(Stream, Write ? GENERIC_WRITE : GENERIC_READ, OVL_SHARE, NULL,
+                          Write ? CREATE_NEW : OPEN_EXISTING, Flags, NULL);
+  free(Stream);
+  if (H == INVALID_HANDLE_VALUE) {
+    fprintf(stderr, "Native no-follow ADS open failed: %lu\n", GetLastError());
+    return 228;
+  }
+  CHAR Expected[128], Observed[128] = {0};
+  int Length = WideCharToMultiByte(CP_UTF8, 0, Value, -1, Expected, sizeof Expected, NULL, NULL) - 1;
+  DWORD Count = 0;
+  BOOL Ok = Length >= 0 && (Write
+      ? WriteFile(H, Expected, (DWORD)Length, &Count, NULL)
+      : ReadFile(H, Observed, sizeof Observed, &Count, NULL));
+  CloseHandle(H);
+  if (!Ok || Count != (DWORD)Length || (!Write && memcmp(Expected, Observed, Count))) {
+    fprintf(stderr, "Native no-follow ADS %ls mismatch: %ls\n", Write ? L"write" : L"read", Path);
+    return 229;
+  }
+  return 0;
+}
+
 static int GetMountedDacl(PCWSTR Path) {
   HANDLE H = CreateFileW(Path, READ_CONTROL, OVL_SHARE, NULL, OPEN_EXISTING,
                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
@@ -2458,6 +2494,8 @@ static int SetMountedDacl(PCWSTR Path, PCWSTR Sddl, BOOL ReadOnly, BOOL LowerLin
 }
 
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 5 && !wcscmp(argv[1], L"--link-stream"))
+    return ProbeLinkStream(argv[2], !wcscmp(argv[3], L"seed"), argv[4]);
   if (argc == 3 && !wcscmp(argv[1], L"--get-dacl"))
     return GetMountedDacl(argv[2]);
   if (argc == 4 && !wcscmp(argv[1], L"--set-dacl"))
@@ -2557,13 +2595,13 @@ int wmain(int argc, wchar_t **argv) {
     } else if (!wcscmp(argv[3], L"copy-source-time")) {
       Result = TestCopySourceTimeError();
     } else if (!wcscmp(argv[3], L"lower-link-rollback")) {
-      Result = TestLowerLinkRollback(FALSE, FALSE);
+      Result = TestLowerLinkRollback(FALSE, FALSE, FALSE);
       if (!Result)
-        Result = TestLowerLinkRollback(TRUE, FALSE);
+        Result = TestLowerLinkRollback(TRUE, FALSE, FALSE);
     } else if (!wcscmp(argv[3], L"lower-link-ea-rollback")) {
-      Result = TestLowerLinkRollback(FALSE, TRUE);
+      Result = TestLowerLinkRollback(FALSE, TRUE, FALSE);
       if (!Result)
-        Result = TestLowerLinkRollback(TRUE, TRUE);
+        Result = TestLowerLinkRollback(TRUE, TRUE, FALSE);
     } else if (!wcscmp(argv[3], L"append-interleaving")) {
       Result = TestAppendInterleaving(FALSE);
       if (!Result)
@@ -2591,6 +2629,10 @@ int wmain(int argc, wchar_t **argv) {
     } else if (!wcscmp(argv[3], L"delete-staged") ||
                !wcscmp(argv[3], L"delete-staged-recovered")) {
       Result = TestStagedDirectoryDelete(!wcscmp(argv[3], L"delete-staged-recovered"));
+    } else if (!wcscmp(argv[3], L"lower-link-stream-rollback")) {
+      Result = TestLowerLinkRollback(FALSE, FALSE, TRUE);
+      if (!Result)
+        Result = TestLowerLinkRollback(TRUE, FALSE, TRUE);
     } else if (!wcscmp(argv[3], L"replace-lookup")) {
       Result = TestReplacementLowerLookup();
     } else if (!wcscmp(argv[3], L"rename-unknown")) {

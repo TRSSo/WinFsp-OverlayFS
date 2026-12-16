@@ -1372,6 +1372,8 @@ static NTSTATUS ReadLowerLinkEas(const OVL_DESC *Desc, PVOID *Eas, PULONG Length
   return R;
 }
 
+static NTSTATUS CopyLinkStreams(HANDLE Source, PCWSTR Src, PCWSTR Stage);
+
 static NTSTATUS StageLowerLink(const OVL_DESC *Desc, PVOID Data, DWORD Size,
                                 HANDLE *Stage) {
   FILE_BASIC_INFO Basic;
@@ -1406,6 +1408,7 @@ static NTSTATUS StageLowerLink(const OVL_DESC *Desc, PVOID Data, DWORD Size,
     return R;
   }
   HANDLE H = INVALID_HANDLE_VALUE;
+  PWSTR StagePath = NULL;
   DWORD Flags = FILE_FLAG_OPEN_REPARSE_POINT |
       ((Desc->GrantedAccess & SYNCHRONIZE) ? 0 : FILE_FLAG_OVERLAPPED);
   DWORD Access = Desc->GrantedAccess | FILE_WRITE_ATTRIBUTES | DELETE |
@@ -1423,6 +1426,10 @@ static NTSTATUS StageLowerLink(const OVL_DESC *Desc, PVOID Data, DWORD Size,
       H = CreateFileW(Path, Access, OVL_SHARE, &Sa, CREATE_NEW, Flags, NULL);
       R = H == INVALID_HANDLE_VALUE ? W32Err(GetLastError()) : STATUS_SUCCESS;
     }
+    if (NT_SUCCESS(R)) {
+      StagePath = Path;
+      break;
+    }
     free(Path);
     if (R != STATUS_OBJECT_NAME_COLLISION)
       break;
@@ -1434,12 +1441,16 @@ static NTSTATUS StageLowerLink(const OVL_DESC *Desc, PVOID Data, DWORD Size,
     return R;
   }
 
+  /* Copy streams while the destination is still an ordinary staged entry. */
+  R = CopyLinkStreams(Desc->Handle, Desc->LowerPath, StagePath);
+  free(StagePath);
+
   /* MemFS applies FileBasicInfo attributes literally. Set them before
      installing the tag so FILE_ATTRIBUTE_REPARSE_POINT is not cleared. */
   DWORD Bytes = 0;
-  if (!SetFileInformationByHandle(H, FileBasicInfo, &Basic, sizeof Basic))
+  if (NT_SUCCESS(R) && !SetFileInformationByHandle(H, FileBasicInfo, &Basic, sizeof Basic))
     R = W32Err(GetLastError());
-  else
+  if (NT_SUCCESS(R))
     R = ReparseControl(H, !(Desc->GrantedAccess & SYNCHRONIZE), FSCTL_SET_REPARSE_POINT,
                        Data, Size, NULL, 0, &Bytes);
   /* Apply link EAs after the reparse tag and before publishing the name. */
@@ -1475,7 +1486,7 @@ static NTSTATUS CopyStreamBytes(HANDLE Src, HANDLE Dst, PVOID Buffer) {
 
 /* Only copy a native named $DATA stream of the still-open source object. */
 static NTSTATUS CopyNamedStream(PCWSTR Src, PCWSTR Stage, PCWSTR Stream,
-                                const BY_HANDLE_FILE_INFORMATION *Source, PVOID Buffer) {
+                                const BY_HANDLE_FILE_INFORMATION *Source, PVOID Buffer, BOOLEAN Link) {
   PCWSTR Suffix = Stream[0] == L':' ? wcschr(Stream + 1, L':') : NULL;
   if (!Suffix || Suffix == Stream + 1 || _wcsicmp(Suffix, L":$DATA"))
     return STATUS_IO_DEVICE_ERROR;
@@ -1492,7 +1503,8 @@ static NTSTATUS CopyNamedStream(PCWSTR Src, PCWSTR Stage, PCWSTR Stream,
   }
 
   HANDLE In = CreateFileW(From, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING,
-                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN |
+                           (Link ? FILE_FLAG_BACKUP_SEMANTICS : 0), NULL);
   NTSTATUS R = In == INVALID_HANDLE_VALUE ? W32Err(GetLastError()) : STATUS_SUCCESS;
   if (NT_SUCCESS(R)) {
     BY_HANDLE_FILE_INFORMATION Info;
@@ -1501,11 +1513,12 @@ static NTSTATUS CopyNamedStream(PCWSTR Src, PCWSTR Stage, PCWSTR Stream,
     else if (Info.dwVolumeSerialNumber != Source->dwVolumeSerialNumber ||
              Info.nFileIndexHigh != Source->nFileIndexHigh ||
              Info.nFileIndexLow != Source->nFileIndexLow ||
-             (Info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+             (!Link && (Info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)))
       R = STATUS_SHARING_VIOLATION;
     if (NT_SUCCESS(R)) {
       HANDLE Out = CreateFileW(To, GENERIC_WRITE, OVL_SHARE, NULL, CREATE_NEW,
-                               FILE_ATTRIBUTE_NORMAL, NULL);
+                               Link ? (FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+                                    : FILE_ATTRIBUTE_NORMAL, NULL);
       if (Out == INVALID_HANDLE_VALUE)
         R = W32Err(GetLastError());
       else {
@@ -1556,7 +1569,7 @@ static NTSTATUS QueryBackingStreams(HANDLE Handle, PVOID *PList, PDWORD PCapacit
 }
 
 static NTSTATUS CopyStreamList(HANDLE SourceHandle, PCWSTR Src, PCWSTR Stage,
-                              PVOID Buffer, const void *List, DWORD Capacity) {
+                              PVOID Buffer, const void *List, DWORD Capacity, BOOLEAN Link) {
   NTSTATUS R = STATUS_SUCCESS;
   BY_HANDLE_FILE_INFORMATION Source;
   BOOLEAN HaveIdentity = FALSE;
@@ -1596,7 +1609,7 @@ static NTSTATUS CopyStreamList(HANDLE SourceHandle, PCWSTR Src, PCWSTR Stage,
       }
       memcpy(Name, Info->StreamName, NameSize);
       Name[Characters] = L'\0';
-      R = CopyNamedStream(Src, Stage, Name, &Source, Buffer);
+      R = CopyNamedStream(Src, Stage, Name, &Source, Buffer, Link);
       free(Name);
     }
     if (!Info->NextEntryOffset)
@@ -1613,7 +1626,22 @@ static NTSTATUS CopyNamedStreams(HANDLE Source, PCWSTR Src, PCWSTR Stage, PVOID 
   DWORD Capacity;
   NTSTATUS R = QueryBackingStreams(Source, &List, &Capacity);
   if (NT_SUCCESS(R) && List)
-    R = CopyStreamList(Source, Src, Stage, Buffer, List, Capacity);
+    R = CopyStreamList(Source, Src, Stage, Buffer, List, Capacity, FALSE);
+  free(List);
+  return R;
+}
+
+static NTSTATUS CopyLinkStreams(HANDLE Source, PCWSTR Src, PCWSTR Stage) {
+  if (!g_LowerHasStreams)
+    return STATUS_SUCCESS;
+  PVOID List;
+  DWORD Capacity;
+  NTSTATUS R = QueryBackingStreams(Source, &List, &Capacity);
+  if (NT_SUCCESS(R) && List) {
+    PVOID Buffer = malloc(COPY_BUF_SIZE);
+    R = Buffer ? CopyStreamList(Source, Src, Stage, Buffer, List, Capacity, TRUE) : STATUS_NO_MEMORY;
+    free(Buffer);
+  }
   free(List);
   return R;
 }
@@ -1690,7 +1718,7 @@ static NTSTATUS StageDirectoryMetadata(HANDLE Source, PCWSTR Lower, PCWSTR Upper
   if (NT_SUCCESS(R)) {
     R = EaLength ? SetBackingEas(H, Eas, EaLength) : STATUS_SUCCESS;
     if (NT_SUCCESS(R) && List)
-      R = CopyStreamList(Source, Lower, Stage, Buffer, List, Capacity);
+      R = CopyStreamList(Source, Lower, Stage, Buffer, List, Capacity, FALSE);
     if (NT_SUCCESS(R) &&
         !SetFileInformationByHandle(H, FileBasicInfo, Basic, sizeof *Basic))
       R = W32Err(GetLastError());

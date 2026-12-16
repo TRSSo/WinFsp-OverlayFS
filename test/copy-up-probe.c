@@ -2375,6 +2375,31 @@ static int TestRestrictedUpper(PCWSTR Mount, PCWSTR Upper) {
       Set == STATUS_INVALID_DEVICE_REQUEST ? 0 : 216;
 }
 
+static int GetMountedDacl(PCWSTR Path) {
+  HANDLE H = CreateFileW(Path, READ_CONTROL, OVL_SHARE, NULL, OPEN_EXISTING,
+                          FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (H == INVALID_HANDLE_VALUE) {
+    fprintf(stderr, "Could not open test path for READ_CONTROL: %lu\n", GetLastError());
+    return 223;
+  }
+  SIZE_T Size = 0;
+  NTSTATUS R = ReadSecurity(H, NULL, &Size);
+  PSECURITY_DESCRIPTOR Sd = R == STATUS_BUFFER_OVERFLOW ? malloc(Size) : NULL;
+  if (Sd)
+    R = ReadSecurity(H, Sd, &Size);
+  CloseHandle(H);
+  PWSTR Sddl;
+  BOOL Ok = Sd && NT_SUCCESS(R) && ConvertSecurityDescriptorToStringSecurityDescriptorW(
+      Sd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &Sddl, NULL);
+  if (Ok) {
+    wprintf(L"%ls\n", Sddl);
+    LocalFree(Sddl);
+  } else
+    fprintf(stderr, "Could not read test DACL: 0x%08lX\n", (ULONG)R);
+  free(Sd);
+  return Ok ? 0 : 224;
+}
+
 static int SetMountedDacl(PCWSTR Path, PCWSTR Sddl, BOOL ReadOnly) {
   PSECURITY_DESCRIPTOR Sd;
   if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(Sddl, SDDL_REVISION_1, &Sd, NULL)) {
@@ -2399,6 +2424,8 @@ static int SetMountedDacl(PCWSTR Path, PCWSTR Sddl, BOOL ReadOnly) {
 }
 
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 3 && !wcscmp(argv[1], L"--get-dacl"))
+    return GetMountedDacl(argv[2]);
   if (argc == 4 && !wcscmp(argv[1], L"--set-dacl"))
     return SetMountedDacl(argv[2], argv[3], FALSE);
   if (argc == 4 && !wcscmp(argv[1], L"--set-dacl-readonly"))

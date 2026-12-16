@@ -70,6 +70,14 @@ try {
             $cases++
         }
     }
+    foreach ($option in @('-u', '-l', '-m', '-D')) {
+        Assert-OverlayUsage -ExpectedExitCode 2 -Arguments @($option, '', '-h')
+        Assert-OverlayUsage -ExpectedExitCode 2 -Arguments @($option, '--posix', '-h')
+        Assert-OverlayUsage -ExpectedExitCode 0 -Arguments @($option, '.\-data', '-h')
+        $cases += 3
+    }
+    Assert-OverlayUsage -ExpectedExitCode 0 -Arguments @('-D', '-', '-h')
+    $cases++
     Write-Host "PASS CLI help, argument validation, and compiled version: $Version ($cases cases)"
     $root = Join-Path ([IO.Path]::GetTempPath()) ("overlay root test " + [guid]::NewGuid())
     $directory = Join-Path $root 'directory'

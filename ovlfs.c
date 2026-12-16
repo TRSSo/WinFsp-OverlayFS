@@ -1257,10 +1257,13 @@ static NTSTATUS EnsureStageDirectory(PWSTR *PDir) {
   if (!Dir)
     return STATUS_NO_MEMORY;
 
-  if (!CreateDirectoryW(Dir, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) {
-    NTSTATUS R = W32Err(GetLastError());
-    free(Dir);
-    return R;
+  if (!CreateDirectoryW(Dir, NULL)) {
+    DWORD Error = GetLastError();
+    /* Backing filesystems can report either spelling of a name collision. */
+    if (Error != ERROR_ALREADY_EXISTS && Error != ERROR_FILE_EXISTS) {
+      free(Dir);
+      return W32Err(Error);
+    }
   }
   DWORD Attr = GetFileAttributesW(Dir);
   if (Attr == INVALID_FILE_ATTRIBUTES) {

@@ -46,7 +46,12 @@ function Test-RestrictedUpper {
                     $handle = [IO.File]::Open((Join-Path $mount $name), [IO.FileMode]::Open, [IO.FileAccess]::Write)
                     $handle.Dispose()
                     $opened = $true
-                } catch [IO.IOException] {} catch [UnauthorizedAccessException] {}
+                } catch {
+                    $errorCode = $_.Exception.GetBaseException().HResult -band 0xffff
+                    # Not supported, invalid function/name, or EAs not supported.
+                    if ($errorCode -notin @(1, 50, 123, 282)) { throw }
+                    Write-Host "Copy-up refused unsupported metadata / $name / error=$errorCode"
+                }
                 if ($opened -or [IO.File]::Exists((Join-Path $backing $name))) {
                     throw "Unrepresentable metadata did not block copy-up: $name"
                 }
@@ -65,7 +70,7 @@ function Test-RestrictedUpper {
             [IO.File]::AppendAllText((Join-Path $mount 'plain'), ' updated')
             Assert-Content $backing 'plain' 'plain updated'
             Assert-Content $lower 'plain' 'plain'
-            Write-Host 'PASS upper without ADS/EA: flags, requests, plain writes and lossless copy-up rejection'
+            Write-Host 'PASS upper without ADS/EA: flags, requests, plain writes, staging reuse and lossless copy-up rejection'
         } finally {
             Stop-Filesystem $overlay
         }

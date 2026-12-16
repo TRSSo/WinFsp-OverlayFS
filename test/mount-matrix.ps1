@@ -187,6 +187,21 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                     if ($LASTEXITCODE -ne 0) { throw "NTFS sparse named-stream copy-up regression: $LASTEXITCODE" }
                     Write-Host "PASS sparse named stream retains holes without changing the main stream / $Label / $phase"
                     if ($phase -eq 'write') {
+                        $null = [IO.Directory]::CreateDirectory((Join-Path $Lower 'sparse-copy-dir'))
+                        [IO.File]::WriteAllText((Join-Path $Lower 'sparse-copy-dir\child.txt'), 'sparse directory child')
+                        & $copyProbe '--sparse-copy-up' $mount $Lower $Upper 'dir-write'
+                        if ($LASTEXITCODE -ne 0) { throw "NTFS directory sparse stream copy-up failed: $LASTEXITCODE" }
+                        [IO.Directory]::Move((Join-Path $mount 'sparse-copy-dir'), (Join-Path $mount 'sparse-copy-dir-moved'))
+                    }
+                    & $copyProbe '--sparse-copy-up' $mount $Lower $Upper 'dir-remount'
+                    if ($LASTEXITCODE -ne 0) { throw "Renamed directory sparse stream mismatch: $LASTEXITCODE" }
+                    if ([IO.Directory]::Exists((Join-Path $mount 'sparse-copy-dir'))) {
+                        throw 'The renamed sparse directory exposed its old lower path'
+                    }
+                    Assert-Content $mount 'sparse-copy-dir-moved\child.txt' 'sparse directory child'
+                    Assert-Content $Lower 'sparse-copy-dir\child.txt' 'sparse directory child'
+                    Write-Host "PASS directory sparse stream retains holes after rename / $Label / $phase"
+                    if ($phase -eq 'write') {
                         & $copyProbe $Lower $Upper 'copy-sparse-failure-retry'
                         if ($LASTEXITCODE -ne 0) { throw "Sparse copy-up fallback/retry regression: $LASTEXITCODE" }
                         Write-Host 'PASS sparse range-query faults leave no staged file; unsupported query falls back; retry preserves holes'

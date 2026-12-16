@@ -2375,30 +2375,34 @@ static int TestRestrictedUpper(PCWSTR Mount, PCWSTR Upper) {
       Set == STATUS_INVALID_DEVICE_REQUEST ? 0 : 216;
 }
 
-static int SetMountedDacl(PCWSTR Path, PCWSTR Sddl) {
+static int SetMountedDacl(PCWSTR Path, PCWSTR Sddl, BOOL ReadOnly) {
   PSECURITY_DESCRIPTOR Sd;
   if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(Sddl, SDDL_REVISION_1, &Sd, NULL)) {
     fprintf(stderr, "Could not parse test DACL: %lu\n", GetLastError());
     return 220;
   }
-  HANDLE H = CreateFileW(Path, WRITE_DAC, OVL_SHARE, NULL, OPEN_EXISTING,
+  HANDLE H = CreateFileW(Path, ReadOnly ? READ_CONTROL : WRITE_DAC, OVL_SHARE, NULL, OPEN_EXISTING,
                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
   if (H == INVALID_HANDLE_VALUE) {
-    fprintf(stderr, "Could not open test path for WRITE_DAC: %lu\n", GetLastError());
+    fprintf(stderr, "Could not open test path for DACL probe: %lu\n", GetLastError());
     LocalFree(Sd);
     return 221;
   }
   BOOL Ok = SetKernelObjectSecurity(H, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, Sd);
-  if (!Ok)
-    fprintf(stderr, "Could not set test DACL: %lu\n", GetLastError());
+  DWORD Error = Ok ? ERROR_SUCCESS : GetLastError();
   CloseHandle(H);
   LocalFree(Sd);
-  return Ok ? 0 : 222;
+  if (ReadOnly ? Error == ERROR_ACCESS_DENIED : Ok)
+    return 0;
+  fprintf(stderr, "Unexpected DACL update result (read only=%d): %lu\n", ReadOnly, Error);
+  return 222;
 }
 
 int wmain(int argc, wchar_t **argv) {
   if (argc == 4 && !wcscmp(argv[1], L"--set-dacl"))
-    return SetMountedDacl(argv[2], argv[3]);
+    return SetMountedDacl(argv[2], argv[3], FALSE);
+  if (argc == 4 && !wcscmp(argv[1], L"--set-dacl-readonly"))
+    return SetMountedDacl(argv[2], argv[3], TRUE);
   if (argc == 3 && !wcscmp(argv[1], L"--clean-copy-stages")) {
     g_UpperRoot = NormalizeRootDir(argv[2]);
     if (!g_UpperRoot)

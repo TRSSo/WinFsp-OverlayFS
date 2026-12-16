@@ -428,7 +428,12 @@ function Test-MountedAclEdit([string] $Mount, [string] $Upper, [string] $Lower,
             if ([IO.File]::Exists($backing) -or [IO.Directory]::Exists($backing)) {
                 throw "$Label reading $name security caused copy-up"
             }
-            $entry = @{ Original = Get-CopySecuritySnapshot $source }
+            $access = [Security.AccessControl.AccessControlSections]::Access
+            $entry = @{
+                Original = Get-CopySecuritySnapshot $source
+                OriginalDacl = $acl.GetSecurityDescriptorSddlForm($access)
+            }
+            $before = ConvertTo-CopySecuritySnapshot $acl
             $guest = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-546')
             $rule = [Security.AccessControl.FileSystemAccessRule]::new($guest, 'WriteData', 'Deny')
             # Keep all existing rules but don't import the physical upper parent's ACL.
@@ -437,9 +442,17 @@ function Test-MountedAclEdit([string] $Mount, [string] $Upper, [string] $Lower,
             $entry.Updated = ConvertTo-CopySecuritySnapshot $acl
             $Snapshots[$name] = $entry
             # Set-Acl can also request SACL access; this probe changes only the DACL.
-            $sddl = $acl.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)
+            $sddl = $acl.GetSecurityDescriptorSddlForm($access)
+            & $Probe '--set-dacl-readonly' $mounted $sddl
+            if ($LASTEXITCODE -ne 0 -or [IO.File]::Exists($backing) -or [IO.Directory]::Exists($backing)) {
+                throw "$Label a denied ACL update changed the backing state of $name"
+            }
+            Assert-CopySecurity $before $mounted
             & $Probe '--set-dacl' $mounted $sddl
             if ($LASTEXITCODE -ne 0) { throw "$Label could not update mounted DACL on $name" }
+        } else {
+            & $Probe '--set-dacl-readonly' $mounted $Snapshots[$name].OriginalDacl
+            if ($LASTEXITCODE -ne 0) { throw "$Label read-only handle did not refuse ACL change on $name" }
         }
         $entry = $Snapshots[$name]
         Assert-CopySecurity $entry.Updated $backing -RequireProtected
@@ -453,7 +466,7 @@ function Test-MountedAclEdit([string] $Mount, [string] $Upper, [string] $Lower,
     if ([IO.File]::Exists((Join-Path $Upper 'acl-edit-dir\child.txt'))) {
         throw 'Changing directory ACL copied an unchanged child'
     }
-    Write-Host "PASS mounted ACL edits persist only in upper / $Label / $Phase"
+    Write-Host "PASS ACL edits respect handle rights and persist only in upper / $Label / $Phase"
 }
 
 function Test-CopyChildSecurity([string] $Mount, [string] $Upper, [string] $Lower,

@@ -52,7 +52,11 @@ function Test-MountedWriteMode($Mount, $Lower, $Upper, $CopyProbe, $Phase) {
         Assert-Content $mount "write-mode-dir-$writeMode-moved\child.txt" 'lower mode child'
         foreach ($preallocated in 0,1) {
             Assert-Content $mount "write-mode-overwrite-p$preallocated-w$writeMode" 'w'
-            Invoke-DirectoryStreamProbe $copyProbe check (Join-Path $mount 'write-mode-ads-base') "p$preallocated-w$writeMode" 'w'
+            $name = "p$preallocated-w$writeMode"
+            $base = Join-Path $mount 'write-mode-ads-base'
+            if ((Get-Content -LiteralPath $base -Stream $name -Raw) -cne 'w') {
+                throw "Write-through ADS readback mismatch: $name"
+            }
         }
     }
     Assert-Content $mount 'write-mode-ads-base' 'original main stream'

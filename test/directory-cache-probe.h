@@ -24,6 +24,12 @@ static int TestWarmDirectoryEa(PCWSTR Root, PCWSTR Backing, DWORD Timeout) {
     goto Done;
 
   Step = 3;
+  if (!Timeout) {
+    /* The direct MemFS control uses its default infinite cache timeout.
+       Keep the immediate warm observation, then release the cached node. */
+    CloseHandle(Parent);
+    Parent = INVALID_HANDLE_VALUE;
+  }
   memcpy(Latest, First, sizeof Latest);
   ULONGLONG Start = GetTickCount64();
   while (Latest[0] != Expected || Latest[1] != Expected) {

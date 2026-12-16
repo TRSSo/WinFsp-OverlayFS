@@ -715,7 +715,8 @@ function Test-WarmDirectoryEa($Mount, $Upper, $Probe, $Label, $Phase, $TimeoutMs
     $native = Join-Path $Upper "warm-ea-native-$Phase"
     $leaf = "warm-ea-mounted-$Phase"
     Write-Host "Native warm directory EA / $Label / $Phase"
-    & $Probe '--warm-directory-ea' $native $native $TimeoutMs
+    $nativeTimeout = if ($Label -like '*memfs*') { 0 } else { $TimeoutMs }
+    & $Probe '--warm-directory-ea' $native $native $nativeTimeout
     if ($LASTEXITCODE -ne 0) { throw "Native directory EA baseline failed: $LASTEXITCODE" }
     Write-Host "Mounted warm directory EA / $Label / $Phase"
     & $Probe '--warm-directory-ea' (Join-Path $Mount $leaf) (Join-Path $Upper $leaf) $TimeoutMs

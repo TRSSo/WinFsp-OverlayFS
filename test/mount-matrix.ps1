@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)] [string] $CopyProbePath,
     [switch] $Posix,
     [switch] $Benchmark,
+    [switch] $StandardUser,
     [string] $WinFspVersion = $env:WINFSP_VER,
     [string] $WinFspArchive = $env:WINFSP_TESTS_NAME,
     [string] $WinFspSha256 = $env:WINFSP_TESTS_SHA256,
@@ -20,6 +21,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'stage-recovery.ps1')
 . (Join-Path $PSScriptRoot 'link-security.ps1')
 . (Join-Path $PSScriptRoot 'mount-process.ps1')
+. (Join-Path $PSScriptRoot 'standard-user.ps1')
 if (!$WinFspVersion -or !$WinFspArchive -or !$WinFspSha256 -or
     !$DwarfsVersion -or !$DwarfsArchive -or !$DwarfsSha256) {
     throw 'The pinned WinFsp test and DwarFS release inputs are required'

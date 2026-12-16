@@ -43,6 +43,7 @@ try {
         OverlayPath = $output
         CopyProbePath = $probe
         Posix = $true
+        StandardUser = ($env:RUNNER_ENVIRONMENT -eq 'github-hosted')
         Benchmark = ($env:RUN_MOUNT_BENCHMARK -eq 'true')
     }
     & (Join-Path $repo 'test/mount-matrix.ps1') @matrix

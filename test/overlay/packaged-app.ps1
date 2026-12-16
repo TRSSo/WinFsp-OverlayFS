@@ -374,6 +374,9 @@ function Test-PackagedDwarfsApp($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $Owner, 
     [IO.File]::WriteAllText((Join-Path $assets 'optional.txt'), 'optional-v1')
     New-PackagedAppImage $appSeed $image $MkDwarfs $Owner $Group
     $hash = (Get-FileHash -LiteralPath $image).Hash
+    if ($StandardUser) {
+        Test-PackagedAppAsStandardUser $Root $appSeed $image $OverlayExe $Dwarfs $bin $winfspSuite $CiSummary
+    }
 
     $upgradeSeed = Join-Path $Root 'application-upgrade-seed'
     Copy-Item -LiteralPath $appSeed -Destination $upgradeSeed -Recurse

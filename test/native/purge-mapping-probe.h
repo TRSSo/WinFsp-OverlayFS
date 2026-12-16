@@ -79,7 +79,8 @@ Done:
 
 /* Copy-up while the read-only mapping is still live, rather than just
    warming a page and releasing the mapping before the write. */
-static int TestPurgeHeldMapping(PCWSTR Path, PCWSTR Lower, PCWSTR Backing, PCWSTR Label) {
+static int TestPurgeHeldMapping(PCWSTR Path, PCWSTR Lower, PCWSTR Backing, PCWSTR Label,
+                                BOOL RequireNewViews) {
   HANDLE File = CreateFileW(Path, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
   if (File == INVALID_HANDLE_VALUE)
     return 1;
@@ -110,6 +111,23 @@ static int TestPurgeHeldMapping(PCWSTR Path, PCWSTR Lower, PCWSTR Backing, PCWST
   Ok = Ok && CheckDwarfsLargeView(Path, 'W', &Released);
   printf("Held mapping control %ls: existing=%u new=%u after release=%u fault=%08lX\n",
          Label, Held, New, Released, Fault);
+  if (RequireNewViews)
+    return Ok && !Fault && Held == 'W' && New == 'W' && Released == 'W' ? 0 : 1;
   return Ok && (New == 'H' || New == 'W') && (Released == 'H' || Released == 'W') &&
          (Fault || Held == 'H' || Held == 'W') ? 0 : 1;
+}
+
+/* Use the mounted file's write-open to prime copy-up. No direct upper
+   preparation, no modification, and no mapping until the open is closed. */
+static int TestPrimeCopyUpBeforeMapping(PCWSTR Path, PCWSTR Lower, PCWSTR Backing, PCWSTR Label) {
+  if (GetFileAttributesW(Backing) != INVALID_FILE_ATTRIBUTES || !MissingPath(GetLastError()))
+    return 1;
+  HANDLE Prime = CreateFileW(Path, GENERIC_READ | GENERIC_WRITE, OVL_SHARE, NULL,
+                             OPEN_EXISTING, 0, NULL);
+  if (Prime == INVALID_HANDLE_VALUE)
+    return 2;
+  CloseHandle(Prime);
+  if (!CheckDwarfsLargeView(Backing, 'H', NULL) || !CheckDwarfsLargeView(Lower, 'H', NULL))
+    return 3;
+  return TestPurgeHeldMapping(Path, Lower, Backing, Label, TRUE) == 0 ? 0 : 4;
 }

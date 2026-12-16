@@ -21,7 +21,7 @@ static BOOL SawMoveMarker;
 static PCWSTR SourceOpenPath, DestinationOpenPath;
 static BOOL DenySourceOpen;
 static const DWORD ProbeAccess = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-static BOOL FailFindNext, ProbeDelete;
+static BOOL FailFindNext, ProbeDelete, DenyDirectoryIds;
 static PCWSTR UnreadableAttributes, LookupPath;
 static DWORD LookupError;
 static HANDLE FailedBasicInfoHandle;
@@ -162,6 +162,10 @@ static DWORD WINAPI TestGetFileAttributes(PCWSTR Path) {
 
 static BOOL WINAPI TestDirectoryInfoByHandle(HANDLE H, FILE_INFO_BY_HANDLE_CLASS Class,
                                                LPVOID Info, DWORD Length) {
+  if (DenyDirectoryIds && Class == FileIdBothDirectoryRestartInfo) {
+    SetLastError(ERROR_NOT_SUPPORTED);
+    return FALSE;
+  }
   if ((Class == FileFullDirectoryInfo || Class == FileIdBothDirectoryInfo) && FailFindNext && !ProbeDelete) {
     FailFindNext = FALSE;
     SetLastError(ERROR_READ_FAULT);
@@ -448,6 +452,16 @@ static int TestDirectoryReadFailure(BOOL Upper) {
             Upper, (ULONG)R, Bytes, Size);
     return 15;
   }
+  DenyDirectoryIds = TRUE;
+  Bytes = 0;
+  R = OvlReadDirectory(NULL, &Desc, NULL, Marker, After, sizeof After, &Bytes);
+  DenyDirectoryIds = FALSE;
+  FspFileSystemDeleteDirectoryBuffer(&Desc.DirBuffer);
+  if (!NT_SUCCESS(R) || Bytes != Size || ((FSP_FSCTL_DIR_INFO *)After)->FileInfo.IndexNumber) {
+    fprintf(stderr, "Directory fallback did not preserve the listing without IDs: status=0x%08lX bytes=%lu\n",
+            (ULONG)R, Bytes);
+    return 15;
+  }
   return 0;
 }
 
@@ -550,10 +564,13 @@ static int TestAllocationCleanup(BOOL ReadOnly, BOOL Nonempty) {
 
 static OVL_QUERY_DIRECTORY RealNamedQuery;
 static NTSTATUS NamedQueryFailure;
+static BOOLEAN ForceNamedLegacy;
 
 static NTSTATUS NTAPI TestNamedQuery(HANDLE File, HANDLE Event, PVOID Apc, PVOID Context,
     PIO_STATUS_BLOCK Io, PVOID Buffer, ULONG Size, FILE_INFORMATION_CLASS Class,
     BOOLEAN Single, PUNICODE_STRING Name, BOOLEAN Restart) {
+  if (ForceNamedLegacy)
+    return STATUS_NOT_SUPPORTED;
   if (NamedQueryFailure) {
     NTSTATUS Result = NamedQueryFailure;
     NamedQueryFailure = 0;
@@ -578,11 +595,16 @@ static int TestNamedLookup(void) {
                           ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
   RealNamedQuery = g_QueryDirectory;
   g_QueryDirectory = TestNamedQuery;
+  NamedQueryFailure = STATUS_NOT_SUPPORTED;
+  R = OvlGetDirInfoByName(NULL, &Parent, L"shared.txt", Info);
+  if (!NT_SUCCESS(R) || Info->FileInfo.FileSize != 10 || Info->FileInfo.IndexNumber)
+    return 22;
   for (BOOL Legacy = FALSE; Legacy <= TRUE; ++Legacy) {
+    ForceNamedLegacy = Legacy;
     LookupPath = Legacy ? Upper : NULL;
     for (SIZE_T I = 0; I < ARRAYSIZE(Errors); ++I) {
       LookupError = Errors[I];
-      NamedQueryFailure = Legacy ? STATUS_NOT_SUPPORTED : W32Err(LookupError);
+      NamedQueryFailure = Legacy ? 0 : W32Err(LookupError);
       R = OvlGetDirInfoByName(NULL, &Parent, L"shared.txt", Info);
       if (MissingPath(LookupError) ? (!NT_SUCCESS(R) || Info->FileInfo.FileSize != 5)
                                    : (R != W32Err(LookupError))) {
@@ -593,6 +615,7 @@ static int TestNamedLookup(void) {
     }
   }
   LookupPath = NULL;
+  ForceNamedLegacy = FALSE;
   g_QueryDirectory = RealNamedQuery;
   free(Upper);
   R = OvlGetDirInfoByName(NULL, &Parent, L"absent.txt", Info);

@@ -1,5 +1,9 @@
 #include <windows.h>
 
 __declspec(dllexport) DWORD FixtureDllToken(void) {
-    return 0x64776172; /* "dwar" */
+#ifdef FIXTURE_UPDATED_DLL
+    return 0x64776173;
+#else
+    return 0x64776172;
+#endif
 }

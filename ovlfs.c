@@ -4551,10 +4551,17 @@ static NTSTATUS EnumLegacyLayer(PCWSTR DirPath, BOOLEAN IsUpper, PBOOLEAN HasMar
   return R;
 }
 
-static VOID GetFileInfoFromFullDir(const FILE_FULL_DIR_INFO *Entry, FSP_FSCTL_FILE_INFO *Info) {
+/* The two full-directory classes share the prefix through EaSize. IDs
+   remain the backing volume's IDs, just like GetFileInfoFromHandle. */
+C_ASSERT(FIELD_OFFSET(FILE_FULL_DIR_INFO, EaSize) == FIELD_OFFSET(FILE_ID_BOTH_DIR_INFO, EaSize));
+
+static VOID GetFileInfoFromFullDir(const FILE_FULL_DIR_INFO *Entry, BOOLEAN WithId,
+                                  FSP_FSCTL_FILE_INFO *Info) {
   memset(Info, 0, sizeof *Info);
   Info->FileAttributes = Entry->FileAttributes;
-  /* FileFullDirectoryInformation uses EaSize for a reparse tag. */
+  if (WithId)
+    Info->IndexNumber = ((const FILE_ID_BOTH_DIR_INFO *)Entry)->FileId.QuadPart;
+  /* Full-directory information uses EaSize for a reparse tag. */
   if (Info->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
     Info->ReparseTag = VisibleLinkTag(Entry->EaSize);
   else if (Entry->EaSize > sizeof(ULONG))
@@ -4583,19 +4590,28 @@ static NTSTATUS EnumBulkLayer(PCWSTR DirPath, BOOLEAN IsUpper, PBOOLEAN HasMarke
     return STATUS_NO_MEMORY;
   }
   NTSTATUS R = STATUS_SUCCESS;
-  FILE_INFO_BY_HANDLE_CLASS Class = FileFullDirectoryRestartInfo;
+  BOOLEAN WithId = TRUE, Restart = TRUE;
   while (NT_SUCCESS(R)) {
+    FILE_INFO_BY_HANDLE_CLASS Class = WithId
+        ? (Restart ? FileIdBothDirectoryRestartInfo : FileIdBothDirectoryInfo)
+        : (Restart ? FileFullDirectoryRestartInfo : FileFullDirectoryInfo);
     if (!GetFileInformationByHandleEx(H, Class, Buffer, Capacity)) {
       DWORD Error = GetLastError();
-      if (Class == FileFullDirectoryRestartInfo &&
-          (Error == ERROR_INVALID_PARAMETER || Error == ERROR_INVALID_FUNCTION || Error == ERROR_NOT_SUPPORTED))
+      if (Restart && (Error == ERROR_INVALID_PARAMETER ||
+                      Error == ERROR_INVALID_FUNCTION || Error == ERROR_NOT_SUPPORTED)) {
+        if (WithId) {
+          WithId = FALSE;
+          continue;
+        }
         *Unsupported = TRUE;
-      else if (Error != ERROR_NO_MORE_FILES && Error != ERROR_FILE_NOT_FOUND)
+      } else if (Error != ERROR_NO_MORE_FILES && Error != ERROR_FILE_NOT_FOUND) {
         R = W32Err(Error);
+      }
       break;
     }
-    Class = FileFullDirectoryInfo;
-    const DWORD Header = FIELD_OFFSET(FILE_FULL_DIR_INFO, FileName);
+    Restart = FALSE;
+    const DWORD Header = WithId ? FIELD_OFFSET(FILE_ID_BOTH_DIR_INFO, FileName)
+                                : FIELD_OFFSET(FILE_FULL_DIR_INFO, FileName);
     for (DWORD Offset = 0;;) {
       DWORD Remaining = Capacity - Offset;
       if (Remaining < Header) {
@@ -4613,10 +4629,10 @@ static NTSTATUS EnumBulkLayer(PCWSTR DirPath, BOOLEAN IsUpper, PBOOLEAN HasMarke
         break;
       }
       WCHAR Name[MAX_PATH];
-      memcpy(Name, Entry->FileName, NameBytes);
+      memcpy(Name, Buffer + Offset + Header, NameBytes);
       Name[NameBytes / sizeof(WCHAR)] = 0;
       FSP_FSCTL_FILE_INFO Info;
-      GetFileInfoFromFullDir(Entry, &Info);
+      GetFileInfoFromFullDir(Entry, WithId, &Info);
       R = FillLayerEntry(DirPath, Name, &Info, IsUpper, HasMarkers, Set, PDirBuf, PResult);
       if (!NT_SUCCESS(R) || !Entry->NextEntryOffset)
         break;
@@ -4712,6 +4728,11 @@ static NTSTATUS OvlReadDirectory(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   return STATUS_SUCCESS;
 }
 
+static BOOLEAN FullDirClassUnsupported(NTSTATUS Status) {
+  return Status == STATUS_NOT_SUPPORTED || Status == STATUS_INVALID_INFO_CLASS ||
+         Status == STATUS_INVALID_DEVICE_REQUEST || Status == STATUS_INVALID_PARAMETER;
+}
+
 static NTSTATUS QueryExactLayer(PCWSTR Root, PCWSTR ParentName, PCWSTR FileName,
                                 FSP_FSCTL_DIR_INFO *DirInfo) {
   PWSTR Parent = StrCat2(Root, ParentName);
@@ -4734,15 +4755,24 @@ static NTSTATUS QueryExactLayer(PCWSTR Root, PCWSTR ParentName, PCWSTR FileName,
     }
     UNICODE_STRING Exact = {(USHORT)Bytes, (USHORT)(Bytes + sizeof(WCHAR)), (PWSTR)FileName};
     FILE_FULL_DIR_INFO *Entry;
-    UINT64 Buffer[(FIELD_OFFSET(FILE_FULL_DIR_INFO, FileName) + MAX_PATH * sizeof(WCHAR) + 7) / 8];
+    UINT64 Buffer[(FIELD_OFFSET(FILE_ID_BOTH_DIR_INFO, FileName) + MAX_PATH * sizeof(WCHAR) + 7) / 8];
     Entry = (PVOID)Buffer;
     IO_STATUS_BLOCK Io = {0};
+    BOOLEAN WithId = TRUE;
     R = g_QueryDirectory(H, NULL, NULL, NULL, &Io, Buffer, sizeof Buffer,
-                          (FILE_INFORMATION_CLASS)2 /* FileFullDirectoryInformation */,
+                          (FILE_INFORMATION_CLASS)37 /* FileIdBothDirectoryInformation */,
                           TRUE, &Exact, TRUE);
+    if (FullDirClassUnsupported(R)) {
+      WithId = FALSE;
+      Io.Information = 0;
+      R = g_QueryDirectory(H, NULL, NULL, NULL, &Io, Buffer, sizeof Buffer,
+                            (FILE_INFORMATION_CLASS)2 /* FileFullDirectoryInformation */,
+                            TRUE, &Exact, TRUE);
+    }
     CloseHandle(H);
     if (NT_SUCCESS(R)) {
-      DWORD Header = FIELD_OFFSET(FILE_FULL_DIR_INFO, FileName);
+      DWORD Header = WithId ? FIELD_OFFSET(FILE_ID_BOTH_DIR_INFO, FileName)
+                            : FIELD_OFFSET(FILE_FULL_DIR_INFO, FileName);
       if (Io.Information < Header || !Entry->FileNameLength ||
           Entry->FileNameLength % sizeof(WCHAR) ||
           Entry->FileNameLength >= sizeof Name ||
@@ -4751,13 +4781,12 @@ static NTSTATUS QueryExactLayer(PCWSTR Root, PCWSTR ParentName, PCWSTR FileName,
         return STATUS_IO_DEVICE_ERROR;
       }
       Bytes = Entry->FileNameLength;
-      memcpy(Name, Entry->FileName, Bytes);
+      memcpy(Name, (PBYTE)Buffer + Header, Bytes);
       Name[Bytes / sizeof(WCHAR)] = 0;
-      GetFileInfoFromFullDir(Entry, &Info);
+      GetFileInfoFromFullDir(Entry, WithId, &Info);
     }
   }
-  if (R == STATUS_NOT_SUPPORTED || R == STATUS_INVALID_INFO_CLASS ||
-      R == STATUS_INVALID_DEVICE_REQUEST || R == STATUS_INVALID_PARAMETER) {
+  if (FullDirClassUnsupported(R)) {
     PWSTR Child = StrCat3(Parent, L"\\", FileName);
     if (!Child) {
       free(Parent);

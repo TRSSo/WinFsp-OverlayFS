@@ -21,7 +21,7 @@ static BOOL SawMoveMarker;
 static PCWSTR SourceOpenPath, DestinationOpenPath;
 static BOOL DenySourceOpen;
 static const DWORD ProbeAccess = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-static BOOL FailFindNext, ProbeDelete;
+static BOOL FailFindNext, ProbeDelete, DenyDirectoryIds;
 static PCWSTR UnreadableAttributes, LookupPath;
 static DWORD LookupError;
 static HANDLE FailedBasicInfoHandle;
@@ -162,7 +162,11 @@ static DWORD WINAPI TestGetFileAttributes(PCWSTR Path) {
 
 static BOOL WINAPI TestDirectoryInfoByHandle(HANDLE H, FILE_INFO_BY_HANDLE_CLASS Class,
                                                LPVOID Info, DWORD Length) {
-  if (Class == FileFullDirectoryInfo && FailFindNext && !ProbeDelete) {
+  if (DenyDirectoryIds && Class == FileIdBothDirectoryRestartInfo) {
+    SetLastError(ERROR_NOT_SUPPORTED);
+    return FALSE;
+  }
+  if ((Class == FileFullDirectoryInfo || Class == FileIdBothDirectoryInfo) && FailFindNext && !ProbeDelete) {
     FailFindNext = FALSE;
     SetLastError(ERROR_READ_FAULT);
     return FALSE;
@@ -420,6 +424,26 @@ static int TestRenameHandle(void) {
   return 0;
 }
 
+/* Retry must reproduce the full ordered list, not identical padding or
+   transient backing metadata across two independent directory reads. */
+static BOOL SameDirectoryNames(const BYTE *Before, const BYTE *After, ULONG Bytes, BOOL WithoutIds) {
+  const ULONG Header = FIELD_OFFSET(FSP_FSCTL_DIR_INFO, FileNameBuf);
+  for (ULONG Offset = 0; Offset + sizeof(UINT16) <= Bytes;) {
+    const FSP_FSCTL_DIR_INFO *A = (PVOID)(Before + Offset);
+    const FSP_FSCTL_DIR_INFO *B = (PVOID)(After + Offset);
+    if (A->Size != B->Size)
+      return FALSE;
+    if (!A->Size)
+      return Offset + sizeof(UINT16) == Bytes;
+    if (A->Size < Header || A->Size > Bytes - Offset ||
+        (WithoutIds && B->FileInfo.IndexNumber) ||
+        memcmp(A->FileNameBuf, B->FileNameBuf, A->Size - Header))
+      return FALSE;
+    Offset += FSP_FSCTL_DEFAULT_ALIGN_UP(A->Size);
+  }
+  return FALSE;
+}
+
 static int TestDirectoryReadFailure(BOOL Upper) {
   OVL_DESC Desc = {0};
   Desc.UpperExists = Upper;
@@ -443,9 +467,19 @@ static int TestDirectoryReadFailure(BOOL Upper) {
 
   R = OvlReadDirectory(NULL, &Desc, NULL, Marker, After, sizeof After, &Bytes);
   FspFileSystemDeleteDirectoryBuffer(&Desc.DirBuffer);
-  if (!NT_SUCCESS(R) || Bytes != Size || memcmp(Before, After, Size)) {
+  if (!NT_SUCCESS(R) || Bytes != Size || !SameDirectoryNames(Before, After, Bytes, FALSE)) {
     fprintf(stderr, "Directory retry reused a partial snapshot: upper=%d status=0x%08lX bytes=%lu expected=%lu\n",
             Upper, (ULONG)R, Bytes, Size);
+    return 15;
+  }
+  DenyDirectoryIds = TRUE;
+  Bytes = 0;
+  R = OvlReadDirectory(NULL, &Desc, NULL, Marker, After, sizeof After, &Bytes);
+  DenyDirectoryIds = FALSE;
+  FspFileSystemDeleteDirectoryBuffer(&Desc.DirBuffer);
+  if (!NT_SUCCESS(R) || Bytes != Size || !SameDirectoryNames(Before, After, Bytes, TRUE)) {
+    fprintf(stderr, "Directory fallback did not preserve the listing without IDs: status=0x%08lX bytes=%lu\n",
+            (ULONG)R, Bytes);
     return 15;
   }
   return 0;
@@ -550,10 +584,13 @@ static int TestAllocationCleanup(BOOL ReadOnly, BOOL Nonempty) {
 
 static OVL_QUERY_DIRECTORY RealNamedQuery;
 static NTSTATUS NamedQueryFailure;
+static BOOLEAN ForceNamedLegacy;
 
 static NTSTATUS NTAPI TestNamedQuery(HANDLE File, HANDLE Event, PVOID Apc, PVOID Context,
     PIO_STATUS_BLOCK Io, PVOID Buffer, ULONG Size, FILE_INFORMATION_CLASS Class,
     BOOLEAN Single, PUNICODE_STRING Name, BOOLEAN Restart) {
+  if (ForceNamedLegacy)
+    return STATUS_NOT_SUPPORTED;
   if (NamedQueryFailure) {
     NTSTATUS Result = NamedQueryFailure;
     NamedQueryFailure = 0;
@@ -578,11 +615,16 @@ static int TestNamedLookup(void) {
                           ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
   RealNamedQuery = g_QueryDirectory;
   g_QueryDirectory = TestNamedQuery;
+  NamedQueryFailure = STATUS_NOT_SUPPORTED;
+  R = OvlGetDirInfoByName(NULL, &Parent, L"shared.txt", Info);
+  if (!NT_SUCCESS(R) || Info->FileInfo.FileSize != 10 || Info->FileInfo.IndexNumber)
+    return 22;
   for (BOOL Legacy = FALSE; Legacy <= TRUE; ++Legacy) {
+    ForceNamedLegacy = Legacy;
     LookupPath = Legacy ? Upper : NULL;
     for (SIZE_T I = 0; I < ARRAYSIZE(Errors); ++I) {
       LookupError = Errors[I];
-      NamedQueryFailure = Legacy ? STATUS_NOT_SUPPORTED : W32Err(LookupError);
+      NamedQueryFailure = Legacy ? 0 : W32Err(LookupError);
       R = OvlGetDirInfoByName(NULL, &Parent, L"shared.txt", Info);
       if (MissingPath(LookupError) ? (!NT_SUCCESS(R) || Info->FileInfo.FileSize != 5)
                                    : (R != W32Err(LookupError))) {
@@ -593,6 +635,7 @@ static int TestNamedLookup(void) {
     }
   }
   LookupPath = NULL;
+  ForceNamedLegacy = FALSE;
   g_QueryDirectory = RealNamedQuery;
   free(Upper);
   R = OvlGetDirInfoByName(NULL, &Parent, L"absent.txt", Info);
@@ -2991,7 +3034,100 @@ static int TestLowerDirectoryEaSizes(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
   return Good ? 0 : 239;
 }
 
+static BOOL QueryDirectoryId(PCWSTR Root, PCWSTR Name, BOOL Exact, ULONGLONG *Id) {
+  HANDLE H = CreateFileW(Root, FILE_LIST_DIRECTORY | SYNCHRONIZE, OVL_SHARE, NULL, OPEN_EXISTING,
+                         FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (H == INVALID_HANDLE_VALUE)
+    return FALSE;
+  UINT64 Buffer[1024];
+  SIZE_T Bytes = wcslen(Name) * sizeof(WCHAR);
+  UNICODE_STRING Filter = {(USHORT)Bytes, (USHORT)(Bytes + sizeof(WCHAR)), (PWSTR)Name};
+  IO_STATUS_BLOCK Io = {0};
+  BOOL Found = FALSE;
+  FILE_INFO_BY_HANDLE_CLASS Class = FileIdBothDirectoryRestartInfo;
+  for (;;) {
+    if (Exact) {
+      NTSTATUS R = g_QueryDirectory(H, NULL, NULL, NULL, &Io, Buffer, sizeof Buffer,
+                                   (FILE_INFORMATION_CLASS)37, TRUE, &Filter, TRUE);
+      if (!NT_SUCCESS(R) || Io.Information < FIELD_OFFSET(FILE_ID_BOTH_DIR_INFO, FileName) + Bytes)
+        break;
+    } else if (!GetFileInformationByHandleEx(H, Class, Buffer, sizeof Buffer)) {
+      break;
+    }
+    Class = FileIdBothDirectoryInfo;
+    const FILE_ID_BOTH_DIR_INFO *Entry = (PVOID)Buffer;
+    for (;;) {
+      if (Entry->FileNameLength == Bytes &&
+          CompareStringOrdinal(Entry->FileName, (int)(Bytes / sizeof(WCHAR)),
+                               Name, (int)(Bytes / sizeof(WCHAR)), TRUE) == CSTR_EQUAL) {
+        *Id = Entry->FileId.QuadPart;
+        Found = TRUE;
+        break;
+      }
+      if (Exact || !Entry->NextEntryOffset)
+        break;
+      Entry = (PVOID)((PBYTE)Entry + Entry->NextEntryOffset);
+    }
+    if (Exact || Found)
+      break;
+  }
+  CloseHandle(H);
+  return Found;
+}
+
+static BOOL QueryFileId(PCWSTR Root, PCWSTR Name, ULONGLONG *Id) {
+  PWSTR Path = StrCat3(Root, L"\\", Name);
+  if (!Path)
+    return FALSE;
+  HANDLE H = CreateFileW(Path, FILE_READ_ATTRIBUTES, OVL_SHARE, NULL, OPEN_EXISTING,
+                         FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  free(Path);
+  if (H == INVALID_HANDLE_VALUE)
+    return FALSE;
+  BY_HANDLE_FILE_INFORMATION Info;
+  BOOL Result = GetFileInformationByHandle(H, &Info);
+  if (Result)
+    *Id = ((ULONGLONG)Info.nFileIndexHigh << 32) | Info.nFileIndexLow;
+  CloseHandle(H);
+  return Result;
+}
+
+static int TestDirectoryFileIds(PCWSTR Mount, PCWSTR Lower, PCWSTR Upper) {
+  const PCWSTR Names[] = {L"ea-new-file", L"ea-new-directory", L"ea-directory-view", L"CaseNeedle.TxT"};
+  PWSTR LowerDir = StrCat2(Lower, L"\\ea-directory-view");
+  PWSTR MountedDir = StrCat2(Mount, L"\\ea-directory-view");
+  if (!LowerDir || !MountedDir) {
+    free(MountedDir);
+    free(LowerDir);
+    return 241;
+  }
+  BOOL Good = TRUE;
+  /* ea-directory-view itself was copied up while installing the earlier fixture. */
+  for (SIZE_T I = 0; I < ARRAYSIZE(Names); ++I) {
+    PCWSTR Backing = I == 3 ? LowerDir : Upper, Merged = I == 3 ? MountedDir : Mount;
+    PCWSTR Name = Names[I];
+    ULONGLONG NativeBulk = 0, NativeExact = 0, NativeHandle = 0;
+    ULONGLONG Bulk = 0, Exact = 0, Handle = 0;
+    BOOL Found = QueryDirectoryId(Backing, Name, FALSE, &NativeBulk) &&
+        QueryDirectoryId(Backing, Name, TRUE, &NativeExact) &&
+        QueryFileId(Backing, Name, &NativeHandle) &&
+        QueryDirectoryId(Merged, Name, FALSE, &Bulk) &&
+        QueryDirectoryId(Merged, Name, TRUE, &Exact) &&
+        QueryFileId(Merged, Name, &Handle);
+    printf("File ID %ls (bulk/exact/handle): native=%llx/%llx/%llx mounted=%llx/%llx/%llx\n",
+           Name, NativeBulk, NativeExact, NativeHandle, Bulk, Exact, Handle);
+    Good = Good && Found && NativeHandle && NativeBulk == NativeHandle &&
+        NativeExact == NativeHandle && Bulk == NativeHandle && Exact == NativeHandle &&
+        Handle == NativeHandle;
+  }
+  free(MountedDir);
+  free(LowerDir);
+  return Good ? 0 : 241;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 5 && !wcscmp(argv[1], L"--directory-file-ids"))
+    return LoadEaFunctions() && g_QueryDirectory ? TestDirectoryFileIds(argv[2], argv[3], argv[4]) : 150;
   if (argc == 4 && !wcscmp(argv[1], L"--directory-name-casing"))
     return LoadEaFunctions() && g_QueryDirectory ? TestDirectoryNameCasing(argv[2], argv[3]) : 150;
   if (argc == 6 && !wcscmp(argv[1], L"--lower-directory-ea-sizes"))

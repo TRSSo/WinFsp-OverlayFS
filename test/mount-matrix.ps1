@@ -173,6 +173,9 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                     (Join-Path $Lower 'ea-directory-view')
                 if ($LASTEXITCODE -ne 0) { throw "Unexpected casing in directory name queries: $LASTEXITCODE" }
                 Write-Host "PASS directory name casing against native backing / $Label / $phase"
+                & $copyProbe '--directory-file-ids' $mount $Lower $Upper
+                if ($LASTEXITCODE -ne 0) { throw "Directory file IDs differ from native handle IDs: $LASTEXITCODE" }
+                Write-Host "PASS native directory and handle file IDs / $Label / $phase"
                 if ($Label -in @('ntfs-ntfs', 'dwarfs-ntfs')) {
                     & $copyProbe '--sparse-allocation' $mount $Upper $phase
                     if ($LASTEXITCODE -ne 0) { throw "NTFS sparse file directory metadata mismatch: $LASTEXITCODE" }

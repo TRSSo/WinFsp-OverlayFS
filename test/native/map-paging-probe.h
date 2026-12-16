@@ -200,10 +200,13 @@ static BOOL ReadWritableProbePair(PCWSTR Path, BYTE Pair[2], BYTE Distant) {
   BYTE B, C;
   BOOL Ok = MapByteIo(H, MapOffsets[0], Pair, FALSE) &&
             MapByteIo(H, MapOffsets[0] + 1, Pair + 1, FALSE) &&
-            MapByteIo(H, MapOffsets[1], &B, FALSE) && B == Distant &&
-            MapByteIo(H, MapOffsets[2], &C, FALSE) && C == Distant;
+            MapByteIo(H, MapOffsets[1], &B, FALSE) && MapByteIo(H, MapOffsets[2], &C, FALSE);
+  DWORD Error = Ok ? ERROR_SUCCESS : GetLastError();
+  if (Ok && (B != Distant || C != Distant))
+    Error = ERROR_INVALID_DATA;
   CloseHandle(H);
-  return Ok;
+  SetLastError(Error);
+  return Error == ERROR_SUCCESS;
 }
 
 static int CheckWritableProbeAfterRemount(PCWSTR Path, PCWSTR Hex) {
@@ -275,13 +278,17 @@ Done:
   if (Writer != INVALID_HANDLE_VALUE) CloseHandle(Writer);
   if (Step)
     return Step;
-  if (!ReadWritableProbePair(Backing, Upper, 'P') || !ReadWritableProbePair(Path, Mounted, 'P') ||
-      (Lower && (!ReadWritableProbePair(Lower, Original, 'L') || Original[0] != 'L' || Original[1] != 0)))
+  BOOL BackingOk = ReadWritableProbePair(Backing, Upper, 'P');
+  BOOL MountedOk = ReadWritableProbePair(Path, Mounted, 'P');
+  DWORD MountedError = MountedOk ? ERROR_SUCCESS : GetLastError();
+  BOOL LowerOk = !Lower || (ReadWritableProbePair(Lower, Original, 'L') && Original[0] == 'L' && Original[1] == 0);
+  printf("Writable map %ls: mapped-before=%02X flush-view=%lu flush-file=%lu backing=%02X%02X mounted=%02X%02X mounted-error=%lu backing-ok=%d lower-ok=%d\n",
+         Label, Before, FlushViewError, FlushFileError, Upper[0], Upper[1], Mounted[0], Mounted[1],
+         MountedError, BackingOk, LowerOk);
+  if (!BackingOk || !LowerOk)
     return 5;
-  printf("Writable map %ls: mapped-before=%02X flush-view=%lu flush-file=%lu backing=%02X%02X mounted=%02X%02X\n",
-         Label, Before, FlushViewError, FlushFileError, Upper[0], Upper[1], Mounted[0], Mounted[1]);
   if (Strict || Prime)
-    return !(Before == 'P' && !FlushViewError && !FlushFileError &&
+    return !(Before == 'P' && !FlushViewError && !FlushFileError && MountedOk &&
              Upper[0] == 'P' && Upper[1] == 'M' && Mounted[0] == 'P' && Mounted[1] == 'M');
   return !((Upper[0] == 'P' && (Upper[1] == 0 || Upper[1] == 'M')) ||
            (Upper[0] == 'L' && Upper[1] == 'M'));

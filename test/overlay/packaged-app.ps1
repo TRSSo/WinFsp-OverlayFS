@@ -95,7 +95,8 @@ function Invoke-PackagedSqlite([string] $Mount, [string[]] $DbArguments) {
     if ($LASTEXITCODE -ne 0) { throw "SQLite fixture failed: $Mount $DbArguments ($LASTEXITCODE)" }
 }
 
-function Test-PackagedSqliteChild([string] $Mount, [string] $Label, [switch] $Crash) {
+function Test-PackagedSqliteChild([string] $Mount, [string] $Label, [switch] $Crash,
+                                  [Diagnostics.Process] $InterruptOverlay) {
     $eventKey = 'Local\OverlaySqlite-' + [guid]::NewGuid()
     $readyName = "$eventKey-ready"
     $releaseName = "$eventKey-release"
@@ -113,6 +114,17 @@ function Test-PackagedSqliteChild([string] $Mount, [string] $Label, [switch] $Cr
         if (!$ready.WaitOne(10000)) { throw "SQLite child never reached its lock barrier / $Label" }
 
         if ($Crash) {
+            if ($InterruptOverlay) {
+                # Stop only this test mount first, while the application still owns
+                # both its committed WAL and its open, uncommitted transaction.
+                if ($child.HasExited -or $InterruptOverlay.HasExited) {
+                    throw "Crash barrier did not leave both processes running / $Label"
+                }
+                $InterruptOverlay.Kill()
+                if (!$InterruptOverlay.WaitForExit(10000) -or $child.HasExited) {
+                    throw "Could not interrupt OverlayFS before the app exited / $Label"
+                }
+            }
             $child.Kill()
             if (!$child.WaitForExit(10000)) { throw "Could not stop the SQLite crash fixture / $Label" }
             return
@@ -161,6 +173,39 @@ function Invoke-PackagedApp([string] $Mount, [string] $expected, [string] $repla
 
 }
 
+function Test-PackagedSqliteMountInterruption($Root, $Lower, $Upper, $OverlayExe, $Backend) {
+    $label = "dwarfs-$Backend-overlay-crash"
+    $mount = Join-Path $Root "$label-view"
+    $lowerExe = 'packaged-app\ovl-fixture-sqlite.exe'
+    $ready = [IO.Path]::Combine($mount, $lowerExe)
+    $wal = Join-Path $Upper 'packaged-app\saved.sqlite3-wal'
+    $overlayArgs = @('-l', $Lower, '-u', $Upper, '-m', $mount)
+    $overlay = Start-Filesystem $OverlayExe $overlayArgs
+    try {
+        Wait-Path $ready $overlay
+        Invoke-PackagedSqlite $mount @('wal')
+        Test-PackagedSqliteChild $mount $label
+        Test-PackagedSqliteChild $mount $label -Crash -InterruptOverlay $overlay
+    } finally {
+        Stop-Filesystem $overlay
+    }
+    Wait-Path $ready $null -Unmounted
+    if (!(Test-Path -LiteralPath $wal -PathType Leaf) -or (Get-Item -LiteralPath $wal).Length -eq 0) {
+        throw "Interrupted mount did not retain a nonempty WAL / $label"
+    }
+
+    $overlay = Start-Filesystem $OverlayExe $overlayArgs
+    try {
+        Wait-Path $ready $overlay
+        Invoke-PackagedSqlite $mount @('recover')
+        Invoke-PackagedSqlite $Lower @('read', 'factory')
+        Write-Host "PASS SQLite WAL recovers after OverlayFS is terminated before the application / $Backend"
+    } finally {
+        Stop-Filesystem $overlay
+    }
+    Wait-Path $ready $null -Unmounted
+}
+
 function Test-PackagedDwarfsApp($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $Owner, $Group) {
     $appSeed = [IO.Directory]::CreateDirectory((Join-Path $Root 'application-seed')).FullName
     New-PackagedAppFixture $appSeed (Join-Path $Root 'app-fixture-build')
@@ -205,6 +250,8 @@ function Test-PackagedDwarfsApp($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $Owner, 
             param($Upper)
             & $oneCase $Upper 'memfs-restarted' 'fresh'
         }
+        $interruptedNtfs = [IO.Directory]::CreateDirectory((Join-Path $Root 'application-interruption-ntfs')).FullName
+        Test-PackagedSqliteMountInterruption $Root $lower $interruptedNtfs $OverlayExe 'ntfs'
         Assert-Content (Join-Path $lower 'packaged-app') 'settings.ini' 'factory'
     } finally {
         Stop-Filesystem $dwarfsChild

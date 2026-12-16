@@ -12,6 +12,10 @@ function New-PackagedAppFixture([string] $Seed, [string] $BuildDir) {
         if ($LASTEXITCODE -ne 0) { throw 'Could not build application fixture DLL' }
         & cl.exe /nologo /O2 /W3 /MT (Join-Path $native 'app-fixture.c') $lib /link "/OUT:$exe"
         if ($LASTEXITCODE -ne 0) { throw 'Could not build application fixture EXE' }
+        $nextDll = Join-Path $assets.FullName 'updated-sidecar.dll'
+        $nextLib = Join-Path $BuildDir 'updated-sidecar.lib'
+        & cl.exe /nologo /O2 /W3 /MT /LD /DFIXTURE_UPDATED_DLL (Join-Path $native 'app-fixture-dll.c') /link "/OUT:$nextDll" "/IMPLIB:$nextLib"
+        if ($LASTEXITCODE -ne 0) { throw 'Could not build updated fixture DLL' }
         $sqlite = Join-Path $folder 'ovl-fixture-sqlite.exe'
         & cl.exe /nologo /O2 /W3 /MT (Join-Path $native 'app-fixture-sqlite.c') winsqlite3.lib /link "/OUT:$sqlite"
         if ($LASTEXITCODE -ne 0) { throw 'Could not build SQLite application fixture' }
@@ -387,6 +391,7 @@ function Test-PackagedDwarfsApp($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $Owner, 
     Test-PackagedSqliteRollbackRecovery $appSeed $appSeed 'direct NTFS'
     Test-PackagedConfigInterruption $appSeed $appSeed 'direct NTFS'
     Test-PackagedConfigRetry $appSeed $appSeed 'direct NTFS'
+    Test-PackagedSidecarUpdate $appSeed '' $appSeed 'direct NTFS'
     $lower = Join-Path $Root 'application-lower'
     $leaf = 'packaged-app\ovl-fixture.exe'
     $lowerReady = Join-Path $lower $leaf
@@ -405,6 +410,7 @@ function Test-PackagedDwarfsApp($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $Owner, 
             Wait-Path $ready $overlay
             if ($Phase -eq 'upgrade') {
                 Test-PackagedAppUpgrade $mountRoot $backingLower $Backend
+                Test-PackagedSidecarUpdate $mountRoot $backingLower $Backing $Backend
             } else {
                 Test-PackagedAppFixture $mountRoot $lower $Backing "dwarfs-$Backend" $Phase
                 if ($Phase -eq 'remount') {

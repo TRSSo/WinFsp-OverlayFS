@@ -82,6 +82,23 @@ static BOOL TestInterruptedSave(PCWSTR Directory, const char *Mode, const char *
            ReadExpected(Config, "saved-after-restart") && ConfigPathMissing(Temp);
 }
 
+static BOOL HoldFixtureDll(const char *Key) {
+    char ReadyName[128], ReleaseName[128];
+    if (sprintf_s(ReadyName, sizeof ReadyName, "%s-ready", Key) < 0 ||
+        sprintf_s(ReleaseName, sizeof ReleaseName, "%s-release", Key) < 0)
+        return FALSE;
+    HANDLE Ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, ReadyName);
+    HANDLE Release = OpenEventA(SYNCHRONIZE, FALSE, ReleaseName);
+    BOOL Ok = Ready && Release && SetEvent(Ready) &&
+              WaitForSingleObject(Release, 30000) == WAIT_OBJECT_0 &&
+              FixtureDllToken() == 0x64776172;
+    if (Release)
+        CloseHandle(Release);
+    if (Ready)
+        CloseHandle(Ready);
+    return Ok;
+}
+
 int main(int argc, char **argv) {
     WCHAR Directory[MAX_PATH], DllPath[MAX_PATH], Loaded[MAX_PATH];
     WCHAR Resource[MAX_PATH], Config[MAX_PATH], Atomic[MAX_PATH], Temp[MAX_PATH];
@@ -106,11 +123,16 @@ int main(int argc, char **argv) {
     /* Import through the real PE loader, and prove where it found the DLL. */
     HMODULE Dll = GetModuleHandleW(L"ovl-fixture-sidecar.dll");
     Length = Dll ? GetModuleFileNameW(Dll, Loaded, ARRAYSIZE(Loaded)) : 0;
+    BOOL Updated = argc == 3 && !strcmp(argv[2], "check-updated-dll");
     if (!Length || Length >= ARRAYSIZE(Loaded) || _wcsicmp(Loaded, DllPath) ||
-        FixtureDllToken() != 0x64776172)
+        FixtureDllToken() != (Updated ? 0x64776173 : 0x64776172))
         return 4;
     if (!ReadExpected(Resource, "dwarfs asset"))
         return 5;
+    if (Updated)
+        return 0;
+    if (argc == 4 && !strcmp(argv[2], "hold-dll"))
+        return HoldFixtureDll(argv[3]) ? 0 : 14;
     if (argc == 4) {
         if (TestInterruptedSave(Directory, argv[2], argv[3]))
             return 0;

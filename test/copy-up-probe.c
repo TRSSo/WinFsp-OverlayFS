@@ -160,6 +160,16 @@ static DWORD WINAPI TestGetFileAttributes(PCWSTR Path) {
   return GetFileAttributesW(Path);
 }
 
+static BOOL WINAPI TestDirectoryInfoByHandle(HANDLE H, FILE_INFO_BY_HANDLE_CLASS Class,
+                                               LPVOID Info, DWORD Length) {
+  if (Class == FileFullDirectoryInfo && FailFindNext && !ProbeDelete) {
+    FailFindNext = FALSE;
+    SetLastError(ERROR_READ_FAULT);
+    return FALSE;
+  }
+  return GetFileInformationByHandleEx(H, Class, Info, Length);
+}
+
 static BOOL WINAPI TestFindNextFile(HANDLE Find, LPWIN32_FIND_DATAW Data) {
   if (FailFindNext) {
     FailFindNext = FALSE;
@@ -258,6 +268,7 @@ static BOOL WINAPI TestSetKernelSecurity(HANDLE Handle, SECURITY_INFORMATION Inf
 #define SetFileInformationByHandle TestSetFileInfo
 #define SetKernelObjectSecurity TestSetKernelSecurity
 #define GetFileInformationByHandle TestGetFileInformation
+#define GetFileInformationByHandleEx TestDirectoryInfoByHandle
 #define calloc TestCalloc
 #define DeleteFileW TestDeleteFile
 #define RemoveDirectoryW TestRemoveDirectory
@@ -271,6 +282,7 @@ static BOOL WINAPI TestSetKernelSecurity(HANDLE Handle, SECURITY_INFORMATION Inf
 #undef RemoveDirectoryW
 #undef DeleteFileW
 #undef calloc
+#undef GetFileInformationByHandleEx
 #undef GetFileInformationByHandle
 #undef SetKernelObjectSecurity
 #undef SetFileInformationByHandle
@@ -2667,7 +2679,45 @@ done:
   return Result;
 }
 
+static BOOL DirectoryChangeTime(PCWSTR Path, PCWSTR Name, PLONGLONG Time) {
+  HANDLE H = CreateFileW(Path, FILE_LIST_DIRECTORY, OVL_SHARE, NULL, OPEN_EXISTING,
+                          FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (H == INVALID_HANDLE_VALUE)
+    return FALSE;
+  BYTE Buffer[8192];
+  SIZE_T NameBytes = wcslen(Name) * sizeof(WCHAR);
+  BOOL Found = FALSE;
+  FILE_INFO_BY_HANDLE_CLASS Class = FileFullDirectoryRestartInfo;
+  while (!Found && GetFileInformationByHandleEx(H, Class, Buffer, sizeof Buffer)) {
+    Class = FileFullDirectoryInfo;
+    FILE_FULL_DIR_INFO *Entry = (PVOID)Buffer;
+    for (;;) {
+      if (Entry->FileNameLength == NameBytes && !memcmp(Entry->FileName, Name, NameBytes)) {
+        *Time = Entry->ChangeTime.QuadPart;
+        Found = TRUE;
+        break;
+      }
+      if (!Entry->NextEntryOffset)
+        break;
+      Entry = (PVOID)((PBYTE)Entry + Entry->NextEntryOffset);
+    }
+  }
+  CloseHandle(H);
+  return Found;
+}
+
+static int TestEnumeratedChangeTime(PCWSTR Mounted, PCWSTR Upper) {
+  static const WCHAR Name[] = L"change-time-upper-only.txt";
+  LONGLONG Native = 0, Overlay = 0;
+  BOOL Found = DirectoryChangeTime(Upper, Name, &Native) &&
+      DirectoryChangeTime(Mounted, Name, &Overlay);
+  printf("Directory ChangeTime native=%lld mounted=%lld\n", Native, Overlay);
+  return Found && Native == TEST_FINAL_CHANGE && Overlay == Native ? 0 : 236;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 4 && !wcscmp(argv[1], L"--enum-change-time"))
+    return TestEnumeratedChangeTime(argv[2], argv[3]);
   if (argc == 5 && !wcscmp(argv[1], L"--test-change-time"))
     return TestChangeTime(argv[2], argv[3], argv[4], FALSE);
   if (argc == 4 && !wcscmp(argv[1], L"--check-change-time"))

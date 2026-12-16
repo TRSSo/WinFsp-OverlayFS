@@ -24,7 +24,8 @@ if (!$WinFspVersion -or !$WinFspArchive -or !$WinFspSha256 -or
 }
 $overlayExe = (Resolve-Path -LiteralPath $OverlayPath).Path
 $copyProbe = (Resolve-Path -LiteralPath $CopyProbePath).Path
-$root = Join-Path $env:RUNNER_TEMP ("overlay matrix " + [guid]::NewGuid())
+$tempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
+$root = Join-Path $tempRoot ("overlay matrix " + [guid]::NewGuid())
 $sdk = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'WinFsp'
 $bin = Join-Path $sdk 'bin'
 $seed = Join-Path $root 'seed'
@@ -180,43 +181,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 & $copyProbe '--directory-copy-up-ids' $mount $Lower $Upper $phase
                 if ($LASTEXITCODE -ne 0) { throw "File identity after copy-up differs: $LASTEXITCODE" }
                 Write-Host "PASS file IDs after copy-up / $Label / $phase"
-                if ($Label -eq 'ntfs-ntfs') {
-                    & $copyProbe '--sparse-copy-up' $mount $Lower $Upper $phase
-                    if ($LASTEXITCODE -ne 0) { throw "NTFS sparse copy-up regression: $LASTEXITCODE" }
-                    Write-Host "PASS sparse copy-up retains holes / $Label / $phase"
-                    & $copyProbe '--sparse-copy-up' $mount $Lower $Upper "ads-$phase"
-                    if ($LASTEXITCODE -ne 0) { throw "NTFS sparse named-stream copy-up regression: $LASTEXITCODE" }
-                    Write-Host "PASS sparse named stream retains holes without changing the main stream / $Label / $phase"
-                    if ($phase -eq 'write') {
-                        $null = [IO.Directory]::CreateDirectory((Join-Path $Lower 'sparse-copy-dir'))
-                        [IO.File]::WriteAllText((Join-Path $Lower 'sparse-copy-dir\child.txt'), 'sparse directory child')
-                        & $copyProbe '--sparse-copy-up' $mount $Lower $Upper 'dir-write'
-                        if ($LASTEXITCODE -ne 0) { throw "NTFS directory sparse stream copy-up failed: $LASTEXITCODE" }
-                        [IO.Directory]::Move((Join-Path $mount 'sparse-copy-dir'), (Join-Path $mount 'sparse-copy-dir-moved'))
-                    }
-                    & $copyProbe '--sparse-copy-up' $mount $Lower $Upper 'dir-remount'
-                    if ($LASTEXITCODE -ne 0) { throw "Renamed directory sparse stream mismatch: $LASTEXITCODE" }
-                    if ([IO.Directory]::Exists((Join-Path $mount 'sparse-copy-dir'))) {
-                        throw 'The renamed sparse directory exposed its old lower path'
-                    }
-                    Assert-Content $mount 'sparse-copy-dir-moved\child.txt' 'sparse directory child'
-                    Assert-Content $Lower 'sparse-copy-dir\child.txt' 'sparse directory child'
-                    Write-Host "PASS directory sparse stream retains holes after rename / $Label / $phase"
-                    if ($phase -eq 'write') {
-                        & $copyProbe $Lower $Upper 'copy-sparse-failure-retry'
-                        if ($LASTEXITCODE -ne 0) { throw "Sparse copy-up fallback/retry regression: $LASTEXITCODE" }
-                        Write-Host 'PASS sparse range-query faults leave no staged file; unsupported query falls back; retry preserves holes'
-                    } else {
-                        & $copyProbe '--sparse-resize' $mount $Lower $Upper
-                        if ($LASTEXITCODE -ne 0) { throw "NTFS sparse resize regression: $LASTEXITCODE" }
-                        Write-Host 'PASS sparse main and named streams do not restore data after shrink and regrow'
-                    }
-                }
-                if ($Label -in @('ntfs-ntfs', 'dwarfs-ntfs')) {
-                    & $copyProbe '--sparse-allocation' $mount $Upper $phase
-                    if ($LASTEXITCODE -ne 0) { throw "NTFS sparse file directory metadata mismatch: $LASTEXITCODE" }
-                    Write-Host "PASS native NTFS sparse file directory metadata / $Label / $phase"
-                }
+                Test-MountedSparseCopy $mount $Lower $Upper $copyProbe $Label $phase
             }
             if ($phase -eq 'write') {
 
@@ -461,15 +426,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-MountedDirectoryCache $mount $Upper $copyProbe $Label $phase $cacheTimeoutMs
                 Test-WarmDirectoryEa $mount $Upper $copyProbe $Label $phase $cacheTimeoutMs
                 Test-MountedStreamCache $mount $Upper $copyProbe $Label $phase $cacheTimeoutMs
-                $streamIdentityMode = if ($Label -like '*memfs*') { 'stable' } else { 'rename' }
-                $nativeStreamDir = Join-Path $Upper "stream-id-native-$phase"
-                $mountedStreamLeaf = "stream-id-mounted-$phase"
-                & $copyProbe '--stream-handle-identity' $nativeStreamDir $nativeStreamDir $streamIdentityMode
-                if ($LASTEXITCODE -ne 0) { throw "Native ADS handle identity control failed: $LASTEXITCODE" }
-                & $copyProbe '--stream-handle-identity' (Join-Path $mount $mountedStreamLeaf) `
-                    (Join-Path $Upper $mountedStreamLeaf) $streamIdentityMode
-                if ($LASTEXITCODE -ne 0) { throw "Mounted ADS handle identity regression: $LASTEXITCODE" }
-                Write-Host "PASS ADS handle data and inventory stay on the opened file / $Label / $phase / $streamIdentityMode"
+                Test-MountedStreamIdentity $mount $Upper $copyProbe $Label $phase
                 Test-MountedDirectoryStreams $mount $Lower $Upper $copyProbe $Label $phase
                 if ($Label -eq 'ntfs-ntfs') {
                     Assert-NativeEa 'check' (Join-Path $Lower 'directory-ads')
@@ -494,28 +451,8 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-TypeReplacement $mount $Upper $Lower $phase
                 Test-MergedDirectoryMove $mount $Upper $Lower $phase
                 Test-RenamePublication $mount $Upper $Lower $copyProbe $phase
-                if ($phase -eq 'write') {
-                    & $copyProbe $Lower $Upper 'write-through-rebind'
-                    if ($LASTEXITCODE -ne 0) { throw "Write-through rename rebind failed: $LASTEXITCODE" }
-                }
-                foreach ($writeMode in 0,1) {
-                    Assert-Content $mount "write-mode-file-$writeMode-moved" 'lower mode file'
-                    Assert-Content $mount "write-mode-dir-$writeMode-moved\child.txt" 'lower mode child'
-                }
-                if ($phase -eq 'write') {
-                    $lateSrc = Join-Path $Upper 'rename-late-source'
-                    $null = [IO.Directory]::CreateDirectory($lateSrc)
-                    [IO.File]::WriteAllText((Join-Path $lateSrc 'from-upper.txt'), 'upper source')
-                    & $copyProbe $Lower $Upper 'rename-late-lower-directory'
-                    if ($LASTEXITCODE -ne 0) { throw "Rename did not reject a late lower target or retry with its whiteout: $LASTEXITCODE" }
-                }
-                $lateNames = @(Get-ChildItem -LiteralPath (Join-Path $mount 'rename-late-target') -Force -Name)
-                if ($lateNames.Count -ne 1 -or $lateNames[0] -cne 'from-upper.txt') {
-                    throw "Directory rename exposed a lower child: $($lateNames -join ', ')"
-                }
-                Assert-Content $mount 'rename-late-target\from-upper.txt' 'upper source'
-                Assert-Content $Lower 'rename-late-target\from-lower.txt' 'lower destination'
-                Write-Host "PASS late lower directory collision rejected and opaque target preserved / $Label / $phase"
+                Test-MountedWriteMode $mount $Lower $Upper $copyProbe $phase
+                Test-LateLowerDirectoryRename $mount $Lower $Upper $copyProbe $Label $phase
                 if ([IO.File]::Exists((Join-Path $mount 'rename-uncertain.txt')) -or
                     [IO.Directory]::Exists((Join-Path $mount 'rename-uncertain-dir'))) {
                     throw 'Renaming the upper entry revealed the lower source'
@@ -783,25 +720,8 @@ try {
     try { Invoke-LayerCase $ntfsLower $ntfsUpper 'ntfs-ntfs' -NtfsFixtures }
     catch { $failures.Add("NTFS / NTFS: $($_.Exception.GetBaseException().Message)") }
 
-    $compressedUpper = Join-Path $root 'ntfs-compressed-upper'
-    $compressedMount = Join-Path $root 'ntfs-compressed-overlay'
-    $null = [IO.Directory]::CreateDirectory($compressedUpper)
-    & $copyProbe '--compressed-upper-setup' $compressedUpper
-    if ($LASTEXITCODE -ne 0) { throw "NTFS compressed inheritance fixture failed: $LASTEXITCODE" }
-    $compressedOverlay = Start-Filesystem $overlayExe @('-l', $ntfsLower, '-u', $compressedUpper, '-m', $compressedMount)
-    try {
-        Wait-Path (Join-Path $compressedMount 'sparse-copy-ranges.bin') $compressedOverlay
-        foreach ($probePhase in @('compressed-write', 'compressed-ads-write')) {
-            & $copyProbe '--sparse-copy-up' $compressedMount $ntfsLower $compressedUpper $probePhase
-            if ($LASTEXITCODE -ne 0) { throw "Compressed NTFS upper sparse copy-up failed ($probePhase): $LASTEXITCODE" }
-        }
-        Write-Host 'PASS compressed NTFS upper preserves sparse main and named streams'
-    } catch {
-        $failures.Add("NTFS compressed upper: $($_.Exception.GetBaseException().Message)")
-    } finally {
-        Stop-Filesystem $compressedOverlay
-    }
-    Wait-Path (Join-Path $compressedMount 'sparse-copy-ranges.bin') $null -Unmounted
+    try { Test-CompressedSparseUpper $root $overlayExe $ntfsLower $copyProbe }
+    catch { $failures.Add("NTFS compressed upper: $($_.Exception.GetBaseException().Message)") }
 
     # The Windows mkdwarfs default owner can map to no usable Windows SID.
     # Preserve this restrictive case separately; never loosen the runtime ACL.
@@ -886,21 +806,7 @@ public static class MatrixWinFsp {
                         if ($LASTEXITCODE -ne 0) { throw "Could not preserve NTFS streams on MemFS upper: $LASTEXITCODE" }
                         Assert-BackingStreams $Upper
                         Write-Host 'PASS NTFS named streams copied into MemFS backing upper'
-                        $sparseMount = Join-Path $root 'ntfs-memfs-sparse'
-                        $sparseOverlay = Start-Filesystem $overlayExe @('-l', $ntfsLower, '-u', $Upper, '-m', $sparseMount)
-                        try {
-                            Wait-Path (Join-Path $sparseMount 'sparse-copy-ranges.bin') $sparseOverlay
-                            foreach ($probePhase in @('dense-write', 'dense-ads-write', 'dense-dir-write')) {
-                                & $copyProbe '--sparse-copy-up' $sparseMount $ntfsLower $Upper $probePhase
-                                if ($LASTEXITCODE -ne 0) { throw "NTFS to MemFS sparse copy-up fallback failed ($probePhase): $LASTEXITCODE" }
-                            }
-                            Assert-Content $sparseMount 'sparse-copy-dir\child.txt' 'sparse directory child'
-                            Assert-Content $ntfsLower 'sparse-copy-dir\child.txt' 'sparse directory child'
-                            Write-Host 'PASS NTFS sparse main and named streams fall back to dense copy-up on MemFS'
-                        } finally {
-                            Stop-Filesystem $sparseOverlay
-                        }
-                        Wait-Path (Join-Path $sparseMount 'sparse-copy-ranges.bin') $null -Unmounted
+                        Test-MemfsSparseFallback $root $overlayExe $ntfsLower $Upper $copyProbe
                         & $copyProbe $ntfsLower $Upper 'copy-ea-failure-retry'
                         if ($LASTEXITCODE -ne 0) { throw "MemFS EA failure/retry check failed: $LASTEXITCODE" }
                         Write-Host 'PASS File and directory EA errors leave no upper entry; retry preserves EA on MemFS'

@@ -90,3 +90,6 @@ ovlfs.exe -u C:\upper -l C:\dwarfs-lower -m O:
 [Windows 工作流](.github/workflows/build.yml) 在 PR、推送到 `main`、推送标签或手动触发时运行。普通分支的推送由其 PR 触发检查，不再重复跑同一套测试；没有 PR 的分支可在 Actions 中手动选择运行。
 
 工作流校验 WinFsp 和 DwarFS 下载文件、编译 OverlayFS，然后在目录挂载及 `O:` 上跑 NTFS→NTFS、DwarFS→NTFS 和 DwarFS→MemFS 矩阵。各组运行适用的 WinFsp 官方用例和项目回归测试；已知警告、仅盘符用例和排除项记录在测试脚本中。标签的构建与发布流程保持不变。
+
+本地在 MSVC Developer PowerShell 中可用 `./scripts/build.ps1 -OutputPath .\ovlfs.exe` 编译；指定 `-ProbePath` 可同时生成测试探针。CI 用 `scripts/windows-ci.ps1` 统一安装、编译并运行矩阵。测试按目录合并、复制、元数据与写穿透、数据流、链接、改名和稀疏文件归类在 `test/overlay/`；POSIX 和官方 WinFsp 套件仍各自独立。
+C 测试源码集中在 `test/native/`，由 `copy-up-probe.c` 统一分发，仍只编译一个测试程序。基准测试的 C 源码放在 `test/benchmark/native/`。

@@ -23,7 +23,10 @@
 #include <winioctl.h>
 #include <winfsp/winfsp.h>
 
-#define OVL_NAME "OverlayFS v0.0.0"
+#ifndef OVL_BUILD_VERSION
+#define OVL_BUILD_VERSION "v0.0.0"
+#endif
+#define OVL_NAME "OverlayFS " OVL_BUILD_VERSION
 #define OVL_DISK_DEVICE_NAME L"WinFsp.Disk"
 
 #define OVL_MAX_COMPONENT 255

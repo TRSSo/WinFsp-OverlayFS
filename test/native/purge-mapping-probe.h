@@ -94,7 +94,7 @@ static int TestPurgeHeldMapping(PCWSTR Path, PCWSTR Lower, PCWSTR Backing, PCWST
   BOOL Ok = Ready && WriteLargeMappedControl(Path) &&
             CheckDwarfsLargeView(Path, 'W', &New) &&
             CheckDwarfsLargeView(Backing, 'W', NULL) &&
-            CheckDwarfsLargeView(Lower, 'H', NULL);
+            (!Lower || CheckDwarfsLargeView(Lower, 'H', NULL));
   if (Ok) {
     __try {
       Held = View[Index];

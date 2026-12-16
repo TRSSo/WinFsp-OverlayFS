@@ -90,6 +90,11 @@ function Test-CompressedSparseUpper($Root, $OverlayExe, $NtfsLower, $CopyProbe) 
 
 function Test-PurgeMappedUnlink($Root, $Lower, $OverlayExe, $CopyProbe) {
     $nativeDir = [IO.Directory]::CreateDirectory((Join-Path $Root 'mapped-unlink-native')).FullName
+    $nativeHeld = Join-Path $nativeDir 'held-native.bin'
+    & $CopyProbe '--dwarfs-large-seed' $nativeHeld
+    if ($LASTEXITCODE -ne 0) { throw 'Could not seed the native held-mapping control' }
+    & $CopyProbe '--held-mapping-single-file' $nativeHeld $nativeHeld 'native-ntfs'
+    if ($LASTEXITCODE -ne 0) { throw 'Native NTFS held-mapping control failed' }
     foreach ($mapping in @('clean', 'dirty')) {
         & $CopyProbe '--mapped-unlink-control' (Join-Path $nativeDir "$mapping.bin") 'native' $mapping
         if ($LASTEXITCODE -ne 0) { throw "Native mapped unlink control failed / $mapping" }
@@ -100,6 +105,9 @@ function Test-PurgeMappedUnlink($Root, $Lower, $OverlayExe, $CopyProbe) {
     if ($LASTEXITCODE -ne 0) { throw 'Could not seed the held mapping control' }
     foreach ($label in @('default', 'purge')) {
         $upper = [IO.Directory]::CreateDirectory((Join-Path $Root "mapped-unlink-$label-upper")).FullName
+        $alreadyUpper = Join-Path $upper 'held-already-upper.bin'
+        & $CopyProbe '--dwarfs-large-seed' $alreadyUpper
+        if ($LASTEXITCODE -ne 0) { throw "Could not seed an already-upper file / $label" }
         $mount = Join-Path $Root "mapped-unlink-$label-view"
         $exe = if ($label -eq 'purge') { $CopyProbe } else { $OverlayExe }
         $mountArgs = @('-l', $Lower, '-u', $upper, '-m', $mount, '--posix')
@@ -114,6 +122,8 @@ function Test-PurgeMappedUnlink($Root, $Lower, $OverlayExe, $CopyProbe) {
             }
             & $CopyProbe '--held-mapping-control' (Join-Path $mount $heldLeaf) $heldLower (Join-Path $upper $heldLeaf) $label
             if ($LASTEXITCODE -ne 0) { throw "Copy-up with held mapping failed / $label" }
+            & $CopyProbe '--held-mapping-single-file' (Join-Path $mount 'held-already-upper.bin') $alreadyUpper "$label-already-upper"
+            if ($LASTEXITCODE -ne 0) { throw "Already-upper held mapping control failed / $label" }
         } finally {
             Stop-Filesystem $child
         }

@@ -445,6 +445,8 @@ int wmain(int argc, wchar_t **argv) {
     return CheckDwarfsLargeView(argv[2], 'H', NULL) ? 0 : 1;
   if (argc == 6 && !wcscmp(argv[1], L"--held-mapping-control"))
     return TestPurgeHeldMapping(argv[2], argv[3], argv[4], argv[5]);
+  if (argc == 5 && !wcscmp(argv[1], L"--held-mapping-single-file"))
+    return TestPurgeHeldMapping(argv[2], NULL, argv[3], argv[4]);
   if (argc == 5 && !wcscmp(argv[1], L"--mapped-unlink-control"))
     return TestPurgeMappedUnlink(argv[2], argv[3], !wcscmp(argv[4], L"dirty"));
   if (argc == 3 && !wcscmp(argv[1], L"--native-large-map-control"))

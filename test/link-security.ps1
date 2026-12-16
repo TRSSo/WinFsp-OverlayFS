@@ -64,6 +64,8 @@ function New-LowerLinkSecurityFixture([string] $Root, [string] $Probe) {
 
     $null = [IO.File]::CreateSymbolicLink((Join-Path $Root 'acl-lower-link-file'), 'acl-lower-target.txt')
     $null = [IO.Directory]::CreateSymbolicLink((Join-Path $Root 'acl-lower-link-dir'), 'acl-lower-target-dir')
+    $null = [IO.File]::CreateSymbolicLink((Join-Path $Root 'acl-lower-retry-file'), 'acl-lower-target.txt')
+    $null = [IO.Directory]::CreateSymbolicLink((Join-Path $Root 'acl-lower-retry-dir'), 'acl-lower-target-dir')
     if ($Probe) {
         foreach ($kind in @('file', 'dir')) {
             $link = Join-Path $Root "acl-lower-link-$kind"
@@ -183,4 +185,30 @@ function Test-MovedLinkMetadata([string] $Mount, [string] $Upper, [string] $Lowe
         Invoke-LinkStreamProbe $Probe (Join-Path $Lower (Get-MovedLinkTarget $name)) 'check' 'target stream'
     }
     Write-Host "PASS moved lower links retain their own DACL, EAs and ADS / $Label / $Phase"
+}
+
+function Test-LowerLinkDaclRetry([string] $Mount, [string] $Upper, [string] $Lower,
+                                 [string] $Probe, [string] $Label) {
+    foreach ($kind in @('file', 'dir')) {
+        $name = "acl-lower-retry-$kind"
+        $link = Join-Path $Mount $name
+        $source = Join-Path $Lower $name
+        $sourceDacl = Get-LinkDacl $Probe $source
+        $acl = [Security.AccessControl.DirectorySecurity]::new()
+        $access = [Security.AccessControl.AccessControlSections]::Access
+        $acl.SetSecurityDescriptorSddlForm((Get-LinkDacl $Probe $link), $access)
+        $acl.SetAccessRuleProtection($true, $true)
+        $guests = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-546')
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($guests, 'WriteData', 'Deny'))
+        $expected = (ConvertTo-CopySecuritySnapshot $acl).Rules
+        & $Probe $Lower $Upper 'lower-link-dacl-retry' $kind ($acl.GetSecurityDescriptorSddlForm($access))
+        if ($LASTEXITCODE -ne 0 -or
+            (Get-LinkDacl $Probe $source) -ne $sourceDacl -or
+            (Get-LinkAccessRules $Probe $link) -ne $expected) {
+            throw "$Label lower $kind link DACL rollback/retry failed: $LASTEXITCODE"
+        }
+    }
+    Assert-Content $Mount 'acl-lower-retry-file' 'lower file target'
+    Assert-Content $Mount 'acl-lower-retry-dir\value.txt' 'lower directory target'
+    Write-Host "PASS lower link DACL rollback handles write failure and publication collision / $Label"
 }

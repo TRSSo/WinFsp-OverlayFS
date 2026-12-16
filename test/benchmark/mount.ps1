@@ -44,7 +44,7 @@ function Get-Sample([string] $Workload, [string] $MountPath, [int] $Round = 0) {
     $exe = if ($Workload -eq 'startup') { Join-Path $MountPath 'open-read.exe' } else { $probe }
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $arguments = @($Workload)
-    if ($Workload -eq 'copy-up') { $arguments += [string]$Round }
+    if ($Workload -in @('copy-up', 'copy-boundary')) { $arguments += [string]$Round }
     $process = Start-BenchProcess $exe $arguments $MountPath -Capture:($Workload -ne 'startup')
     try {
         if (!$process.WaitForExit(45000)) { throw "Benchmark timed out: $Workload on $MountPath" }
@@ -112,6 +112,26 @@ for ($round = 0; $round -le 5; $round++) {
         [IO.File]::WriteAllBytes((Join-Path $dir ('f{0:D4}.txt' -f $i)), $bytes)
     }
 }
+# Include empty and boundary-sized dense files without relying on filesystem
+# compression or sparsity; target the current 1 MiB internal copy buffer.
+$boundarySizes = @(0, (1MB - 1), 1MB, (1MB + 1))
+$boundaryBytes = [byte[]]::new(1MB + 1)
+[Random]::new(31).NextBytes($boundaryBytes)
+# Make the final original byte visibly different from the probe's 0xA5 write.
+for ($group = 1; $group -lt $boundarySizes.Count; $group++) {
+    $boundaryBytes[$boundarySizes[$group] - 1] = 0x5A
+}
+for ($round = 0; $round -le 5; $round++) {
+    $dir = Join-Path $fixture ('copy-boundary\r{0:D2}' -f $round)
+    $null = [IO.Directory]::CreateDirectory($dir)
+    for ($group = 0; $group -lt $boundarySizes.Count; $group++) {
+        for ($i = 0; $i -lt 4; $i++) {
+            $file = [IO.File]::Create((Join-Path $dir ('s{0}-{1}.bin' -f $group, $i)))
+            try { $file.Write($boundaryBytes, 0, $boundarySizes[$group]) }
+            finally { $file.Dispose() }
+        }
+    }
+}
 # Deterministic, nonzero fixture. Repeat the same payload layout on every arm.
 $block = [byte[]]::new(1MB)
 $random = [Random]::new(42)
@@ -169,11 +189,12 @@ try {
         missing    = @{ Rounds = 5;  Units = 512;  Unit = 'lookups' }
         enumerate  = @{ Rounds = 5;  Units = 2048; Unit = 'entries' }
         sequential = @{ Rounds = 5;  Units = 16;   Unit = 'MiB' }
-        'copy-up'  = @{ Rounds = 5;  Units = 64;   Unit = 'files' }
+        'copy-up'       = @{ Rounds = 5; Units = 64; Unit = 'files' }
+        'copy-boundary' = @{ Rounds = 5; Units = 16; Unit = 'files' }
     }
     Write-Host "BENCH baseline=$baselineRef current=$env:GITHUB_SHA startup_reads=32 read_cache=warm copy_up=fresh-paths-no-flush"
     foreach ($workload in $workloads.Keys) {
-        $order = if ($workload -eq 'copy-up') { @('baseline', 'current') } else { @($mounts.Keys) }
+        $order = if ($workload -in @('copy-up', 'copy-boundary')) { @('baseline', 'current') } else { @($mounts.Keys) }
         $spec = $workloads[$workload]
         foreach ($arm in $order) { $null = Get-Sample $workload $mounts[$arm] }
         $rounds = $spec.Rounds
@@ -205,6 +226,34 @@ try {
             }
         }
     }
+    # Check the entire payload, not only the expected EOF, after timing.
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try {
+        for ($group = 0; $group -lt $boundarySizes.Count; $group++) {
+            $size = $boundarySizes[$group]
+            $original = [Convert]::ToHexString($sha256.ComputeHash($boundaryBytes, 0, $size))
+            $offset = [Math]::Max(0, $size - 1)
+            $saved = $boundaryBytes[$offset]
+            $boundaryBytes[$offset] = 0xA5
+            $updated = [Convert]::ToHexString($sha256.ComputeHash($boundaryBytes, 0, [Math]::Max(1, $size)))
+            $boundaryBytes[$offset] = $saved
+            for ($round = 0; $round -le 5; $round++) {
+                for ($i = 0; $i -lt 4; $i++) {
+                    $relative = 'copy-boundary\r{0:D2}\s{1}-{2}.bin' -f $round, $group, $i
+                    foreach ($arm in @('direct', 'baseline', 'current')) {
+                        $root = if ($arm -eq 'direct') { $mounts.direct } else { Join-Path $WorkDir "$arm-upper" }
+                        $expected = if ($arm -eq 'direct') { $original } else { $updated }
+                        if ((Get-FileHash -LiteralPath (Join-Path $root $relative)).Hash -cne $expected) {
+                            throw "Copy boundary hash mismatch: $arm $relative"
+                        }
+                    }
+                }
+            }
+        }
+    } finally {
+        $sha256.Dispose()
+    }
+    Write-Host 'PASS copy-up boundary sizes / full payload and lower hashes'
     $samples | Export-Csv -LiteralPath $ResultPath -NoTypeInformation
 
     # A separate binary records Win32 call timings. Do not mix its
@@ -228,6 +277,7 @@ try {
         missing = @('current', 'missing')
         'copy-up-baseline' = @('baseline', 'copy-up')
         'copy-up-current' = @('current', 'copy-up')
+        'copy-boundary-current' = @('current', 'copy-boundary')
     }
     foreach ($label in $profiles.Keys) {
         $arm, $workload = $profiles[$label]
@@ -253,6 +303,7 @@ try {
             $profile = Import-Csv -LiteralPath $profilePath
             $category = switch ($workload) {
                 'copy-up' { 'Copy.publish_rename' }
+                'copy-boundary' { 'Copy.publish_rename' }
                 'missing' { 'Callback.security_by_name_inclusive' }
                 default { 'CreateFile.lower' }
             }

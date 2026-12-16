@@ -51,6 +51,38 @@ static BOOL ReadSmallFiles(PCWSTR Mode, unsigned Round) {
   return TRUE;
 }
 
+/* Match the 1 MiB transfer-buffer fixture in mount.ps1. A write-open
+   copies up first; test the upper file size before modifying its last byte. */
+static BOOL CopyBoundaryFiles(unsigned Round) {
+  static const DWORD Sizes[] = {0, STREAM_BLOCK_BYTES - 1,
+                                STREAM_BLOCK_BYTES, STREAM_BLOCK_BYTES + 1};
+  for (unsigned Group = 0; Group < ARRAYSIZE(Sizes); ++Group) {
+    for (unsigned i = 0; i < 4; ++i) {
+      WCHAR Path[64];
+      swprintf_s(Path, ARRAYSIZE(Path), L"copy-boundary\\r%02u\\s%u-%u.bin", Round, Group, i);
+      HANDLE File = CreateFileW(Path, GENERIC_READ | GENERIC_WRITE, Share, NULL,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+      if (File == INVALID_HANDLE_VALUE) {
+        fwprintf(stderr, L"Cannot open %ls: %lu\n", Path, GetLastError());
+        return FALSE;
+      }
+      LARGE_INTEGER Size;
+      LARGE_INTEGER Position;
+      Position.QuadPart = Sizes[Group] ? Sizes[Group] - 1 : 0;
+      const BYTE Marker = 0xA5;
+      DWORD Written = 0;
+      BOOL Ok = GetFileSizeEx(File, &Size) && Size.QuadPart == Sizes[Group] &&
+                SetFilePointerEx(File, Position, NULL, FILE_BEGIN) &&
+                WriteFile(File, &Marker, 1, &Written, NULL) && Written == 1;
+      if (!CloseHandle(File) || !Ok) {
+        fwprintf(stderr, L"Invalid copy-up size or write result in %ls\n", Path);
+        return FALSE;
+      }
+    }
+  }
+  return TRUE;
+}
+
 static BOOL EnumerateFiles(void) {
   for (unsigned Folder = 0; Folder < 32; ++Folder) {
     WCHAR Pattern[32];
@@ -102,7 +134,8 @@ int wmain(int argc, WCHAR **argv) {
   if (argc < 2 || argc > 3)
     return 2;
   PCWSTR Mode = argv[1];
-  BOOL Copy = !wcscmp(Mode, L"copy-up");
+  BOOL Boundary = !wcscmp(Mode, L"copy-boundary");
+  BOOL Copy = Boundary || !wcscmp(Mode, L"copy-up");
   if (argc != (Copy ? 3 : 2))
     return 2;
   unsigned Round = 0;
@@ -122,7 +155,8 @@ int wmain(int argc, WCHAR **argv) {
   LARGE_INTEGER Frequency, Start, End;
   if (!QueryPerformanceFrequency(&Frequency) || !QueryPerformanceCounter(&Start))
     return 3;
-  BOOL Ok = Stream ? ReadSequential() : Enum ? EnumerateFiles() : ReadSmallFiles(Mode, Round);
+  BOOL Ok = Boundary ? CopyBoundaryFiles(Round) :
+            Stream ? ReadSequential() : Enum ? EnumerateFiles() : ReadSmallFiles(Mode, Round);
   if (!QueryPerformanceCounter(&End))
     return 6;
   if (!Ok) {

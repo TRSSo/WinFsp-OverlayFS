@@ -64,6 +64,7 @@ static BOOL WINAPI TestSetFileTime(HANDLE File, const FILETIME *Created,
 }
 static SIZE_T FailAllocationOfSize;
 static BOOL FailNewFileInfo;
+static unsigned MetadataLegacyCalls;
 
 static void *TestCalloc(SIZE_T Count, SIZE_T Size) {
   if (Count == 1 && Size == FailAllocationOfSize)
@@ -72,6 +73,7 @@ static void *TestCalloc(SIZE_T Count, SIZE_T Size) {
 }
 
 static BOOL WINAPI TestGetFileInformation(HANDLE Handle, LPBY_HANDLE_FILE_INFORMATION Info) {
+  MetadataLegacyCalls++;
   if (FailNewFileInfo) {
     FailNewFileInfo = FALSE;
     SetLastError(ERROR_READ_FAULT);
@@ -399,6 +401,7 @@ static NTSTATUS TestCreateDiagnosticFilesystem(PWSTR Device,
 #include "link-staging-probe.h"
 
 #include "backing-metadata-probe.h"
+#include "handle-metadata-probe.h"
 
 #include "cache-probe.h"
 
@@ -648,6 +651,8 @@ int wmain(int argc, wchar_t **argv) {
     return TestMountedEaOverwrite(argv[2]);
   if (argc == 4 && !wcscmp(argv[1], L"--create-with-ea"))
     return TestEaCreate(argv[3], !wcscmp(argv[2], L"directory"));
+  if (argc == 4 && !wcscmp(argv[1], L"--handle-metadata"))
+    return TestHandleMetadata(argv[2], !wcscmp(argv[3], L"long"));
   if (argc == 3 && !wcscmp(argv[1], L"--ntfs-link-ea"))
     return LoadEaFunctions() ? TestNativeLinkEa(argv[2]) : 150;
   if (argc == 4 && !wcscmp(argv[1], L"--native-ea"))
@@ -668,6 +673,8 @@ int wmain(int argc, wchar_t **argv) {
       !QueryVolumeFeatures(g_LowerRoot, &g_LowerHasAcls, &g_LowerHasStreams, &g_LowerHasEas) ||
       !LoadEaFunctions())
     return 3;
+  RealMetadataQuery = g_QueryInfo;
+  g_QueryInfo = ProbeMetadataQuery;
   if (argc == 6) {
     int Result = !wcscmp(argv[3], L"lower-link-dacl-retry") ?
         TestLowerLinkDaclRetry(!wcscmp(argv[4], L"dir"), argv[5]) : 2;

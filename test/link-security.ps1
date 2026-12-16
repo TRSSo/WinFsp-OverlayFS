@@ -110,6 +110,15 @@ function Get-LinkAccessRules([string] $Probe, [string] $Path) {
     (ConvertTo-CopySecuritySnapshot $acl).Rules
 }
 
+function Get-MovedLinkTarget([string] $Name) {
+    if ($Name -eq 'lower-move-dir') { 'link-target' } else { 'link-target\value.txt' }
+}
+
+function Invoke-LinkStreamProbe([string] $Probe, [string] $Path, [string] $Mode, [string] $Expected) {
+    & $Probe '--link-stream' $Path $Mode $Expected
+    if ($LASTEXITCODE -ne 0) { throw "Native link stream $Mode failed on ${Path}: $LASTEXITCODE" }
+}
+
 function New-NtfsLinkMetadataFixture([string] $Lower, [string] $Probe) {
     foreach ($name in @('lower-move-file', 'lower-move-dir')) {
         $path = Join-Path $Lower $name
@@ -123,6 +132,11 @@ function New-NtfsLinkMetadataFixture([string] $Lower, [string] $Probe) {
         $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($guests, 'WriteData', 'Deny'))
         & $Probe '--set-dacl' $path ($acl.GetSecurityDescriptorSddlForm($access))
         if ($LASTEXITCODE -ne 0) { throw "Could not seed a distinct ACL on $name itself" }
+        $target = Join-Path $Lower (Get-MovedLinkTarget $name)
+        Invoke-LinkStreamProbe $Probe $target 'seed' 'target stream'
+        Invoke-LinkStreamProbe $Probe $path 'seed' 'link stream'
+        Invoke-LinkStreamProbe $Probe $target 'check' 'target stream'
+        Invoke-LinkStreamProbe $Probe $path 'check' 'link stream'
     }
 }
 
@@ -138,6 +152,9 @@ function Test-MovedLinkMetadata([string] $Mount, [string] $Upper, [string] $Lowe
         }
         & $Probe '--match-link-eas' $source (Join-Path $Upper $dest)
         if ($LASTEXITCODE -ne 0) { throw "$Label moved link $name did not keep its own EAs" }
+        Invoke-LinkStreamProbe $Probe (Join-Path $Upper $dest) 'check' 'link stream'
+        Invoke-LinkStreamProbe $Probe $source 'check' 'link stream'
+        Invoke-LinkStreamProbe $Probe (Join-Path $Lower (Get-MovedLinkTarget $name)) 'check' 'target stream'
     }
-    Write-Host "PASS moved lower links retain their own DACL and EAs / $Label / $Phase"
+    Write-Host "PASS moved lower links retain their own DACL, EAs and ADS / $Label / $Phase"
 }

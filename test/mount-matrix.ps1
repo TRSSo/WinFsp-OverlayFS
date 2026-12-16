@@ -181,6 +181,9 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                     & $copyProbe $Lower $Upper 'lower-link-ea-rollback'
                     if ($LASTEXITCODE -ne 0) { throw "Link EA failure did not roll back: $LASTEXITCODE" }
                     Write-Host "PASS link EA failure leaves the source and namespace intact / $Label"
+                    & $copyProbe $Lower $Upper 'lower-link-stream-rollback'
+                    if ($LASTEXITCODE -ne 0) { throw "Link stream failure did not roll back: $LASTEXITCODE" }
+                    Write-Host "PASS link ADS failure leaves the source and namespace intact / $Label"
                 }
                 $null = [IO.Directory]::CreateDirectory((Join-Path $Upper 'delete-staged-recovered'))
                 & $copyProbe $Lower $Upper 'delete-staged-recovered'

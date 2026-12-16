@@ -437,8 +437,8 @@ static BOOL SetDirectoryProbeEa(PCWSTR Path) {
 #include "retained-directory-probe.h"
 
 int wmain(int argc, wchar_t **argv) {
-  if (argc == 4 && !wcscmp(argv[1], L"--retained-directory-rename"))
-    return TestRetainedDirectoryRename(argv[2], argv[3]);
+  if (argc == 5 && !wcscmp(argv[1], L"--retained-directory-rename"))
+    return TestRetainedDirectoryRename(argv[2], argv[3], !wcscmp(argv[4], L"parent"));
   if (argc == 3 && !wcscmp(argv[1], L"--check-close-deleted"))
     return TestDeleteOnCloseMissing(argv[2]);
   if (argc == 5 && !wcscmp(argv[1], L"--hold-delete-on-close"))

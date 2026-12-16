@@ -270,32 +270,52 @@ function Test-LateLowerDirectoryRename($Mount, $Lower, $Upper, $CopyProbe, $Labe
     Write-Host "PASS late lower directory collision rejected and opaque target preserved / $Label / $phase"
 }
 
-function Test-RetainedDirectoryRename($Mount, $Lower, $Probe, $Phase, $Label) {
-    $cases = if ($Lower) { @('upper', 'merged') } else { @('native') }
+function Test-RetainedDirectoryRename($Mount, $Lower, $Probe, $Phase, $Label, [int] $ExpectedParentStatus) {
+    $cases = if ($Lower) { @('upper', 'merged', 'upper-parent', 'merged-parent') }
+             else { @('native', 'native-parent') }
     foreach ($kind in $cases) {
+        $nested = $kind.EndsWith('-parent')
         $leaf = "retained-dir-$Phase-$kind"
         $from = Join-Path $Mount $leaf
         $to = Join-Path $Mount "$leaf-moved"
-        if ($kind -ne 'merged') {
-            $null = [IO.Directory]::CreateDirectory($from)
-            [IO.File]::WriteAllText((Join-Path $from 'first.txt'), 'first')
+        $fromChild = if ($nested) { Join-Path $from 'child' } else { $from }
+        $toChild = if ($nested) { Join-Path $to 'child' } else { $to }
+        if (!$kind.StartsWith('merged')) {
+            $null = [IO.Directory]::CreateDirectory($fromChild)
+            [IO.File]::WriteAllText((Join-Path $fromChild 'first.txt'), 'first')
         }
-        [IO.File]::WriteAllText((Join-Path $from 'second.txt'), 'second')
-        & $Probe '--retained-directory-rename' $from $to
-        if ($LASTEXITCODE -ne 0) {
-            throw "Retained directory rename failed / $Label / $Phase / $kind ($LASTEXITCODE)"
+        [IO.File]::WriteAllText((Join-Path $fromChild 'second.txt'), 'second')
+        $layout = if ($nested) { 'parent' } else { 'self' }
+        & $Probe '--retained-directory-rename' $from $to $layout | Out-Host
+        $status = $LASTEXITCODE
+        if (($status -ne 0) -and (!$nested -or $status -ne 50)) {
+            throw "Retained directory rename failed / $Label / $Phase / $kind ($status)"
         }
-        if ($kind -eq 'merged') { Assert-Content (Join-Path $Lower $leaf) 'first.txt' 'first' }
-        Write-Host "PASS restarted enumeration follows the directory handle, not the reused name / $Label / $Phase / $kind"
-        Assert-Content $to 'arrived.txt' 'moved-child'
-        Assert-Content $to 'root-relative.txt' 'new-child'
-        Assert-Content $to 'root-renamed.txt' 'relocated-child'
-        foreach ($name in @('arrived.txt', 'root-relative.txt', 'root-renamed.txt', 'incoming.tmp')) {
-            if (Test-Path -LiteralPath (Join-Path $from $name)) {
-                throw "Handle-relative write reached the reused pathname / $Label / $Phase / $kind"
+        if ($nested -and $PSBoundParameters.ContainsKey('ExpectedParentStatus') -and
+            $status -ne $ExpectedParentStatus) {
+            throw "Parent rename with retained child handle differs from native NTFS / $Label / $Phase / $kind"
+        }
+        if ($kind.StartsWith('merged')) {
+            $original = Join-Path $Lower $leaf
+            if ($nested) { $original = Join-Path $original 'child' }
+            Assert-Content $original 'first.txt' 'first'
+        }
+        if ($status -eq 50) {
+            Write-Host "PASS parent rename leaves the tree unchanged while busy and succeeds after release / $Label / $Phase / $kind"
+        } else {
+            Write-Host "PASS restarted enumeration follows the directory handle, not the reused name / $Label / $Phase / $kind"
+            Assert-Content $toChild 'arrived.txt' 'moved-child'
+            Assert-Content $toChild 'root-relative.txt' 'new-child'
+            Assert-Content $toChild 'root-renamed.txt' 'relocated-child'
+            foreach ($name in @('arrived.txt', 'root-relative.txt', 'root-renamed.txt', 'incoming.tmp')) {
+                if (Test-Path -LiteralPath (Join-Path $fromChild $name)) {
+                    throw "Handle-relative write reached the reused pathname / $Label / $Phase / $kind"
+                }
             }
+            Write-Host "PASS handle-relative child read, write and create stay in the moved directory / $Label / $Phase / $kind"
+            Write-Host "PASS native rename directed by the retained destination handle lands in the moved directory / $Label / $Phase / $kind"
+            if ($nested) { Write-Host "PASS child directory handle stays usable across an ancestor rename / $Label / $Phase / $kind" }
         }
-        Write-Host "PASS handle-relative child read, write and create stay in the moved directory / $Label / $Phase / $kind"
-        Write-Host "PASS native rename directed by the retained destination handle lands in the moved directory / $Label / $Phase / $kind"
+        if ($nested -and !$Lower) { return $status }
     }
 }

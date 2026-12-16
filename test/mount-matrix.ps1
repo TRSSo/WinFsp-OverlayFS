@@ -128,7 +128,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-ConfigSharedReader $mount $Lower $Upper "save-lock-$phase" $copyProbe "$Label / $phase" -ExpectedStatus $nativeSharedSaveStatus | Out-Null
                 Test-FirstCopyRangeLock $mount $Lower $Upper "first-copy-lock-$phase.bin" $copyProbe "$Label / $phase"
                 Test-MountedDeleteOnClose $mount $Lower $Upper $copyProbe $phase $Label
-                Test-RetainedDirectoryRename $mount $Lower $copyProbe $phase $Label
+                Test-RetainedDirectoryRename $mount $Lower $copyProbe $phase $Label -ExpectedParentStatus $retainedNativeParentStatus | Out-Null
             }
             if ($Label -eq 'ntfs-ntfs') {
                 $eaMount = Join-Path $mount 'ea-mounted.bin'
@@ -568,6 +568,8 @@ try {
         [IO.File]::WriteAllText((Join-Path $seed "delete-on-close-$phase.txt"), 'factory')
         $retained = [IO.Directory]::CreateDirectory((Join-Path $seed "retained-dir-$phase-merged")).FullName
         [IO.File]::WriteAllText((Join-Path $retained 'first.txt'), 'first')
+        $retainedNested = [IO.Directory]::CreateDirectory((Join-Path $seed "retained-dir-$phase-merged-parent\child")).FullName
+        [IO.File]::WriteAllText((Join-Path $retainedNested 'first.txt'), 'first')
     }
     foreach ($writeMode in 0,1) {
         [IO.File]::WriteAllText((Join-Path $seed "write-mode-file-$writeMode"), 'lower mode file')
@@ -732,7 +734,7 @@ try {
     Test-FirstCopyRangeLock $saveLockControl '' '' 'first-copy-lock-write.bin' $copyProbe 'native NTFS'
     [IO.File]::WriteAllText((Join-Path $saveLockControl 'delete-on-close-write.txt'), 'factory')
     Test-MountedDeleteOnClose $saveLockControl '' '' $copyProbe 'write' 'native NTFS'
-    Test-RetainedDirectoryRename $saveLockControl '' $copyProbe 'write' 'native NTFS'
+    $retainedNativeParentStatus = Test-RetainedDirectoryRename $saveLockControl '' $copyProbe 'write' 'native NTFS'
     Test-DirectStreamOverwrite $root 'NTFS'
     Invoke-Memfs 'memfs-stream-control' -Body { param($Upper) Test-DirectStreamOverwrite $Upper 'MemFS' }
     Test-RestrictedUpper

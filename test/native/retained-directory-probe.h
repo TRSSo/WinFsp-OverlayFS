@@ -142,22 +142,41 @@ static BOOL TestRetainedRelativeChildren(HANDLE Held) {
          WriteRelativeProbeChild(Held, L"root-relative.txt", FILE_CREATE, "new-child");
 }
 
-static int TestRetainedDirectoryRename(PCWSTR Source, PCWSTR Destination) {
-  HANDLE Held = OpenRetainedDirectory(Source);
+static int TestRetainedDirectoryRename(PCWSTR Source, PCWSTR Destination, BOOL MoveParent) {
+  PWSTR SourceDir = MoveParent ? StrCat2(Source, L"\\child") : StrDup(Source);
+  PWSTR DestinationDir = MoveParent ? StrCat2(Destination, L"\\child") : StrDup(Destination);
+  HANDLE Held = SourceDir ? OpenRetainedDirectory(SourceDir) : INVALID_HANDLE_VALUE;
   HANDLE FreshSource = INVALID_HANDLE_VALUE, FreshDestination = INVALID_HANDLE_VALUE;
   int Step = 1;
-  if (!LoadEaFunctions() || Held == INVALID_HANDLE_VALUE ||
+  if (!SourceDir || !DestinationDir || !LoadEaFunctions() || Held == INVALID_HANDLE_VALUE ||
       !DirectoryContentsMatch(Held, 3, "initial") || !ReadRelativeProbeChild(Held, L"first.txt", "first"))
     goto Done;
   Step = 2;
-  if (!MoveFileExW(Source, Destination, MOVEFILE_WRITE_THROUGH) ||
-      !CreateDirectoryW(Source, NULL) ||
-      !CreateRetainedDirectoryEntry(Source, L"replacement.txt") ||
-      !CreateRetainedDirectoryEntry(Destination, L"arrived.txt"))
+  if (!MoveFileExW(Source, Destination, MOVEFILE_WRITE_THROUGH)) {
+    DWORD Error = GetLastError();
+    if (!MoveParent || (Error != ERROR_ACCESS_DENIED && Error != ERROR_SHARING_VIOLATION) ||
+        GetFileAttributesW(Source) == INVALID_FILE_ATTRIBUTES ||
+        GetFileAttributesW(Destination) != INVALID_FILE_ATTRIBUTES ||
+        !DirectoryContentsMatch(Held, 3, "blocked parent rename"))
+      goto Done;
+    CloseHandle(Held);
+    Held = INVALID_HANDLE_VALUE;
+    if (MoveFileExW(Source, Destination, MOVEFILE_WRITE_THROUGH)) {
+      FreshDestination = OpenRetainedDirectory(DestinationDir);
+      if (FreshDestination != INVALID_HANDLE_VALUE &&
+          DirectoryContentsMatch(FreshDestination, 3, "parent rename after release") &&
+          ReadRelativeProbeChild(FreshDestination, L"first.txt", "first"))
+        Step = 50; /* Distinct observed behavior, compared with native NTFS. */
+    }
+    goto Done;
+  }
+  if (!CreateDirectoryW(Source, NULL) || (MoveParent && !CreateDirectoryW(SourceDir, NULL)) ||
+      !CreateRetainedDirectoryEntry(SourceDir, L"replacement.txt") ||
+      !CreateRetainedDirectoryEntry(DestinationDir, L"arrived.txt"))
     goto Done;
   Step = 3;
-  FreshSource = OpenRetainedDirectory(Source);
-  FreshDestination = OpenRetainedDirectory(Destination);
+  FreshSource = OpenRetainedDirectory(SourceDir);
+  FreshDestination = OpenRetainedDirectory(DestinationDir);
   if (FreshSource == INVALID_HANDLE_VALUE || FreshDestination == INVALID_HANDLE_VALUE ||
       !DirectoryContentsMatch(FreshSource, 8, "fresh old name") ||
       !DirectoryContentsMatch(FreshDestination, 7, "fresh destination"))
@@ -173,7 +192,7 @@ static int TestRetainedDirectoryRename(PCWSTR Source, PCWSTR Destination) {
   if (RenameProbeChildIntoHeldDirectory(FreshSource, Held))
     Step = 0;
 Done:
-  if (Step)
+  if (Step && Step != 50)
     fprintf(stderr, "Retained directory rename failed at step %d: Win32 %lu\n", Step, GetLastError());
   if (FreshDestination != INVALID_HANDLE_VALUE)
     CloseHandle(FreshDestination);
@@ -181,5 +200,7 @@ Done:
     CloseHandle(FreshSource);
   if (Held != INVALID_HANDLE_VALUE)
     CloseHandle(Held);
+  free(SourceDir);
+  free(DestinationDir);
   return Step;
 }

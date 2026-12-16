@@ -892,7 +892,7 @@ public static class MatrixWinFsp {
     if ($failures.Count) { throw "Mount matrix failures:`n$($failures -join [Environment]::NewLine)" }
     if ($Benchmark) {
         & (Join-Path $PSScriptRoot 'benchmark/mount.ps1') -OverlayPath $overlayExe `
-            -Dwarfs $dwarfsExe[0].FullName -MkDwarfs $mkdwarfsExe[0].FullName -Sdk $sdk `
+            -Dwarfs $dwarfsExe[0].FullName -MkDwarfs $mkdwarfsExe[0].FullName -Sdk $sdk -FixtureOwner $owner `
             -WorkDir (Join-Path $root 'benchmark') -ResultPath (Join-Path $env:GITHUB_WORKSPACE 'windows-mount-bench.csv')
     }
 } finally {

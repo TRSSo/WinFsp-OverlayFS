@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)] [string] $Dwarfs,
     [Parameter(Mandatory)] [string] $MkDwarfs,
     [Parameter(Mandatory)] [string] $Sdk,
+    [Parameter(Mandatory)] [uint16] $FixtureOwner,
     [Parameter(Mandatory)] [string] $WorkDir,
     [Parameter(Mandatory)] [string] $ResultPath
 )
@@ -124,7 +125,7 @@ try {
 } finally {
     $stream.Dispose()
 }
-& $MkDwarfs -i $fixture -o $image '--chmod=a+x'
+& $MkDwarfs -i $fixture -o $image '--chmod=u+wx' "--set-owner=$FixtureOwner" "--set-group=$FixtureOwner"
 if ($LASTEXITCODE -ne 0) { throw 'Benchmark image creation failed' }
 
 $processes = [Collections.Generic.List[Diagnostics.Process]]::new()

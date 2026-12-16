@@ -95,3 +95,12 @@ Done:
     CloseHandle(Start);
   return Result;
 }
+
+static int TestLockedSave(PCWSTR Temp, PCWSTR Target, PCWSTR Backup, BOOL ExpectSharingViolation) {
+  BOOL Ok = Backup ?
+      ReplaceFileW(Target, Temp, Backup, 0, NULL, NULL) :
+      MoveFileExW(Temp, Target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+  DWORD Error = Ok ? ERROR_SUCCESS : GetLastError();
+  printf("Config publication via %s: Win32 %lu\n", Backup ? "ReplaceFileW" : "MoveFileExW", Error);
+  return ExpectSharingViolation ? Error != ERROR_SHARING_VIOLATION : !Ok;
+}

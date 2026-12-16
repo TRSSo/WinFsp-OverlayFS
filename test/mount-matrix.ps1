@@ -121,6 +121,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             Test-OverlayState $mount $Upper $Lower $phase
             if ($phase -in @('write', 'remount')) {
                 Test-DirectoryNotify $mount $Lower $Upper "notify-$phase" $copyProbe "$Label / $phase"
+                Test-LockedConfigSave $mount $Lower $Upper "save-lock-$phase" $copyProbe "$Label / $phase"
             }
             if ($Label -eq 'ntfs-ntfs') {
                 $eaMount = Join-Path $mount 'ea-mounted.bin'
@@ -550,6 +551,8 @@ try {
     New-PosixSeed $seed
     New-DirectoryNotifySeed $seed 'notify-write'
     New-DirectoryNotifySeed $seed 'notify-remount'
+    New-LockedSaveSeed $seed 'save-lock-write'
+    New-LockedSaveSeed $seed 'save-lock-remount'
     foreach ($writeMode in 0,1) {
         [IO.File]::WriteAllText((Join-Path $seed "write-mode-file-$writeMode"), 'lower mode file')
         $modeDir = [IO.Directory]::CreateDirectory((Join-Path $seed "write-mode-dir-$writeMode")).FullName
@@ -705,6 +708,9 @@ try {
     $notifyControl = Join-Path $root 'native-notify-control'
     New-DirectoryNotifySeed $notifyControl 'notify-write'
     Test-DirectoryNotify $notifyControl '' '' 'notify-write' $copyProbe 'native NTFS'
+    $saveLockControl = Join-Path $root 'native-save-lock-control'
+    New-LockedSaveSeed $saveLockControl 'save-lock-write'
+    Test-LockedConfigSave $saveLockControl '' '' 'save-lock-write' $copyProbe 'native NTFS'
     Test-DirectStreamOverwrite $root 'NTFS'
     Invoke-Memfs 'memfs-stream-control' -Body { param($Upper) Test-DirectStreamOverwrite $Upper 'MemFS' }
     Test-RestrictedUpper

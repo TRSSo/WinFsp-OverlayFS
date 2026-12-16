@@ -26,13 +26,13 @@ static BOOL QueryText(sqlite3 *Db, const char *Sql, const char *Expected) {
     return Ok;
 }
 
-static BOOL DbPath(char *Utf8, int Capacity) {
+static BOOL DbPath(char *Utf8, int Capacity, BOOL RollbackJournal) {
     WCHAR Path[MAX_PATH];
     DWORD Count = GetModuleFileNameW(NULL, Path, ARRAYSIZE(Path));
     if (!Count || Count >= ARRAYSIZE(Path))
         return FALSE;
     PWSTR Slash = wcsrchr(Path, L'\\');
-    if (!Slash || wcscpy_s(Slash + 1, ARRAYSIZE(Path) - (Slash + 1 - Path), L"saved.sqlite3"))
+    if (!Slash || wcscpy_s(Slash + 1, ARRAYSIZE(Path) - (Slash + 1 - Path), RollbackJournal ? L"rollback.sqlite3" : L"saved.sqlite3"))
         return FALSE;
     return WideCharToMultiByte(CP_UTF8, 0, Path, -1, Utf8, Capacity, NULL, NULL) != 0;
 }
@@ -74,15 +74,17 @@ Done:
 
 /* Named events live outside the mounted filesystem. The parent runs a
    distinct SQLite process only after this process holds the WAL write lock. */
-static BOOL HoldWriter(sqlite3 *Db, const char *ReadyName, const char *ReleaseName, BOOL Crash) {
+static BOOL HoldWriter(sqlite3 *Db, const char *ReadyName, const char *ReleaseName, BOOL Crash, BOOL RollbackJournal) {
     HANDLE Ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, ReadyName);
     HANDLE Release = OpenEventA(SYNCHRONIZE, FALSE, ReleaseName);
-    const char *Sql = Crash ?
+    const char *Sql = RollbackJournal ?
+        "PRAGMA synchronous=FULL; PRAGMA cache_size=4; PRAGMA cache_spill=ON; "
+        "BEGIN IMMEDIATE; UPDATE settings SET value=printf('%03000d', id+1000);" : Crash ?
         "PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=0; BEGIN IMMEDIATE; "
         "INSERT INTO settings VALUES('crash-committed'); COMMIT; BEGIN IMMEDIATE; "
         "INSERT INTO settings VALUES('not-committed');" :
         "BEGIN IMMEDIATE; INSERT INTO settings VALUES('cross-process');";
-    BOOL Ok = Ready && Release && QueryText(Db, "PRAGMA journal_mode;", "wal") &&
+    BOOL Ok = Ready && Release && QueryText(Db, "PRAGMA journal_mode;", RollbackJournal ? "delete" : "wal") &&
               RunSql(Db, Sql) == SQLITE_OK && SetEvent(Ready) &&
               WaitForSingleObject(Release, 20000) == WAIT_OBJECT_0 &&
               RunSql(Db, Crash ? "ROLLBACK;" : "COMMIT;") == SQLITE_OK;
@@ -107,30 +109,43 @@ int main(int argc, char **argv) {
     if (argc < 2)
         return 1;
     char Path[MAX_PATH * 4];
-    if (!DbPath(Path, sizeof Path))
+    BOOL RollbackJournal = !strncmp(argv[1], "rollback-", 9);
+    if (!DbPath(Path, sizeof Path, RollbackJournal))
         return 2;
-    BOOL Seed = !strcmp(argv[1], "seed");
+    BOOL Seed = !strcmp(argv[1], "seed") || !strcmp(argv[1], "rollback-seed");
     BOOL Wal = !strcmp(argv[1], "wal");
-    BOOL Crash = argc == 4 && !strcmp(argv[1], "crash");
+    BOOL Crash = argc == 4 && (!strcmp(argv[1], "crash") || !strcmp(argv[1], "rollback-crash"));
     BOOL Hold = argc == 4 && !strcmp(argv[1], "hold");
     BOOL Recover = !strcmp(argv[1], "recover");
+    BOOL RecoverRollback = !strcmp(argv[1], "rollback-recover");
+    BOOL ReadRollback = !strcmp(argv[1], "rollback-read");
     BOOL Peer = !strcmp(argv[1], "peer");
     sqlite3 *Db = NULL;
     int OpenFlags = Seed ? SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE :
-                    (Wal || Hold || Peer || Crash || Recover) ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY;
+                    (Wal || Hold || Peer || Crash || Recover || RecoverRollback) ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY;
     int Result = sqlite3_open_v2(Path, &Db, OpenFlags, NULL);
     BOOL Ok = FALSE;
     if (Result != SQLITE_OK) {
         fprintf(stderr, "SQLite open failed %d: %s\n", Result, Db ? sqlite3_errmsg(Db) : "no handle");
+    } else if (Seed && RollbackJournal) {
+        Ok = QueryText(Db, "PRAGMA journal_mode=DELETE;", "delete") &&
+             RunSql(Db, "PRAGMA page_size=4096; CREATE TABLE settings(id INTEGER PRIMARY KEY, value TEXT NOT NULL); "
+                        "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<64) "
+                        "INSERT INTO settings SELECT i,printf('%03000d',i) FROM ids;") == SQLITE_OK;
     } else if (Seed) {
         Ok = RunSql(Db, "CREATE TABLE settings(value TEXT NOT NULL); INSERT INTO settings VALUES('factory');")
              == SQLITE_OK;
     } else if (Wal) {
         Ok = TestWal(Db, Path);
     } else if (Hold || Crash) {
-        Ok = HoldWriter(Db, argv[2], argv[3], Crash);
+        Ok = HoldWriter(Db, argv[2], argv[3], Crash, RollbackJournal);
     } else if (Peer) {
         Ok = ProbeCompetingProcess(Db);
+    } else if (RecoverRollback || ReadRollback) {
+        Ok = QueryText(Db, "PRAGMA journal_mode;", "delete") &&
+             QueryText(Db, "SELECT count(*)||','||coalesce(sum(id BETWEEN 1 AND 64 AND "
+                           "value=printf('%03000d',id)),0) FROM settings;", "64,64") &&
+             QueryText(Db, "PRAGMA integrity_check;", "ok");
     } else if (Recover) {
         Ok = QueryText(Db, "SELECT group_concat(value, ',') FROM (SELECT value FROM settings ORDER BY rowid);",
                        "factory,saved,cross-process,crash-committed") &&

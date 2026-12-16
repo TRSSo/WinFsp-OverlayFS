@@ -162,7 +162,7 @@ static DWORD WINAPI TestGetFileAttributes(PCWSTR Path) {
 
 static BOOL WINAPI TestDirectoryInfoByHandle(HANDLE H, FILE_INFO_BY_HANDLE_CLASS Class,
                                                LPVOID Info, DWORD Length) {
-  if (Class == FileFullDirectoryInfo && FailFindNext && !ProbeDelete) {
+  if ((Class == FileFullDirectoryInfo || Class == FileIdFullDirectoryInfo) && FailFindNext && !ProbeDelete) {
     FailFindNext = FALSE;
     SetLastError(ERROR_READ_FAULT);
     return FALSE;
@@ -3051,11 +3051,11 @@ static BOOL QueryFileId(PCWSTR Root, PCWSTR Name, ULONGLONG *Id) {
 
 static int TestDirectoryFileIds(PCWSTR Mount, PCWSTR Lower, PCWSTR Upper) {
   const PCWSTR Names[] = {L"ea-new-file", L"ea-new-directory", L"ea-directory-view", L"CaseNeedle.TxT"};
-  PCWSTR LowerDir = StrCat2(Lower, L"\\ea-directory-view");
-  PCWSTR MountedDir = StrCat2(Mount, L"\\ea-directory-view");
+  PWSTR LowerDir = StrCat2(Lower, L"\\ea-directory-view");
+  PWSTR MountedDir = StrCat2(Mount, L"\\ea-directory-view");
   if (!LowerDir || !MountedDir) {
-    free((PVOID)MountedDir);
-    free((PVOID)LowerDir);
+    free(MountedDir);
+    free(LowerDir);
     return 241;
   }
   BOOL Good = TRUE;
@@ -3077,8 +3077,8 @@ static int TestDirectoryFileIds(PCWSTR Mount, PCWSTR Lower, PCWSTR Upper) {
         NativeExact == NativeHandle && Bulk == NativeHandle && Exact == NativeHandle &&
         Handle == NativeHandle;
   }
-  free((PVOID)MountedDir);
-  free((PVOID)LowerDir);
+  free(MountedDir);
+  free(LowerDir);
   return Good ? 0 : 241;
 }
 

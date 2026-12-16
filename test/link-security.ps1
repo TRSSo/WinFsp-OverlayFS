@@ -128,6 +128,14 @@ function Test-LowerLinkSecurity([string] $Mount, [string] $Upper, [string] $Lowe
     Write-Host "PASS lower relative link DACL edit copies only the link / $Label / $Phase"
 }
 
+function Get-LinkAccessRules([string] $Probe, [string] $Path) {
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetSecurityDescriptorSddlForm((Get-LinkDacl $Probe $Path),
+        [Security.AccessControl.AccessControlSections]::Access)
+    (ConvertTo-CopySecuritySnapshot $acl).Rules
+}
+
+
 function Get-MovedLinkTarget([string] $Name) {
     if ($Name -eq 'lower-move-dir') { 'link-target' } else { 'link-target\value.txt' }
 }

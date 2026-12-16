@@ -32,25 +32,7 @@ function Test-PackagedAppFixture([string] $Mount, [string] $Lower, [string] $Upp
         $upperValue = $expected
     }
 
-    $folder = Join-Path $Mount 'packaged-app'
-    $exe = Join-Path $folder 'ovl-fixture.exe'
-    # Keep the CWD outside the image. The DLL loader and app must use the EXE path.
-    $info = [Diagnostics.ProcessStartInfo]::new($exe)
-    $info.UseShellExecute = $false
-    $info.WorkingDirectory = $root
-    $info.ArgumentList.Add($expected)
-    $info.ArgumentList.Add($replacement)
-    $child = [Diagnostics.Process]::Start($info)
-    try {
-        if (!$child.WaitForExit(10000)) { throw "Packaged app did not exit / $Label / $Phase" }
-        if ($child.ExitCode -ne 0) { throw "Packaged app failed / $Label / $Phase / exit $($child.ExitCode)" }
-    } finally {
-        if (!$child.HasExited) {
-            $child.Kill($true)
-            $child.WaitForExit()
-        }
-        $child.Dispose()
-    }
+    Invoke-PackagedApp $Mount $expected $replacement "$Label / $Phase"
 
     $upperFolder = Join-Path $Upper 'packaged-app'
     foreach ($leaf in @('ovl-fixture.exe', 'ovl-fixture-sidecar.dll', 'assets\message.txt')) {
@@ -63,4 +45,78 @@ function Test-PackagedAppFixture([string] $Mount, [string] $Lower, [string] $Upp
     }
     Assert-Content (Join-Path $Lower 'packaged-app') 'settings.ini' 'factory'
     Write-Host "PASS packaged application DLL, resource and configuration / $Label / $Phase"
+}
+
+function Invoke-PackagedApp([string] $Mount, [string] $expected, [string] $replacement, [string] $Label) {
+    $folder = Join-Path $Mount 'packaged-app'
+    $exe = Join-Path $folder 'ovl-fixture.exe'
+    # Keep the CWD outside the image. The DLL loader and app must use the EXE path.
+    $info = [Diagnostics.ProcessStartInfo]::new($exe)
+    $info.UseShellExecute = $false
+    $info.WorkingDirectory = $root
+    $info.ArgumentList.Add($expected)
+    $info.ArgumentList.Add($replacement)
+    $child = [Diagnostics.Process]::Start($info)
+    try {
+        if (!$child.WaitForExit(10000)) { throw "Packaged app did not exit / $Label" }
+        if ($child.ExitCode -ne 0) { throw "Packaged app failed / $Label / exit $($child.ExitCode)" }
+    } finally {
+        if (!$child.HasExited) {
+            $child.Kill($true)
+            $child.WaitForExit()
+        }
+        $child.Dispose()
+    }
+
+}
+
+function Test-PackagedDwarfsApp($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $Owner, $Group) {
+    $appSeed = [IO.Directory]::CreateDirectory((Join-Path $Root 'application-seed')).FullName
+    New-PackagedAppFixture $appSeed (Join-Path $Root 'app-fixture-build')
+    $image = Join-Path $Root 'application.dwarfs'
+    # Grant execute in this image only. The general filesystem fixture keeps
+    # its existing permissions. Windows image loading enforces the mode bits.
+    & $MkDwarfs -i $appSeed -o $image "--set-owner=$Owner" "--set-group=$Group" '--chmod=u+w,a+x'
+    if ($LASTEXITCODE -ne 0) { throw 'Could not create packaged application image' }
+    $hash = (Get-FileHash -LiteralPath $image).Hash
+    $lower = Join-Path $Root 'application-lower'
+    $leaf = 'packaged-app\ovl-fixture.exe'
+    $lowerReady = Join-Path $lower $leaf
+    $dwarfsChild = Start-Filesystem $Dwarfs @($image, 'application-lower', '-o', 'case_insensitive')
+    $oneCase = {
+        param($Backing, $Backend, $Phase)
+        $mount = if ($Phase -eq 'remount') { 'O:' } else { Join-Path $Root "application-$Backend-view" }
+        $mountRoot = if ($mount -eq 'O:') { 'O:\' } else { $mount }
+        $ready = Join-Path $mountRoot $leaf
+        $overlay = Start-Filesystem $OverlayExe @('-l', $lower, '-u', $Backing, '-m', $mount)
+        try {
+            Wait-Path $ready $overlay
+            Test-PackagedAppFixture $mountRoot $lower $Backing "dwarfs-$Backend" $Phase
+        } finally {
+            Stop-Filesystem $overlay
+        }
+        Wait-Path $ready $null -Unmounted
+    }
+    try {
+        Wait-Path $lowerReady $dwarfsChild
+        Invoke-PackagedApp $lower 'factory' '-' 'direct DwarFS'
+        Write-Host 'PASS direct DwarFS launches executable and adjacent DLL'
+        $upper = [IO.Directory]::CreateDirectory((Join-Path $Root 'application-ntfs-upper')).FullName
+        & $oneCase $upper 'ntfs' 'write'
+        & $oneCase $upper 'ntfs' 'remount'
+        Invoke-Memfs 'application-memfs-upper' -Body {
+            param($Upper)
+            & $oneCase $Upper 'memfs-live' 'write'
+            & $oneCase $Upper 'memfs-live' 'remount'
+        }
+        Invoke-Memfs 'application-memfs-upper' -Body {
+            param($Upper)
+            & $oneCase $Upper 'memfs-restarted' 'fresh'
+        }
+        Assert-Content (Join-Path $lower 'packaged-app') 'settings.ini' 'factory'
+    } finally {
+        Stop-Filesystem $dwarfsChild
+    }
+    Wait-Path $lowerReady $null -Unmounted
+    if ((Get-FileHash -LiteralPath $image).Hash -ne $hash) { throw 'Packaged application source image changed' }
 }

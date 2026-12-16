@@ -83,6 +83,23 @@ function New-UpperOpenFixture([string] $Root, [string] $Kind, [bool] $UpperPaylo
     }
 }
 
+function New-LargeEnumFixture([string] $Root, [string] $Kind, [bool] $Upper) {
+    $dir = [IO.Directory]::CreateDirectory((Join-Path $Root $Kind)).FullName
+    $bytes = if ($Upper) { [byte[]]::new(256) } else { [byte[]]::new(128) }
+    $step = if ($Upper -and $Kind -eq 'enum-merged') { 2 } else { 1 }
+    for ($i = 0; $i -lt 8192; $i += $step) {
+        [IO.File]::WriteAllBytes((Join-Path $dir ('f{0:D5}.bin' -f $i)), $bytes)
+    }
+    if ($Upper -and $Kind -eq 'enum-merged') {
+        $markerName = ([string][char]0xF03A) + 'whiteout' + [char]0xF02E
+        $markers = [IO.Directory]::CreateDirectory((Join-Path $dir $markerName)).FullName
+        for ($i = 0; $i -lt 1024; $i++) {
+            [IO.File]::WriteAllBytes((Join-Path $dir ('u{0:D5}.bin' -f $i)), $bytes)
+            [IO.File]::WriteAllBytes((Join-Path $markers ('f{0:D5}.bin' -f ($i * 8 + 1))), [byte[]]::new(0))
+        }
+    }
+}
+
 $archive = Join-Path $WorkDir 'baseline.zip'
 $checkout = Join-Path $WorkDir 'baseline-src'
 Get-VerifiedDownload -Uri "https://github.com/TRSSo/WinFsp-OverlayFS/archive/$baselineRef.zip" -Path $archive
@@ -119,6 +136,7 @@ for ($folder = 0; $folder -lt 32; $folder++) {
     }
 }
 New-UpperOpenFixture $fixture 'upper-shadow' $false
+New-LargeEnumFixture $fixture 'enum-merged' $false
 # A different lower-only batch for warmup and each measured copy-up sample.
 $bytes[63] = 0
 for ($round = 0; $round -le 5; $round++) {
@@ -195,6 +213,8 @@ try {
         $null = [IO.Directory]::CreateDirectory($upper)
         New-UpperOpenFixture $upper 'upper-only' $true
         New-UpperOpenFixture $upper 'upper-shadow' $true
+        New-LargeEnumFixture $upper 'enum-upper' $true
+        New-LargeEnumFixture $upper 'enum-merged' $true
         $exe = if ($name -eq 'baseline') { $baseline } else { $OverlayPath }
         $child = Start-BenchProcess $exe @('-l', $mounts.direct, '-u', $upper, '-m', "$name-mount") $WorkDir
         $processes.Add($child)
@@ -212,10 +232,12 @@ try {
         'copy-boundary' = @{ Rounds = 5; Units = 16; Unit = 'files' }
         'upper-only'    = @{ Rounds = 6; Units = 512; Unit = 'files' }
         'upper-shadow'  = @{ Rounds = 6; Units = 512; Unit = 'files' }
+        'enum-upper'    = @{ Rounds = 8; Units = 8192; Unit = 'entries' }
+        'enum-merged'   = @{ Rounds = 8; Units = 8192; Unit = 'entries' }
     }
     Write-Host "BENCH baseline=$baselineRef current=$env:GITHUB_SHA startup_reads=32 read_cache=warm copy_up=fresh-paths-no-flush"
     foreach ($workload in $workloads.Keys) {
-        $order = if ($workload -in @('copy-up', 'copy-boundary', 'upper-only', 'upper-shadow')) { @('baseline', 'current') } else { @($mounts.Keys) }
+        $order = if ($workload -in @('copy-up', 'copy-boundary', 'upper-only', 'upper-shadow', 'enum-upper', 'enum-merged')) { @('baseline', 'current') } else { @($mounts.Keys) }
         $spec = $workloads[$workload]
         foreach ($arm in $order) { $null = Get-Sample $workload $mounts[$arm] }
         $rounds = $spec.Rounds
@@ -301,6 +323,8 @@ try {
         'copy-boundary-current' = @('current', 'copy-boundary')
         'upper-shadow-baseline' = @('baseline', 'upper-shadow')
         'upper-shadow-current'  = @('current', 'upper-shadow')
+        'enum-merged-baseline'  = @('baseline', 'enum-merged')
+        'enum-merged-current'   = @('current', 'enum-merged')
     }
     foreach ($label in $profiles.Keys) {
         $arm, $workload = $profiles[$label]
@@ -309,6 +333,7 @@ try {
         $profilePath = [IO.Path]::ChangeExtension($ResultPath, ".profile-$label.csv")
         $null = [IO.Directory]::CreateDirectory($profileUpper)
         if ($workload -eq 'upper-shadow') { New-UpperOpenFixture $profileUpper $workload $true }
+        if ($workload -eq 'enum-merged') { New-LargeEnumFixture $profileUpper $workload $true }
         $token = [guid]::NewGuid().ToString('N')
         $commandName = "overlay-profile-command-$token"
         $ackName = "overlay-profile-ack-$token"
@@ -329,11 +354,16 @@ try {
                 'copy-up' { 'Copy.publish_rename' }
                 'copy-boundary' { 'Copy.publish_rename' }
                 'upper-shadow' { 'CreateFile.upper' }
+                'enum-merged' { 'Callback.directory_inclusive' }
                 'missing' { 'Callback.security_by_name_inclusive' }
                 default { 'CreateFile.lower' }
             }
             # A repeated negative lookup can be cached above the user-mode callbacks.
-            $minimum = if ($workload -eq 'missing') { 1 } else { 3 * $workloads[$workload].Units }
+            $minimum = switch ($workload) {
+                'missing' { 1 }
+                'enum-merged' { 3 }
+                default { 3 * $workloads[$workload].Units }
+            }
             if ([long]($profile | Where-Object category -eq $category).calls -lt $minimum) {
                 throw "Profile did not cover the expected requests: $label"
             }

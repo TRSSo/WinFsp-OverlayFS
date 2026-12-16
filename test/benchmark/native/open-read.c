@@ -118,6 +118,55 @@ static BOOL EnumerateFiles(void) {
   return TRUE;
 }
 
+/* Exercise a single large snapshot, including continuation and filtering. */
+static BOOL EnumerateLarge(BOOL Merged) {
+  enum { Base = 8192, Added = 1024 };
+  BYTE Seen[Base + Added] = {0};
+  WIN32_FIND_DATAW Data;
+  PCWSTR Pattern = Merged ? L"enum-merged\\*" : L"enum-upper\\*";
+  HANDLE Find = FindFirstFileExW(Pattern, FindExInfoBasic, &Data,
+                                FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
+  if (Find == INVALID_HANDLE_VALUE)
+    return FALSE;
+  unsigned Count = 0;
+  do {
+    PCWSTR Name = Data.cFileName;
+    if (!wcscmp(Name, L".") || !wcscmp(Name, L".."))
+      continue;
+    if (wcslen(Name) != 10 || _wcsicmp(Name + 6, L".bin") ||
+        (Name[0] != L'f' && Name[0] != L'u')) {
+      FindClose(Find);
+      return FALSE;
+    }
+    unsigned Index = 0;
+    for (unsigned j = 1; j < 6; ++j) {
+      if (Name[j] < L'0' || Name[j] > L'9') {
+        FindClose(Find);
+        return FALSE;
+      }
+      Index = Index * 10 + Name[j] - L'0';
+    }
+    BOOL Extra = Name[0] == L'u';
+    if ((Extra && (!Merged || Index >= Added)) ||
+        (!Extra && (Index >= Base || (Merged && Index % 8 == 1)))) {
+      FindClose(Find);
+      return FALSE;
+    }
+    DWORD Expected = !Merged || Extra || !(Index % 2) ? 256 : 128;
+    unsigned Slot = Extra ? Base + Index : Index;
+    if (Seen[Slot] || Data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ||
+        Data.nFileSizeHigh || Data.nFileSizeLow != Expected) {
+      FindClose(Find);
+      return FALSE;
+    }
+    Seen[Slot] = 1;
+    ++Count;
+  } while (FindNextFileW(Find, &Data));
+  DWORD Error = GetLastError();
+  FindClose(Find);
+  return Error == ERROR_NO_MORE_FILES && Count == Base;
+}
+
 static BOOL ReadSequential(void) {
   HANDLE File = CreateFileW(L"sequential.bin", GENERIC_READ, Share, NULL, OPEN_EXISTING,
                             FILE_FLAG_SEQUENTIAL_SCAN, NULL);
@@ -151,15 +200,18 @@ int wmain(int argc, WCHAR **argv) {
   }
   BOOL Stream = !wcscmp(Mode, L"sequential");
   BOOL Enum = !wcscmp(Mode, L"enumerate");
+  BOOL DirUpper = !wcscmp(Mode, L"enum-upper");
+  BOOL DirMerged = !wcscmp(Mode, L"enum-merged");
   BOOL Startup = !wcscmp(Mode, L"startup");
-  if (!(Stream || Enum || Startup || Copy || !wcscmp(Mode, L"batch") ||
+  if (!(Stream || Enum || DirUpper || DirMerged || Startup || Copy || !wcscmp(Mode, L"batch") ||
         !wcscmp(Mode, L"deep") || !wcscmp(Mode, L"missing") ||
         !wcscmp(Mode, L"upper-only") || !wcscmp(Mode, L"upper-shadow")))
     return 2;
   LARGE_INTEGER Frequency, Start, End;
   if (!QueryPerformanceFrequency(&Frequency) || !QueryPerformanceCounter(&Start))
     return 3;
-  BOOL Ok = Boundary ? CopyBoundaryFiles(Round) :
+  BOOL Ok = (DirUpper || DirMerged) ? EnumerateLarge(DirMerged) :
+            Boundary ? CopyBoundaryFiles(Round) :
             Stream ? ReadSequential() : Enum ? EnumerateFiles() : ReadSmallFiles(Mode, Round);
   if (!QueryPerformanceCounter(&End))
     return 6;

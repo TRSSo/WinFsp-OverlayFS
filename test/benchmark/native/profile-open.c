@@ -1,6 +1,7 @@
 /* Diagnostic build only. The production binary has no timers or hooks. */
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <winfsp/winfsp.h>
 
 #define PROFILE_BUCKETS(X) \
@@ -28,7 +29,11 @@
   X(Close, "Handle.close") \
   X(CallbackOpen, "Callback.open_inclusive") \
   X(CallbackSecurity, "Callback.security_by_name_inclusive") \
-  X(CallbackRead, "Callback.read_inclusive")
+  X(CallbackRead, "Callback.read_inclusive") \
+  X(CallbackDirectory, "Callback.directory_inclusive") \
+  X(EnumAllocate, "Enum.malloc") \
+  X(EnumTable, "Enum.calloc") \
+  X(EnumBacking, "Enum.backing_query")
 
 #define ENUM(Id, Name) Id,
 typedef enum { PROFILE_BUCKETS(ENUM) BucketCount } BUCKET_ID;
@@ -44,7 +49,7 @@ typedef struct {
 
 static BUCKET Profile[BucketCount];
 static volatile LONG Enabled;
-static __declspec(thread) BOOL InOpen;
+static __declspec(thread) BOOL InOpen, InDirectory;
 static HANDLE Command, Ack;
 static PCWSTR ReportPath;
 
@@ -77,9 +82,13 @@ static BOOL WINAPI ProfileClose(HANDLE);
 static BOOL WINAPI ProfileReadFile(HANDLE, LPVOID, DWORD, LPDWORD, LPOVERLAPPED);
 static BOOL WINAPI ProfileWriteFile(HANDLE, LPCVOID, DWORD, LPDWORD, LPOVERLAPPED);
 static BOOL WINAPI ProfileSetFileInfo(HANDLE, FILE_INFO_BY_HANDLE_CLASS, LPVOID, DWORD);
+static void *ProfileMalloc(size_t);
+static void *ProfileCalloc(size_t, size_t);
 static NTSTATUS ProfileFsCreate(PWSTR, const FSP_FSCTL_VOLUME_PARAMS *,
                                 const FSP_FILE_SYSTEM_INTERFACE *, FSP_FILE_SYSTEM **);
 
+#define malloc ProfileMalloc
+#define calloc ProfileCalloc
 #define wmain OverlayMain
 #define CreateFileW ProfileCreateFile
 #define GetFileAttributesW ProfileAttributes
@@ -105,6 +114,8 @@ static NTSTATUS ProfileFsCreate(PWSTR, const FSP_FSCTL_VOLUME_PARAMS *,
 #undef GetFileAttributesW
 #undef CreateFileW
 #undef wmain
+#undef calloc
+#undef malloc
 
 static BOOL UnderRoot(PCWSTR Path, PCWSTR Root) {
   if (!Root)
@@ -160,7 +171,7 @@ static BOOL WINAPI ProfileAllocation(HANDLE H, FILE_INFO_BY_HANDLE_CLASS Class,
                                      LPVOID Data, DWORD Size) {
   TIMED_BEGIN;
   BOOL Result = GetFileInformationByHandleEx(H, Class, Data, Size);
-  TIMED_END(Allocation);
+  TIMED_END(InDirectory ? EnumBacking : Allocation);
   return Result;
 }
 
@@ -237,6 +248,30 @@ static NTSTATUS ProfileRead(FSP_FILE_SYSTEM *Fs, PVOID Context, PVOID Buffer,
   return R;
 }
 
+static void *ProfileMalloc(size_t Size) {
+  LONGLONG Start = InDirectory ? Begin() : 0;
+  void *Result = malloc(Size);
+  TIMED_END(EnumAllocate);
+  return Result;
+}
+
+static void *ProfileCalloc(size_t Count, size_t Size) {
+  LONGLONG Start = InDirectory ? Begin() : 0;
+  void *Result = calloc(Count, Size);
+  TIMED_END(EnumTable);
+  return Result;
+}
+
+static NTSTATUS ProfileDirectory(FSP_FILE_SYSTEM *Fs, PVOID Context, PWSTR Pattern,
+                                  PWSTR Marker, PVOID Buffer, ULONG Size, PULONG Bytes) {
+  LONGLONG Start = Begin();
+  InDirectory = !!Start;
+  NTSTATUS R = OvlReadDirectory(Fs, Context, Pattern, Marker, Buffer, Size, Bytes);
+  InDirectory = FALSE;
+  Record(CallbackDirectory, Start);
+  return R;
+}
+
 static NTSTATUS ProfileFsCreate(PWSTR Device, const FSP_FSCTL_VOLUME_PARAMS *Params,
                                 const FSP_FILE_SYSTEM_INTERFACE *Original, FSP_FILE_SYSTEM **Fs) {
   static FSP_FILE_SYSTEM_INTERFACE Wrapped;
@@ -244,6 +279,7 @@ static NTSTATUS ProfileFsCreate(PWSTR Device, const FSP_FSCTL_VOLUME_PARAMS *Par
   Wrapped.Open = ProfileOpen;
   Wrapped.GetSecurityByName = ProfileSecurityByName;
   Wrapped.Read = ProfileRead;
+  Wrapped.ReadDirectory = ProfileDirectory;
   return FspFileSystemCreate(Device, Params, &Wrapped, Fs);
 }
 

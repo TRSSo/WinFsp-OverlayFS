@@ -433,8 +433,15 @@ static BOOL SetDirectoryProbeEa(PCWSTR Path) {
 #include "packaged-write-probe.h"
 #include "notification-probe.h"
 #include "range-lock-probe.h"
+#include "delete-on-close-probe.h"
 
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 3 && !wcscmp(argv[1], L"--check-close-deleted"))
+    return TestDeleteOnCloseMissing(argv[2]);
+  if (argc == 5 && !wcscmp(argv[1], L"--hold-delete-on-close"))
+    return TestHoldDeleteOnClose(argv[2], argv[3], !wcscmp(argv[4], L"existing"));
+  if (argc == 4 && !wcscmp(argv[1], L"--claim-delete-on-close-marker"))
+    return TestClaimDeleteOnCloseMarker(argv[2], !wcscmp(argv[3], L"busy"));
   if (argc == 6 && !wcscmp(argv[1], L"--hold-file-range"))
     return TestHoldFileRange(argv[2], argv[3], argv[4], !wcscmp(argv[5], L"exclusive"));
   if (argc == 4 && !wcscmp(argv[1], L"--wait-file-range"))

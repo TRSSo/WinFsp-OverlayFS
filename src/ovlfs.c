@@ -98,7 +98,11 @@ static VOID Usage(void) {
 }
 
 /* Numeric mount parameters are unsigned decimal Windows ULONG values. */
-static BOOLEAN ParseMountNumber(PCWSTR Text, PULONG Value) {
+static BOOLEAN ParseMountNumber(PCWSTR Text, BOOLEAN AllowAllBits, PULONG Value) {
+  if (AllowAllBits && wcscmp(Text, L"-1") == 0) {
+    *Value = ULONG_MAX;
+    return TRUE;
+  }
   ULONG Result = 0;
   if (!*Text)
     return FALSE;
@@ -145,10 +149,11 @@ int wmain(int argc, wchar_t **argv) {
       PULONG Value = wcscmp(argv[i], L"-i") == 0 ? &InfoTimeout :
                      wcscmp(argv[i], L"-t") == 0 ? &Threads :
                      wcscmp(argv[i], L"-d") == 0 ? &DebugLog : NULL;
-      if (!Value || !ParseMountNumber(argv[i + 1], Value)) {
+      if (!Value || !ParseMountNumber(argv[i + 1], Value != &Threads, Value)) {
         Usage();
         if (Value)
-          fprintf(stderr, "无效的数值参数: %ls（需要 0 到 4294967295 的十进制整数）\n", argv[i]);
+          fprintf(stderr, "无效的数值参数: %ls（需要 0 到 4294967295 的十进制整数%s）\n",
+                  argv[i], Value == &Threads ? "" : "，也接受 -1");
         return 2;
       }
       i++;

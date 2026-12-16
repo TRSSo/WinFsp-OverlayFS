@@ -259,6 +259,27 @@ static BOOL WINAPI TestWriteFile(HANDLE File, LPCVOID Buffer, DWORD Length,
   return TRUE;
 }
 
+static HANDLE DenseReadSource, DenseGrowthWriter;
+static unsigned DenseReadCalls;
+
+static BOOL WINAPI TestReadFile(HANDLE File, LPVOID Buffer, DWORD Length,
+                               LPDWORD Read, LPOVERLAPPED Overlapped) {
+  if (DenseReadSource && File == DenseReadSource) {
+    if (++DenseReadCalls == 1 && Length > 3)
+      Length = 3; /* Positive short read before the end of an ordinary file. */
+    else if (DenseReadCalls == 2) {
+      LARGE_INTEGER Zero = {0};
+      DWORD Written;
+      if (!SetFilePointerEx(DenseGrowthWriter, Zero, NULL, FILE_END) ||
+          !WriteFile(DenseGrowthWriter, "+tail", 5, &Written, NULL) || Written != 5) {
+        SetLastError(ERROR_WRITE_FAULT);
+        return FALSE;
+      }
+    }
+  }
+  return ReadFile(File, Buffer, Length, Read, Overlapped);
+}
+
 static BOOL FailStagedDacl, SawStagedDacl;
 
 static BOOL WINAPI TestSetKernelSecurity(HANDLE Handle, SECURITY_INFORMATION Info,
@@ -329,6 +350,7 @@ static NTSTATUS TestCreateDiagnosticFilesystem(PWSTR Device,
 #define FspFileSystemCreate TestCreateDiagnosticFilesystem
 #define DeviceIoControl TestDeviceIoControl
 #define wmain OverlayProductionMain
+#define ReadFile TestReadFile
 #define WriteFile TestWriteFile
 #define MoveFileExW TestMoveFileEx
 #define CreateFileW TestCreateFile
@@ -363,6 +385,7 @@ static NTSTATUS TestCreateDiagnosticFilesystem(PWSTR Device,
 #undef CreateDirectoryW
 #undef CreateFileW
 #undef MoveFileExW
+#undef ReadFile
 #undef WriteFile
 #undef wmain
 
@@ -398,6 +421,7 @@ static BOOL ProbeHandleId(HANDLE H, ULONGLONG *Id) {
 #include "directory-metadata-probe.h"
 
 #include "sparse-probe.h"
+#include "dense-read-probe.h"
 #include "large-offset-probe.h"
 #include "purge-mapping-probe.h"
 #include "map-paging-probe.h"
@@ -679,6 +703,8 @@ int wmain(int argc, wchar_t **argv) {
       Result = TestRenameLateLowerDirectory();
     } else if (!wcscmp(argv[3], L"copy-directory-time")) {
       Result = TestCopyDirectoryMetadata();
+    } else if (!wcscmp(argv[3], L"copy-short-read-grow")) {
+      Result = TestDenseReadProgress();
     } else if (!wcscmp(argv[3], L"copy-sparse-failure-retry")) {
       Result = TestSparseFailureRetry();
     } else if (!wcscmp(argv[3], L"copy-stream-failure")) {

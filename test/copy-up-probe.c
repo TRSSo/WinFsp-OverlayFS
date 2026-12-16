@@ -2282,6 +2282,14 @@ static int TestRestrictedUpper(PCWSTR Mount, PCWSTR Upper) {
 }
 
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 3 && !wcscmp(argv[1], L"--clean-copy-stages")) {
+    g_UpperRoot = NormalizeRootDir(argv[2]);
+    if (!g_UpperRoot)
+      return 3;
+    CleanCopyStages();
+    free(g_UpperRoot);
+    return 0;
+  }
   if (argc == 4 && !wcscmp(argv[1], L"--restricted-upper"))
     return TestRestrictedUpper(argv[2], argv[3]);
   if (argc == 4 && !wcscmp(argv[1], L"--overlay-volume"))
@@ -2422,7 +2430,7 @@ int wmain(int argc, wchar_t **argv) {
   if (!Ready || !Resume)
     return 4;
   FailSecondWrite = wcscmp(argv[6], L"error") == 0;
-  PauseDirectoryPublish = wcscmp(argv[6], L"directory-abort") == 0;
+  PauseDirectoryPublish = wcscmp(argv[6], L"directory-pause") == 0;
   PWSTR Src = StrCat3(g_LowerRoot, L"\\", argv[3]);
   PWSTR Dst = StrCat3(g_UpperRoot, L"\\", argv[3]);
   if (!Src || !Dst)

@@ -30,6 +30,7 @@ function Test-RestrictedUpper {
     & $copyProbe '--native-ea' 'set' (Join-Path $lower 'with-ea')
     if ($LASTEXITCODE -ne 0) { throw 'Could not initialize lower EA fixture' }
     [IO.File]::WriteAllText((Join-Path $backing '.ready'), 'ready')
+    [IO.File]::WriteAllText((Join-Path $backing 'plain-upper'), 'upper')
     $pass = Start-Filesystem $exe @('-p', $backing, '-m', 'P:')
     try {
         Wait-Path 'P:\.ready' $pass

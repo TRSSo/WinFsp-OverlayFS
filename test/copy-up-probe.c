@@ -2241,7 +2241,7 @@ static int TestRestrictedUpper(PCWSTR Mount, PCWSTR Upper) {
     return 212;
 
   PWSTR Ads = StrCat2(Mount, L"\\with-stream:payload");
-  PWSTR Plain = StrCat2(Mount, L"\\plain");
+  PWSTR Plain = StrCat2(Mount, L"\\plain-upper");
   PWSTR EaFile = StrCat2(Mount, L"\\with-ea");
   if (!Ads || !Plain || !EaFile || !LoadEaFunctions())
     return 213;
@@ -2250,8 +2250,8 @@ static int TestRestrictedUpper(PCWSTR Mount, PCWSTR Upper) {
     CloseHandle(H);
     return 214;
   }
-  /* Query a lower file with known EAs. Setting on the plain file must
-     be rejected before it can trigger a copy-up. */
+  /* Query a lower file with real EAs; set on an already-upper file so
+     a denied request cannot be confused with access or copy-up failure. */
   BYTE Entry[] = {0,0,0,0, 0,4,1,0, 'T','E','S','T',0, 1};
   IO_STATUS_BLOCK Io = {0};
   H = CreateFileW(EaFile, FILE_READ_EA | SYNCHRONIZE, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
@@ -2260,9 +2260,7 @@ static int TestRestrictedUpper(PCWSTR Mount, PCWSTR Upper) {
   ULONG Buffer[64];
   NTSTATUS Query = g_QueryEa(H, &Io, Buffer, sizeof Buffer, FALSE, NULL, 0, NULL, TRUE);
   CloseHandle(H);
-  /* No FILE_WRITE_EA here: the frontend rejects a write EA request on this
-     volume before checking the access mask (and we avoid a write open). */
-  H = CreateFileW(Plain, FILE_READ_EA | SYNCHRONIZE, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  H = CreateFileW(Plain, FILE_WRITE_EA | SYNCHRONIZE, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
   if (H == INVALID_HANDLE_VALUE)
     return 215;
   NTSTATUS Set = g_SetEa(H, &Io, Entry, sizeof Entry);
@@ -2273,7 +2271,7 @@ static int TestRestrictedUpper(PCWSTR Mount, PCWSTR Upper) {
   free(Plain);
   free(Ads);
   return Query == STATUS_INVALID_DEVICE_REQUEST &&
-      (Set == STATUS_INVALID_DEVICE_REQUEST || Set == STATUS_ACCESS_DENIED) ? 0 : 216;
+      Set == STATUS_INVALID_DEVICE_REQUEST ? 0 : 216;
 }
 
 int wmain(int argc, wchar_t **argv) {

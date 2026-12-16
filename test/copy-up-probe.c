@@ -1599,23 +1599,30 @@ static int NativeEaProbe(PCWSTR Mode, PCWSTR Path) {
 
 static int TestNativeLinkEa(PCWSTR Path) {
   BYTE Entry[] = {0,0,0,0, 0,3,1,0, 'E','A','1',0, 42};
-  HANDLE H = CreateFileW(Path, FILE_READ_EA | FILE_WRITE_EA, OVL_SHARE, NULL, OPEN_EXISTING,
+  HANDLE H = CreateFileW(Path, FILE_READ_ATTRIBUTES | FILE_READ_EA | FILE_WRITE_EA,
+                          OVL_SHARE, NULL, OPEN_EXISTING,
                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
   if (H == INVALID_HANDLE_VALUE) {
     fprintf(stderr, "Cannot open NTFS link itself for EA: %lu\n", GetLastError());
     return 225;
   }
+  FILE_ATTRIBUTE_TAG_INFO Tag;
   IO_STATUS_BLOCK Io = {0};
+  BYTE Buffer[256] = {0};
   NTSTATUS Set = g_SetEa(H, &Io, Entry, sizeof Entry);
-  BYTE Buffer[256];
   Io.Information = 0;
   NTSTATUS Query = g_QueryEa(H, &Io, Buffer, sizeof Buffer, FALSE, NULL, 0, NULL, TRUE);
-  CloseHandle(H);
+  BOOL Good = NT_SUCCESS(Set) && NT_SUCCESS(Query) && Io.Information >= sizeof Entry &&
+      !memcmp(Entry, Buffer, sizeof Entry) &&
+      GetFileInformationByHandleEx(H, FileAttributeTagInfo, &Tag, sizeof Tag) &&
+      Tag.ReparseTag == IO_REPARSE_TAG_SYMLINK;
   printf("Native NTFS link EA: set=%08lX query=%08lX bytes=%llu\n",
          (ULONG)Set, (ULONG)Query, (unsigned long long)Io.Information);
-  return !NT_SUCCESS(Set) && Set != STATUS_ACCESS_DENIED &&
-      (Query == STATUS_NO_EAS_ON_FILE || Query == STATUS_EAS_NOT_SUPPORTED ||
-       (NT_SUCCESS(Query) && !Io.Information)) ? 0 : 226;
+  /* Leave the link fixture unchanged for the independent DACL move check. */
+  Entry[6] = 0;
+  Set = g_SetEa(H, &Io, Entry, sizeof Entry - 1);
+  CloseHandle(H);
+  return Good && NT_SUCCESS(Set) ? 0 : 226;
 }
 
 /* The DwarFS fixture has one or more real entries. Match the full list

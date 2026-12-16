@@ -22,6 +22,12 @@
   X(UpperAttrs, "Attributes.upper") \
   X(LowerAttrs, "Attributes.lower") \
   X(OtherAttrs, "Attributes.other") \
+  X(OpenLowerParentAttrs, "Open.lower_parent_attrs") \
+  X(OpenLowerLeafAttrs, "Open.lower_leaf_attrs") \
+  X(SecurityLowerParentAttrs, "SecurityByName.lower_parent_attrs") \
+  X(SecurityLowerLeafAttrs, "SecurityByName.lower_leaf_attrs") \
+  X(OpenLowerHandle, "Open.lower_handle") \
+  X(SecurityLowerHandle, "SecurityByName.lower_handle") \
   X(HandleInfo, "Handle.basic_info") \
   X(Allocation, "Handle.allocation_info") \
   X(NormalizedName, "Handle.normalized_name") \
@@ -50,6 +56,8 @@ typedef struct {
 static BUCKET Profile[BucketCount];
 static volatile LONG Enabled;
 static __declspec(thread) BOOL InOpen, InDirectory;
+static __declspec(thread) PCWSTR CallbackName;
+static __declspec(thread) BOOL InSecurityByName;
 static HANDLE Command, Ack;
 static PCWSTR ReportPath;
 
@@ -125,38 +133,69 @@ static BOOL UnderRoot(PCWSTR Path, PCWSTR Root) {
          (Root[Len - 1] == L'\\' || Path[Len] == L'\\' || !Path[Len]);
 }
 
+/* These detail rows are a breakdown of the original total, not additional
+   time. Compare against the callback name to distinguish ancestors from leaf
+   operations without relying on particular benchmark filenames. */
+static void RecordCallbackLower(PCWSTR Path, LONGLONG Delta, BOOL Attribute) {
+  if (!CallbackName || !UnderRoot(Path, g_LowerRoot))
+    return;
+  PCWSTR Relative = Path + wcslen(g_LowerRoot);
+  PCWSTR Name = CallbackName;
+  if (*Name == L'\\') Name++;
+  if (*Relative == L'\\') Relative++;
+
+  BUCKET_ID Id;
+  if (!Attribute) {
+    Id = InSecurityByName ? SecurityLowerHandle : OpenLowerHandle;
+  } else if (_wcsicmp(Relative, Name) == 0) {
+    Id = InSecurityByName ? SecurityLowerLeafAttrs : OpenLowerLeafAttrs;
+  } else {
+    SIZE_T Length = wcslen(Relative);
+    if (Length >= wcslen(Name) || Name[Length] != L'\\' ||
+        _wcsnicmp(Relative, Name, Length) != 0)
+      return;
+    Id = InSecurityByName ? SecurityLowerParentAttrs : OpenLowerParentAttrs;
+  }
+  InterlockedIncrement64(&Profile[Id].Calls);
+  InterlockedAdd64(&Profile[Id].Ticks, Delta);
+}
+
 /* Classification and counter updates happen outside the timed API. Preserve
    GetLastError because caller code maps errors to NTSTATUS. */
 #define TIMED_BEGIN LONGLONG Start = Begin()
-#define TIMED_END(Id) do {                         \
+#define TIMED_END_DETAIL(Id, Detail) do {                         \
     if (Start) {                                  \
       DWORD Error = GetLastError();               \
       LONGLONG Delta = Now() - Start;              \
       BUCKET_ID Which = (Id);                      \
       InterlockedIncrement64(&Profile[Which].Calls); \
       InterlockedAdd64(&Profile[Which].Ticks, Delta); \
+      Detail;                                     \
       SetLastError(Error);                        \
     }                                             \
   } while (0)
+#define TIMED_END(Id) TIMED_END_DETAIL(Id, (void)0)
 
 static HANDLE WINAPI ProfileCreateFile(PCWSTR Path, DWORD Access, DWORD Share,
     LPSECURITY_ATTRIBUTES Security, DWORD Disposition, DWORD Flags, HANDLE Template) {
   TIMED_BEGIN;
   HANDLE H = CreateFileW(Path, Access, Share, Security, Disposition, Flags, Template);
-  TIMED_END(InOpen && Access == READ_CONTROL && Disposition == OPEN_EXISTING ? CopySecurity :
+  TIMED_END_DETAIL(InOpen && Access == READ_CONTROL && Disposition == OPEN_EXISTING ? CopySecurity :
             InOpen && (Flags & FILE_FLAG_SEQUENTIAL_SCAN) && UnderRoot(Path, g_LowerRoot) ? CopySource :
             InOpen && Disposition == CREATE_NEW && UnderRoot(Path, g_UpperRoot) ? CopyStage :
             UnderRoot(Path, g_UpperRoot) ? UpperOpen :
-            UnderRoot(Path, g_LowerRoot) ? LowerOpen : OtherOpen);
+            UnderRoot(Path, g_LowerRoot) ? LowerOpen : OtherOpen,
+            RecordCallbackLower(Path, Delta, FALSE));
   return H;
 }
 
 static DWORD WINAPI ProfileAttributes(PCWSTR Path) {
   TIMED_BEGIN;
   DWORD Result = GetFileAttributesW(Path);
-  TIMED_END(UnderRoot(Path, g_UpperRoot) ?
+  TIMED_END_DETAIL(UnderRoot(Path, g_UpperRoot) ?
                 (wcsstr(Path, L"\\" WHITEOUT_DIR L"\\") ? Whiteout : UpperAttrs) :
-            UnderRoot(Path, g_LowerRoot) ? LowerAttrs : OtherAttrs);
+            UnderRoot(Path, g_LowerRoot) ? LowerAttrs : OtherAttrs,
+            RecordCallbackLower(Path, Delta, TRUE));
   return Result;
 }
 
@@ -226,8 +265,10 @@ static NTSTATUS ProfileOpen(FSP_FILE_SYSTEM *Fs, PCWSTR Name, UINT32 Options,
                             UINT32 Granted, PVOID *Context, FSP_FSCTL_FILE_INFO *Info) {
   LONGLONG Start = Begin();
   InOpen = !!Start;
+  CallbackName = Start ? Name : NULL;
   NTSTATUS R = OvlOpen(Fs, Name, Options, Granted, Context, Info);
   InOpen = FALSE;
+  CallbackName = NULL;
   Record(CallbackOpen, Start);
   return R;
 }
@@ -235,7 +276,11 @@ static NTSTATUS ProfileOpen(FSP_FILE_SYSTEM *Fs, PCWSTR Name, UINT32 Options,
 static NTSTATUS ProfileSecurityByName(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PUINT32 Attr,
                                      PSECURITY_DESCRIPTOR Desc, SIZE_T *Size) {
   LONGLONG Start = Begin();
+  InSecurityByName = !!Start;
+  CallbackName = Start ? Name : NULL;
   NTSTATUS R = OvlGetSecurityByName(Fs, Name, Attr, Desc, Size);
+  CallbackName = NULL;
+  InSecurityByName = FALSE;
   Record(CallbackSecurity, Start);
   return R;
 }

@@ -1,0 +1,78 @@
+/* Compare live mappings after POSIX unlink and same-name replacement.
+   The second page is not touched through the view until after unlink. */
+static int TestPurgeMappedUnlink(PCWSTR Path, PCWSTR Label, BOOL Writable) {
+  BYTE Seed[8192] = {0};
+  Seed[0] = 'A';
+  Seed[4096] = 'B';
+  HANDLE File = INVALID_HANDLE_VALUE, Section = NULL, New = INVALID_HANDLE_VALUE;
+  volatile BYTE *View = NULL;
+  DWORD Count, Disposition = 3; /* DELETE | POSIX_SEMANTICS */
+  DWORD Result = 1;
+  File = CreateFileW(Path, GENERIC_READ | GENERIC_WRITE | DELETE, OVL_SHARE,
+                     NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (File == INVALID_HANDLE_VALUE ||
+      !WriteFile(File, Seed, sizeof Seed, &Count, NULL) || Count != sizeof Seed ||
+      !FlushFileBuffers(File))
+    goto Done;
+  Section = CreateFileMappingW(File, NULL, Writable ? PAGE_READWRITE : PAGE_READONLY, 0, 0, NULL);
+  if (!Section)
+    goto Done;
+  View = MapViewOfFile(Section, Writable ? FILE_MAP_WRITE : FILE_MAP_READ, 0, 0, sizeof Seed);
+  if (!View || View[0] != 'A')
+    goto Done;
+  if (Writable)
+    View[0] = 'D';
+
+  if (!SetFileInformationByHandle(File, FileDispositionInfoEx, &Disposition, sizeof Disposition)) {
+    DWORD Error = GetLastError();
+    if (Error != ERROR_ACCESS_DENIED && Error != ERROR_SHARING_VIOLATION &&
+        Error != ERROR_USER_MAPPED_FILE)
+      goto Done;
+    printf("Mapped unlink control %ls %s: delete rejected (Win32 %lu)\n",
+           Label, Writable ? "dirty" : "clean", Error);
+    Result = 0;
+    goto Done;
+  }
+  CloseHandle(File);
+  File = INVALID_HANDLE_VALUE;
+
+  BYTE First = 0, Second = 0, Replacement = 'N', Actual;
+  DWORD Fault = 0, FlushError = 0;
+  New = CreateFileW(Path, GENERIC_READ | GENERIC_WRITE, OVL_SHARE,
+                    NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (New == INVALID_HANDLE_VALUE ||
+      !WriteFile(New, &Replacement, 1, &Count, NULL) || Count != 1)
+    goto Done;
+
+  __try {
+    First = View[0];
+    Second = View[4096];
+    if (Writable) {
+      View[1] = 'E';
+      if (!FlushViewOfFile((PCVOID)View, 2))
+        FlushError = GetLastError();
+    }
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    Fault = GetExceptionCode();
+  }
+
+  printf("Mapped unlink control %ls %s: name reused, first=%u second=%u fault=%08lX flush=%lu\n",
+         Label, Writable ? "dirty" : "clean", First, Second, Fault, FlushError);
+  if (SetFilePointer(New, 0, NULL, FILE_BEGIN) != 0 ||
+      !ReadFile(New, &Actual, 1, &Count, NULL) || Count != 1 || Actual != Replacement)
+    goto Done;
+  Result = 0;
+
+Done:
+  if (Result)
+    fprintf(stderr, "Mapped unlink control %ls %ls failed: Win32 %lu\n", Label, Path, GetLastError());
+  if (New != INVALID_HANDLE_VALUE)
+    CloseHandle(New);
+  if (View)
+    UnmapViewOfFile((PCVOID)View);
+  if (Section)
+    CloseHandle(Section);
+  if (File != INVALID_HANDLE_VALUE)
+    CloseHandle(File);
+  return Result;
+}

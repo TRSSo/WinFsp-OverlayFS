@@ -386,6 +386,10 @@ try {
         }
     }
 
+    & (Join-Path $PSScriptRoot 'directory-batch.ps1') -OverlayPath $OverlayPath `
+        -ProfilePath $profileBinaries.current -Lower $mounts.direct -Upper (Join-Path $WorkDir 'current-upper') `
+        -Mount $mounts.current -Sdk $Sdk -WorkDir (Join-Path $WorkDir 'directory-batch') `
+        -ResultPath ([IO.Path]::ChangeExtension($ResultPath, '.profile-directory-batch.csv'))
 } finally {
     for ($i = $processes.Count - 1; $i -ge 0; $i--) {
         $process = $processes[$i]

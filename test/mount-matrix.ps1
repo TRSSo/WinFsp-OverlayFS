@@ -169,7 +169,8 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             Write-Host "PASS $Label / $phase (lower preserved)"
             if ($phase -eq 'write') {
                 Test-AtomicCopyUp $mount $Upper $Lower $copyProbe $Label
-                Test-AbortedDirectoryCopy $mount $Upper $Lower $copyProbe $Label
+                Test-PausedDirectoryCopy $mount $Upper $Lower $copyProbe $Label
+                Test-PausedDirectoryCopy $mount $Upper $Lower $copyProbe $Label -Abort
                 & $copyProbe '--guid-identity' (Join-Path $mount 'guid-identity-probe')
                 if ($LASTEXITCODE -ne 0) { throw "GUID reparse identity test failed: $LASTEXITCODE" }
                 Write-Host "PASS GUID tag and ownership checks / $Label"

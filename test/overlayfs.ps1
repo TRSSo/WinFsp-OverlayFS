@@ -368,9 +368,9 @@ function Test-AtomicCopyUp([string] $Mount, [string] $Upper, [string] $Lower,
     }
 }
 
-function Test-AbortedDirectoryCopy([string] $Mount, [string] $Upper, [string] $Lower,
-                                   [string] $Probe, [string] $Label) {
-    $name = 'dir-copy-abort'
+function Test-PausedDirectoryCopy([string] $Mount, [string] $Upper, [string] $Lower,
+                                  [string] $Probe, [string] $Label, [switch] $Abort) {
+    $name = if ($Abort) { 'dir-copy-abort' } else { 'dir-copy-published' }
     $source = Join-Path $Lower $name
     $stageName = Get-CopyStageName
     $stage = Join-Path $Upper $stageName
@@ -381,7 +381,7 @@ function Test-AbortedDirectoryCopy([string] $Mount, [string] $Upper, [string] $L
     $resume = [Threading.EventWaitHandle]::new($false, 'ManualReset', $resumeName)
     $worker = $null
     try {
-        $worker = Start-Filesystem $Probe @($Lower, $Upper, $name, $readyName, $resumeName, 'directory-abort')
+        $worker = Start-Filesystem $Probe @($Lower, $Upper, $name, $readyName, $resumeName, 'directory-pause')
         if (!$ready.WaitOne(10000)) { throw "$Label did not reach directory publication" }
         $staged = @([IO.Directory]::GetDirectories($stage, '*.dir'))
         if ($staged.Count -ne 1 -or
@@ -393,10 +393,29 @@ function Test-AbortedDirectoryCopy([string] $Mount, [string] $Upper, [string] $L
         if ($LASTEXITCODE -ne 0) { throw "$Label did not reach publication with complete directory EAs" }
         Assert-Content $Mount "$name\child.txt" 'lower child'
 
-        $worker.Kill()
-        if (!$worker.WaitForExit(10000) -or ![IO.Directory]::Exists($staged[0]) -or
-            [IO.Directory]::Exists((Join-Path $Upper $name))) {
-            throw "$Label did not leave exactly the unpublished staging directory after interruption"
+        if ($Abort) {
+            $worker.Kill()
+            if (!$worker.WaitForExit(10000) -or ![IO.Directory]::Exists($staged[0]) -or
+                [IO.Directory]::Exists((Join-Path $Upper $name))) {
+                throw "$Label did not leave the unpublished staging directory after interruption"
+            }
+        } else {
+            # A closed sibling proves the same cleanup used at startup actually ran.
+            $abandoned = Join-Path $stage '00000000-0000000000000000-00000000.dir'
+            $null = [IO.Directory]::CreateDirectory($abandoned)
+            & $Probe '--clean-copy-stages' $Upper
+            if ($LASTEXITCODE -ne 0 -or [IO.Directory]::Exists($abandoned) -or
+                ![IO.Directory]::Exists($staged[0]) -or $worker.HasExited) {
+                throw "$Label did not distinguish active directory copy-up from abandoned staging"
+            }
+            $null = $resume.Set()
+            if (!$worker.WaitForExit(10000) -or $worker.ExitCode -ne 0 -or
+                [IO.Directory]::Exists($staged[0]) -or
+                ![IO.Directory]::Exists((Join-Path $Upper $name))) {
+                throw "$Label could not publish the active directory after recovery"
+            }
+            & $Probe '--match-eas' $source (Join-Path $Upper $name)
+            if ($LASTEXITCODE -ne 0) { throw "$Label recovery changed the live directory's EAs" }
         }
     } finally {
         $null = $resume.Set()
@@ -404,8 +423,12 @@ function Test-AbortedDirectoryCopy([string] $Mount, [string] $Upper, [string] $L
         $ready.Dispose()
         $resume.Dispose()
     }
-    [IO.File]::WriteAllText((Join-Path $Mount 'dir-copy-published\new.txt'), 'upper child')
-    Write-Host "PASS interrupted directory copy before publication / $Label"
+    if ($Abort) {
+        Write-Host "PASS interrupted directory copy before publication / $Label"
+    } else {
+        [IO.File]::WriteAllText((Join-Path $Mount "$name\new.txt"), 'upper child')
+        Write-Host "PASS recovery leaves active directory copy-up intact / $Label"
+    }
 }
 
 function Get-CopyStageName {

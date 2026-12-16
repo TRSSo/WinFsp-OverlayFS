@@ -292,7 +292,7 @@ static NTSTATUS OvlCreate(FSP_FILE_SYSTEM *Fs, PCWSTR FileName, UINT32 Options,
                           UINT32 Access, UINT32 Attr, PSECURITY_DESCRIPTOR Sd,
                           UINT64 Allocation, PVOID *Context,
                           FSP_FSCTL_FILE_INFO *Info) {
-  return OvlCreateCore(Fs, Options, Access, Attr, Sd, Allocation, NULL, 0, Context, Info);
+  return OvlCreateCore(Fs, FileName, Options, Access, Attr, Sd, Allocation, NULL, 0, Context, Info);
 }
 
 /* Preserve FILE_NO_EA_KNOWLEDGE for existing objects, before copy-up. */

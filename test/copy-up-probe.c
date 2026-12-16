@@ -424,6 +424,26 @@ static int TestRenameHandle(void) {
   return 0;
 }
 
+/* Retry must reproduce the full ordered list, not identical padding or
+   transient backing metadata across two independent directory reads. */
+static BOOL SameDirectoryNames(const BYTE *Before, const BYTE *After, ULONG Bytes, BOOL WithoutIds) {
+  const ULONG Header = FIELD_OFFSET(FSP_FSCTL_DIR_INFO, FileNameBuf);
+  for (ULONG Offset = 0; Offset + sizeof(UINT16) <= Bytes;) {
+    const FSP_FSCTL_DIR_INFO *A = (PVOID)(Before + Offset);
+    const FSP_FSCTL_DIR_INFO *B = (PVOID)(After + Offset);
+    if (A->Size != B->Size)
+      return FALSE;
+    if (!A->Size)
+      return Offset + sizeof(UINT16) == Bytes;
+    if (A->Size < Header || A->Size > Bytes - Offset ||
+        (WithoutIds && B->FileInfo.IndexNumber) ||
+        memcmp(A->FileNameBuf, B->FileNameBuf, A->Size - Header))
+      return FALSE;
+    Offset += FSP_FSCTL_DEFAULT_ALIGN_UP(A->Size);
+  }
+  return FALSE;
+}
+
 static int TestDirectoryReadFailure(BOOL Upper) {
   OVL_DESC Desc = {0};
   Desc.UpperExists = Upper;
@@ -447,7 +467,7 @@ static int TestDirectoryReadFailure(BOOL Upper) {
 
   R = OvlReadDirectory(NULL, &Desc, NULL, Marker, After, sizeof After, &Bytes);
   FspFileSystemDeleteDirectoryBuffer(&Desc.DirBuffer);
-  if (!NT_SUCCESS(R) || Bytes != Size || memcmp(Before, After, Size)) {
+  if (!NT_SUCCESS(R) || Bytes != Size || !SameDirectoryNames(Before, After, Bytes, FALSE)) {
     fprintf(stderr, "Directory retry reused a partial snapshot: upper=%d status=0x%08lX bytes=%lu expected=%lu\n",
             Upper, (ULONG)R, Bytes, Size);
     return 15;
@@ -457,7 +477,7 @@ static int TestDirectoryReadFailure(BOOL Upper) {
   R = OvlReadDirectory(NULL, &Desc, NULL, Marker, After, sizeof After, &Bytes);
   DenyDirectoryIds = FALSE;
   FspFileSystemDeleteDirectoryBuffer(&Desc.DirBuffer);
-  if (!NT_SUCCESS(R) || Bytes != Size || ((FSP_FSCTL_DIR_INFO *)After)->FileInfo.IndexNumber) {
+  if (!NT_SUCCESS(R) || Bytes != Size || !SameDirectoryNames(Before, After, Bytes, TRUE)) {
     fprintf(stderr, "Directory fallback did not preserve the listing without IDs: status=0x%08lX bytes=%lu\n",
             (ULONG)R, Bytes);
     return 15;

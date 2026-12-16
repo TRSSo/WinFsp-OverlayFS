@@ -49,7 +49,7 @@ static int TestPurgeMappedUnlink(PCWSTR Path, PCWSTR Label, BOOL Writable) {
     Second = View[4096];
     if (Writable) {
       View[1] = 'E';
-      if (!FlushViewOfFile((PCVOID)View, 2))
+      if (!FlushViewOfFile((LPCVOID)View, 2))
         FlushError = GetLastError();
     }
   } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -69,7 +69,7 @@ Done:
   if (New != INVALID_HANDLE_VALUE)
     CloseHandle(New);
   if (View)
-    UnmapViewOfFile((PCVOID)View);
+    UnmapViewOfFile((LPCVOID)View);
   if (Section)
     CloseHandle(Section);
   if (File != INVALID_HANDLE_VALUE)

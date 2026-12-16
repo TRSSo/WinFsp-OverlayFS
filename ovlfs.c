@@ -380,6 +380,10 @@ static BOOLEAN IsBackingRootPath(PCWSTR Path, PCWSTR Root) {
          (!Path[Length] || (Path[Length] == L'\\' && !Path[Length + 1]));
 }
 
+static UINT32 WriteThroughOption(const OVL_DESC *Desc) {
+  return Desc->WriteThrough ? FILE_WRITE_THROUGH : 0;
+}
+
 /* 打开底层 NTFS 文件或目录句柄 */
 static HANDLE OpenUnderlying(PCWSTR Path, BOOLEAN IsDir, UINT32 Access,
                              UINT32 CreateOptions) {
@@ -1422,7 +1426,8 @@ static NTSTATUS StageLowerLink(const OVL_DESC *Desc, PVOID Data, DWORD Size,
   HANDLE H = INVALID_HANDLE_VALUE;
   PWSTR StagePath = NULL;
   DWORD Flags = FILE_FLAG_OPEN_REPARSE_POINT |
-      ((Desc->GrantedAccess & SYNCHRONIZE) ? 0 : FILE_FLAG_OVERLAPPED);
+      ((Desc->GrantedAccess & SYNCHRONIZE) ? 0 : FILE_FLAG_OVERLAPPED) |
+      (Desc->WriteThrough ? FILE_FLAG_WRITE_THROUGH : 0);
   DWORD Access = Desc->GrantedAccess | FILE_WRITE_ATTRIBUTES | DELETE |
       (EaLength ? FILE_WRITE_EA : 0);
   for (int i = 0; i < 16; ++i) {
@@ -1432,8 +1437,8 @@ static NTSTATUS StageLowerLink(const OVL_DESC *Desc, PVOID Data, DWORD Size,
       break;
     }
     if (Desc->IsDirectory) {
-      R = CreateBackingFile(Path, FILE_DIRECTORY_FILE, Access, FILE_ATTRIBUTE_NORMAL,
-                            &Sd, 0, NULL, 0, OVL_SHARE, &H);
+      R = CreateBackingFile(Path, FILE_DIRECTORY_FILE | WriteThroughOption(Desc),
+                            Access, FILE_ATTRIBUTE_NORMAL, &Sd, 0, NULL, 0, OVL_SHARE, &H);
     } else {
       H = CreateFileW(Path, Access, OVL_SHARE, &Sa, CREATE_NEW, Flags, NULL);
       R = H == INVALID_HANDLE_VALUE ? W32Err(GetLastError()) : STATUS_SUCCESS;
@@ -1989,7 +1994,8 @@ static NTSTATUS EnsureUpperWritable(OVL_DESC *Desc) {
   R = CopyUpPath(Desc->LowerPath, Desc->UpperPath);
   if (!NT_SUCCESS(R))
     return R;
-  HANDLE Nh = OpenUnderlying(Desc->UpperPath, Desc->IsDirectory, Desc->GrantedAccess, 0);
+  HANDLE Nh = OpenUnderlying(Desc->UpperPath, Desc->IsDirectory, Desc->GrantedAccess,
+                             WriteThroughOption(Desc));
   if (Nh == INVALID_HANDLE_VALUE)
     return W32Err(GetLastError());
   CloseHandle(Desc->Handle);
@@ -3120,6 +3126,7 @@ static NTSTATUS OvlCreateCore(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   if (!d)
     return STATUS_NO_MEMORY;
   d->GrantedAccess = GrantedAccess;
+  d->WriteThrough = !!(CreateOptions & FILE_WRITE_THROUGH);
 
   SECURITY_ATTRIBUTES Sa = {sizeof Sa, SecurityDescriptor, FALSE};
   DWORD Flags = FileAttributes ? FileAttributes : FILE_ATTRIBUTE_NORMAL;
@@ -3407,7 +3414,7 @@ static NTSTATUS OvlOverwriteEx(FSP_FILE_SYSTEM *Fs, PVOID Context, UINT32 Attr,
   Size.QuadPart = (LONGLONG)Allocation;
   ULONG Access = Desc->GrantedAccess | (Replace ? DELETE : FILE_WRITE_DATA);
   ULONG Options = FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT |
-      (Desc->WriteThrough ? FILE_WRITE_THROUGH : 0);
+      WriteThroughOption(Desc);
   if (Access & SYNCHRONIZE)
     Options |= FILE_SYNCHRONOUS_IO_NONALERT;
   HANDLE H;
@@ -4316,7 +4323,8 @@ static NTSTATUS BindRenameDirectory(OVL_DESC *Desc) {
     if (!NT_SUCCESS(R))
       return R;
   }
-  HANDLE H = OpenUnderlying(Desc->UpperPath, TRUE, Desc->GrantedAccess, FILE_OPEN_REPARSE_POINT);
+  HANDLE H = OpenUnderlying(Desc->UpperPath, TRUE, Desc->GrantedAccess,
+                             FILE_OPEN_REPARSE_POINT | WriteThroughOption(Desc));
   if (H == INVALID_HANDLE_VALUE) {
     NTSTATUS R = W32Err(GetLastError());
     /* Keep a witness to a published copy if the requested open was denied. */
@@ -4463,7 +4471,8 @@ static NTSTATUS OvlRename(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   if (StagedLink) {
     R = StageLowerLink(Desc, StageData, (DWORD)LinkSize, &UpperHandle);
   } else if (!Desc->UpperExists) {
-    UpperHandle = OpenUnderlying(Desc->UpperPath, Desc->IsDirectory, Desc->GrantedAccess, 0);
+    UpperHandle = OpenUnderlying(Desc->UpperPath, Desc->IsDirectory, Desc->GrantedAccess,
+                                 WriteThroughOption(Desc));
     if (UpperHandle == INVALID_HANDLE_VALUE)
       R = W32Err(GetLastError());
   }

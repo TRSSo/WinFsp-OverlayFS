@@ -495,6 +495,14 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-MergedDirectoryMove $mount $Upper $Lower $phase
                 Test-RenamePublication $mount $Upper $Lower $copyProbe $phase
                 if ($phase -eq 'write') {
+                    & $copyProbe $Lower $Upper 'write-through-rebind'
+                    if ($LASTEXITCODE -ne 0) { throw "Write-through rename rebind failed: $LASTEXITCODE" }
+                }
+                foreach ($writeMode in 0,1) {
+                    Assert-Content $mount "write-mode-file-$writeMode-moved" 'lower mode file'
+                    Assert-Content $mount "write-mode-dir-$writeMode-moved\child.txt" 'lower mode child'
+                }
+                if ($phase -eq 'write') {
                     $lateSrc = Join-Path $Upper 'rename-late-source'
                     $null = [IO.Directory]::CreateDirectory($lateSrc)
                     [IO.File]::WriteAllText((Join-Path $lateSrc 'from-upper.txt'), 'upper source')
@@ -600,6 +608,11 @@ try {
         [IO.File]::WriteAllText((Join-Path $dir 'child.txt'), 'lower case child')
     }
     New-PosixSeed $seed
+    foreach ($writeMode in 0,1) {
+        [IO.File]::WriteAllText((Join-Path $seed "write-mode-file-$writeMode"), 'lower mode file')
+        $modeDir = [IO.Directory]::CreateDirectory((Join-Path $seed "write-mode-dir-$writeMode")).FullName
+        [IO.File]::WriteAllText((Join-Path $modeDir 'child.txt'), 'lower mode child')
+    }
     $lateTarget = Join-Path $seed 'rename-late-target'
     $null = [IO.Directory]::CreateDirectory($lateTarget)
     [IO.File]::WriteAllText((Join-Path $lateTarget 'from-lower.txt'), 'lower destination')

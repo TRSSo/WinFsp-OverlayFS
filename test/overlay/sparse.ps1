@@ -99,6 +99,24 @@ function Test-DwarfsLargeFile($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $CopyProbe
     if ($LASTEXITCODE -ne 0) { throw "Could not create large-file DwarFS image: $LASTEXITCODE" }
     if ((Get-Item -LiteralPath $image).Length -gt 16MB) { throw 'Large-file DwarFS fixture is unexpectedly large' }
     $hash = (Get-FileHash -LiteralPath $image).Hash
+
+    $nativeUpper = [IO.Directory]::CreateDirectory((Join-Path $Root 'large-map-ntfs-control-upper')).FullName
+    & $CopyProbe '--compressed-upper-setup' $nativeUpper
+    if ($LASTEXITCODE -ne 0) { throw 'Could not enable compression for native mapping control' }
+    & $CopyProbe '--native-large-map-control' (Join-Path $nativeUpper 'native-control.bin')
+    if ($LASTEXITCODE -ne 0) { throw 'Native NTFS warm mapping control failed' }
+    Write-Host 'PASS native NTFS warmed mapping returns the newly written byte'
+    $control = Join-Path $Root 'large-map-ntfs-control-view'
+    $controlFile = Join-Path $control $largeFileLeaf
+    $controlProcess = Start-Filesystem $OverlayExe @('-l', $seed, '-u', $nativeUpper, '-m', $control)
+    try {
+        Wait-Path $controlFile $controlProcess
+        & $CopyProbe '--ntfs-copy-up-map-control' $controlFile (Join-Path $seed $largeFileLeaf) (Join-Path $nativeUpper $largeFileLeaf)
+        if ($LASTEXITCODE -ne 0) { throw 'NTFS-to-NTFS copy-up mapping control failed' }
+    } finally {
+        Stop-Filesystem $controlProcess
+    }
+    Wait-Path $controlFile $null -Unmounted
     $lower = Join-Path $Root 'dwarfs-large-lower'
     $lowerFile = Join-Path $lower $largeFileLeaf
     $dwarfsProcess = Start-Filesystem $Dwarfs @($image, 'dwarfs-large-lower', '-o', 'case_insensitive')

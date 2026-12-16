@@ -646,6 +646,17 @@ try {
     Get-PinnedFile "https://github.com/winfsp/winfsp/releases/download/$WinFspVersion/$WinFspArchive" $winfspZip $WinFspSha256
     Expand-Archive -LiteralPath $winfspZip -DestinationPath $winfspSuite
     $env:PATH = "$bin;$env:PATH"
+
+    $shutdownLower = [IO.Directory]::CreateDirectory((Join-Path $root 'shutdown-lower')).FullName
+    $shutdownUpper = [IO.Directory]::CreateDirectory((Join-Path $root 'shutdown-upper')).FullName
+    [IO.File]::WriteAllText((Join-Path $shutdownLower 'shutdown-seed.txt'), 'ready')
+    foreach ($mount in @((Join-Path $root 'shutdown-mount'), 'O:')) {
+        for ($cycle = 1; $cycle -le 2; $cycle++) {
+            & $copyProbe '--graceful-shutdown' $overlayExe $shutdownUpper $shutdownLower $mount
+            if ($LASTEXITCODE -ne 0) { throw "Graceful shutdown failed at $mount on cycle $cycle" }
+        }
+        Write-Host "PASS graceful CTRL_BREAK unmount and reuse of the same mount point / $mount"
+    }
     $winfspTestExe = Join-Path $winfspSuite 'winfsp-tests-x64.exe'
     function Test-DirectStreamOverwrite([string] $Mount, [string] $Label) {
         $work = Join-Path $Mount 'stream-overwrite-control'

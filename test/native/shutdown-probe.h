@@ -1,0 +1,91 @@
+/* Only the OverlayFS child belongs to the signalled console process group. */
+static int TestGracefulShutdown(PCWSTR Exe, PCWSTR Upper, PCWSTR Lower, PCWSTR Mount) {
+  WCHAR Marker[MAX_PATH * 2], Command[MAX_PATH * 8];
+  if (swprintf_s(Marker, ARRAYSIZE(Marker), L"%ls\\shutdown-seed.txt", Mount) < 0 ||
+      swprintf_s(Command, ARRAYSIZE(Command), L"\"%ls\" -u \"%ls\" -l \"%ls\" -m \"%ls\"",
+                 Exe, Upper, Lower, Mount) < 0)
+    return 1;
+
+  SECURITY_ATTRIBUTES Inherit = {sizeof Inherit, NULL, TRUE};
+  HANDLE ReadPipe = NULL, WritePipe = NULL;
+  if (!CreatePipe(&ReadPipe, &WritePipe, &Inherit, 0))
+    return 1;
+  SetHandleInformation(ReadPipe, HANDLE_FLAG_INHERIT, 0);
+  HANDLE Input = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             &Inherit, OPEN_EXISTING, 0, NULL);
+  PROCESS_INFORMATION Child = {0};
+  STARTUPINFOW Startup = {0};
+  Startup.cb = sizeof Startup;
+  Startup.dwFlags = STARTF_USESTDHANDLES;
+  Startup.hStdInput = Input;
+  Startup.hStdOutput = Startup.hStdError = WritePipe;
+  char Log[4096] = {0};
+  DWORD Used = 0, Code = 1, ThisProcess;
+  const char *Phase = "create console";
+  BOOL PrivateConsole = FALSE;
+  BOOL Passed = FALSE;
+  if (!GetConsoleProcessList(&ThisProcess, 1)) {
+    if (!AllocConsole())
+      goto Exit;
+    PrivateConsole = TRUE;
+  }
+  Phase = "start mount process";
+  if (Input == INVALID_HANDLE_VALUE ||
+      !CreateProcessW(Exe, Command, NULL, NULL, TRUE, CREATE_NEW_PROCESS_GROUP,
+                      NULL, NULL, &Startup, &Child))
+    goto Exit;
+  CloseHandle(WritePipe);
+  WritePipe = NULL;
+
+  Phase = "mount ready";
+  ULONGLONG Deadline = GetTickCount64() + 12000;
+  BOOL Ready = FALSE;
+  while (GetTickCount64() < Deadline &&
+         WaitForSingleObject(Child.hProcess, 0) == WAIT_TIMEOUT) {
+    DWORD Available, Count;
+    if (Used < sizeof Log - 1 &&
+        PeekNamedPipe(ReadPipe, NULL, 0, NULL, &Available, NULL) && Available) {
+      if (Available > sizeof Log - 1 - Used)
+        Available = (DWORD)sizeof Log - 1 - Used;
+      if (ReadFile(ReadPipe, Log + Used, Available, &Count, NULL))
+        Used += Count;
+    }
+    if (strstr(Log, "OverlayFS ") && GetFileAttributesW(Marker) != INVALID_FILE_ATTRIBUTES) {
+      Ready = TRUE;
+      break;
+    }
+    Sleep(40);
+  }
+  if (!Ready)
+    goto Exit;
+
+  Phase = "CTRL_BREAK and clean exit";
+  if (!GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, Child.dwProcessId) ||
+      WaitForSingleObject(Child.hProcess, 12000) != WAIT_OBJECT_0 ||
+      !GetExitCodeProcess(Child.hProcess, &Code) || Code != 0)
+    goto Exit;
+
+  Phase = "mount removed";
+  Passed = GetFileAttributesW(Marker) == INVALID_FILE_ATTRIBUTES;
+
+Exit:
+  if (!Passed)
+    fprintf(stderr, "Graceful shutdown at %ls: %s, child=%lu, Win32=%lu, output=%s\n",
+            Mount, Phase, Code, GetLastError(), Log);
+  if (Child.hProcess) {
+    if (WaitForSingleObject(Child.hProcess, 0) == WAIT_TIMEOUT) {
+      TerminateProcess(Child.hProcess, 1);
+      WaitForSingleObject(Child.hProcess, 5000);
+    }
+    CloseHandle(Child.hThread);
+    CloseHandle(Child.hProcess);
+  }
+  if (PrivateConsole)
+    FreeConsole();
+  if (Input != INVALID_HANDLE_VALUE)
+    CloseHandle(Input);
+  if (WritePipe)
+    CloseHandle(WritePipe);
+  CloseHandle(ReadPipe);
+  return Passed ? 0 : 1;
+}

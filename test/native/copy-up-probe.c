@@ -397,7 +397,11 @@ static BOOL SetDirectoryProbeEa(PCWSTR Path) {
 
 #include "layer-transition-probe.h"
 
+#include "shutdown-probe.h"
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 6 && !wcscmp(argv[1], L"--graceful-shutdown"))
+    return TestGracefulShutdown(argv[2], argv[3], argv[4], argv[5]);
   if (argc == 6 && !wcscmp(argv[1], L"--directory-copy-up-ids"))
     return LoadEaFunctions() && g_QueryDirectory ?
         TestFileIdsAfterCopy(argv[2], argv[3], argv[4], !wcscmp(argv[5], L"write")) : 150;

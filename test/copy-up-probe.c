@@ -2749,8 +2749,12 @@ static BOOL ExactDirectoryRecord(PCWSTR Path, PCWSTR Name, PLONGLONG Time, PLONG
                                (FILE_INFORMATION_CLASS)2, TRUE, &Exact, TRUE);
   CloseHandle(H);
   const FILE_FULL_DIR_INFO *Entry = (PVOID)Buffer;
+  /* These probes compare metadata through case-insensitive mounts;
+     exact queries can return a different spelling of the same name. */
   if (!NT_SUCCESS(R) || Io.Information < FIELD_OFFSET(FILE_FULL_DIR_INFO, FileName) + Length ||
-      Entry->FileNameLength != Length || memcmp(Entry->FileName, Name, Length)) {
+      Entry->FileNameLength != Length ||
+      CompareStringOrdinal(Entry->FileName, (int)(Length / sizeof(WCHAR)),
+                           Name, (int)(Length / sizeof(WCHAR)), TRUE) != CSTR_EQUAL) {
     if (EaSize)
       fprintf(stderr, "Exact directory EA %ls [%ls]: status=%08lX bytes=%llu\n",
               Path, Name, (ULONG)R, (unsigned long long)Io.Information);

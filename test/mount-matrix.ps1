@@ -790,6 +790,17 @@ public static class MatrixWinFsp {
                         if ($LASTEXITCODE -ne 0) { throw "Could not preserve NTFS streams on MemFS upper: $LASTEXITCODE" }
                         Assert-BackingStreams $Upper
                         Write-Host 'PASS NTFS named streams copied into MemFS backing upper'
+                        $sparseMount = Join-Path $root 'ntfs-memfs-sparse'
+                        $sparseOverlay = Start-Filesystem $overlayExe @('-l', $ntfsLower, '-u', $Upper, '-m', $sparseMount)
+                        try {
+                            Wait-Path (Join-Path $sparseMount 'sparse-copy-ranges.bin') $sparseOverlay
+                            & $copyProbe '--sparse-copy-up' $sparseMount $ntfsLower $Upper 'dense-write'
+                            if ($LASTEXITCODE -ne 0) { throw "NTFS to MemFS sparse copy-up fallback failed: $LASTEXITCODE" }
+                            Write-Host 'PASS NTFS sparse files fall back to dense copy-up on MemFS'
+                        } finally {
+                            Stop-Filesystem $sparseOverlay
+                        }
+                        Wait-Path (Join-Path $sparseMount 'sparse-copy-ranges.bin') $null -Unmounted
                         & $copyProbe $ntfsLower $Upper 'copy-ea-failure-retry'
                         if ($LASTEXITCODE -ne 0) { throw "MemFS EA failure/retry check failed: $LASTEXITCODE" }
                         Write-Host 'PASS File and directory EA errors leave no upper entry; retry preserves EA on MemFS'

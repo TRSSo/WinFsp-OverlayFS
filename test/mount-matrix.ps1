@@ -205,6 +205,10 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                         & $copyProbe $Lower $Upper 'copy-sparse-failure-retry'
                         if ($LASTEXITCODE -ne 0) { throw "Sparse copy-up fallback/retry regression: $LASTEXITCODE" }
                         Write-Host 'PASS sparse range-query faults leave no staged file; unsupported query falls back; retry preserves holes'
+                    } else {
+                        & $copyProbe '--sparse-resize' $mount $Lower $Upper
+                        if ($LASTEXITCODE -ne 0) { throw "NTFS sparse resize regression: $LASTEXITCODE" }
+                        Write-Host 'PASS sparse main and named streams do not restore data after shrink and regrow'
                     }
                 }
                 if ($Label -in @('ntfs-ntfs', 'dwarfs-ntfs')) {

@@ -252,6 +252,11 @@ function Test-PackagedDwarfsApp($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $Owner, 
         }
         $interruptedNtfs = [IO.Directory]::CreateDirectory((Join-Path $Root 'application-interruption-ntfs')).FullName
         Test-PackagedSqliteMountInterruption $Root $lower $interruptedNtfs $OverlayExe 'ntfs'
+        # Kill only OverlayFS. Keep the same MemFS process and its upper across remount.
+        Invoke-Memfs 'application-interruption-memfs' -Body {
+            param($Upper)
+            Test-PackagedSqliteMountInterruption $Root $lower $Upper $OverlayExe 'memfs-live'
+        }
         Assert-Content (Join-Path $lower 'packaged-app') 'settings.ini' 'factory'
     } finally {
         Stop-Filesystem $dwarfsChild

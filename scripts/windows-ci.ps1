@@ -23,6 +23,7 @@ try {
     $output = "ovlfs-$($env:GITHUB_REF_NAME.Replace('/', '-')).exe"
     $probe = Join-Path $env:RUNNER_TEMP 'copy-up-probe.exe'
     & (Join-Path $PSScriptRoot 'build.ps1') -OutputPath $output -ProbePath $probe -Version $version
+    & (Join-Path $repo 'test/cli.ps1') -OverlayPath $output -Version $version
     Add-Content -LiteralPath $env:GITHUB_ENV -Value "OUTPUT_NAME=$output" -Encoding utf8NoBOM
     Get-FileHash -LiteralPath $output -Algorithm SHA256 | Format-List Hash, Path
 

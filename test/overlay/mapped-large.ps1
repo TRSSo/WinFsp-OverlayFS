@@ -158,6 +158,25 @@ function Test-MappingPagingBoundary($Root, $Lower, $OverlayExe, $Probe, $Backend
     }
 }
 
+function Test-MappedPublishWhileHeld($Root, $Lower, $Upper, $OverlayExe, $Probe, $Label) {
+    $leaf = 'map-paging.bin'
+    foreach ($mode in @('pristine', 'already-copied')) {
+        $workingUpper = [IO.Directory]::CreateDirectory((Join-Path $Upper "mapped-$mode")).FullName
+        $mount = Join-Path $Root "publish-mapped-$Label-view"
+        $file = Join-Path $mount $leaf
+        $process = Start-Filesystem $OverlayExe @('-l', $Lower, '-u', $workingUpper, '-m', $mount)
+        try {
+            Wait-Path $file $process
+            & $Probe '--publish-with-live-map' $file (Join-Path $Lower $leaf) (Join-Path $workingUpper $leaf) "$Label-$mode" $mode
+            if ($LASTEXITCODE -ne 0) { throw "Publishing a distinct mapped file failed / $Label / $mode ($LASTEXITCODE)" }
+            Write-Host "PASS file publication isolates old and new mappings without remount / $Label / $mode"
+        } finally {
+            Stop-Filesystem $process
+        }
+        Wait-Path $file $null -Unmounted
+    }
+}
+
 function Test-DwarfsLargeFile($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $CopyProbe, $Owner, $Group) {
     $largeFileLeaf = 'huge.bin'
     $seed = [IO.Directory]::CreateDirectory((Join-Path $Root 'dwarfs-large-seed')).FullName
@@ -171,6 +190,14 @@ function Test-DwarfsLargeFile($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $CopyProbe
     & $CopyProbe '--map-paging' $pagingControl '-' $pagingControl 'native-ntfs' 'strict'
     if ($LASTEXITCODE -ne 0) { throw 'Native NTFS did not expose the mapped writes' }
     Test-MappingPagingBoundary $Root $seed $OverlayExe $CopyProbe 'ntfs'
+    foreach ($mode in @('pristine', 'already-copied')) {
+        $nativePublish = Join-Path $Root "native-mapped-publish-$mode.bin"
+        [IO.File]::Copy($pagingSeed, $nativePublish)
+        & $CopyProbe '--publish-with-live-map' $nativePublish '-' $nativePublish "native-ntfs-$mode" $mode
+        if ($LASTEXITCODE -ne 0) { throw "Native NTFS mapped publication control failed / $mode" }
+    }
+    $publishUpper = [IO.Directory]::CreateDirectory((Join-Path $Root 'publish-mapped-ntfs-upper')).FullName
+    Test-MappedPublishWhileHeld $Root $seed $publishUpper $OverlayExe $CopyProbe 'ntfs-ntfs'
 
     $image = Join-Path $Root 'dwarfs-large.dwarfs'
     & $MkDwarfs -i $seed -o $image "--set-owner=$Owner" "--set-group=$Group" '--chmod=u+w'
@@ -232,7 +259,10 @@ function Test-DwarfsLargeFile($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $CopyProbe
         Invoke-Memfs 'dwarfs-large-memfs-upper' -Body {
             param($Upper)
             & $checkRead $Upper 'memfs'
+            Test-MappedPublishWhileHeld $Root $lower $Upper $OverlayExe $CopyProbe 'dwarfs-memfs'
         }
+        $publishUpper = [IO.Directory]::CreateDirectory((Join-Path $Root 'publish-mapped-dwarfs-upper')).FullName
+        Test-MappedPublishWhileHeld $Root $lower $publishUpper $OverlayExe $CopyProbe 'dwarfs-ntfs'
 
         $coldUpper = [IO.Directory]::CreateDirectory((Join-Path $Root 'dwarfs-large-cold-upper')).FullName
         & $CopyProbe '--compressed-upper-setup' $coldUpper

@@ -33,12 +33,17 @@ static BOOL LargeSparseLayout(HANDLE File) {
 }
 
 static int TestLargeSparseOffset(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
-                                 BOOL Write) {
-  PCWSTR Leaf = L"\\sparse-high-offset.bin";
-  PWSTR L = StrCat2(Lower, Leaf), U = StrCat2(Upper, Leaf), M = StrCat2(Mounted, Leaf);
+                                 BOOL Write, BOOL Named) {
+  PCWSTR Leaf = Named ? L"\\sparse-high-offset-ads.bin" : L"\\sparse-high-offset.bin";
+  PCWSTR Suffix = Named ? L":payload" : L"";
+  PWSTR L = StrCat3(Lower, Leaf, Suffix), U = StrCat3(Upper, Leaf, Suffix);
+  PWSTR M = StrCat3(Mounted, Leaf, Suffix);
+  PWSTR LowerMain = Named ? StrCat2(Lower, Leaf) : NULL;
+  PWSTR UpperMain = Named ? StrCat2(Upper, Leaf) : NULL;
   HANDLE Source = INVALID_HANDLE_VALUE, View = INVALID_HANDLE_VALUE, Copy = INVALID_HANDLE_VALUE;
   int Step = 1;
-  if (!L || !U || !M)
+  if (!L || !U || !M ||
+      (Named && (!LowerMain || !UpperMain || !SparseProbePlainMain(LowerMain, Write))))
     goto Exit;
   Source = CreateFileW(L, Write ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ, OVL_SHARE,
                        NULL, Write ? CREATE_NEW : OPEN_EXISTING, 0, NULL);
@@ -74,7 +79,8 @@ static int TestLargeSparseOffset(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
   Step = 6;
   Copy = CreateFileW(U, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
   if (Copy == INVALID_HANDLE_VALUE || !LargeSparseContents(Copy, 'W') ||
-      !LargeSparseLayout(Copy) || !LargeSparseContents(Source, 'H'))
+      !LargeSparseLayout(Copy) || !LargeSparseContents(Source, 'H') ||
+      (Named && !SparseProbePlainMain(UpperMain, FALSE)))
     goto Exit;
   Step = 0;
 
@@ -87,5 +93,7 @@ Exit:
   free(L);
   free(U);
   free(M);
+  free(LowerMain);
+  free(UpperMain);
   return Step;
 }

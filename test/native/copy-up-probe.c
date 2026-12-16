@@ -425,7 +425,9 @@ int wmain(int argc, wchar_t **argv) {
   if (argc == 5 && !wcscmp(argv[1], L"--sparse-resize"))
     return TestSparseResize(argv[2], argv[3], argv[4]);
   if (argc == 6 && !wcscmp(argv[1], L"--large-sparse-offset"))
-    return TestLargeSparseOffset(argv[2], argv[3], argv[4], !wcscmp(argv[5], L"write"));
+    return TestLargeSparseOffset(argv[2], argv[3], argv[4],
+                                 !wcscmp(argv[5], L"write") || !wcscmp(argv[5], L"ads-write"),
+                                 !wcsncmp(argv[5], L"ads-", 4));
   if (argc == 6 && !wcscmp(argv[1], L"--sparse-copy-up"))
     return TestSparseCopyUp(argv[2], argv[3], argv[4], argv[5]);
   if (argc == 5 && !wcscmp(argv[1], L"--sparse-allocation"))

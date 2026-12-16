@@ -533,7 +533,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 if ($drive) {
                     & $copyProbe '--overlay-volume' $mount $Upper
                     if ($LASTEXITCODE -ne 0) { throw "Volume operation regression: $Label ($LASTEXITCODE)" }
-                    Write-Host "PASS volume capabilities, capacity, label and flush / $Label"
+                    Write-Host "PASS volume capabilities, capacity, label and cache flush / $Label"
                     & $copyProbe '--volume-label-retry' $Upper
                     if ($LASTEXITCODE -ne 0) { throw "Volume label failure/retry regression: $Label ($LASTEXITCODE)" }
                     Write-Host "PASS failed capacity query leaves the volume label unchanged / $Label"

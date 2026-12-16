@@ -1,0 +1,91 @@
+/* The two data bytes have identical 32-bit offsets. Any truncation of
+   the high bits would address the first extent instead of the second. */
+#define LARGE_SPARSE_LOW (65536LL + 7)
+#define LARGE_SPARSE_HIGH ((1LL << 32) + LARGE_SPARSE_LOW)
+#define LARGE_SPARSE_EOF (LARGE_SPARSE_HIGH + (2LL << 20))
+
+static BOOL LargeSparseContents(HANDLE File, BYTE HighByte) {
+  LARGE_INTEGER Size;
+  return GetFileSizeEx(File, &Size) && Size.QuadPart == LARGE_SPARSE_EOF &&
+         SparseProbeByte(File, LARGE_SPARSE_LOW, FALSE, 'L') &&
+         SparseProbeByte(File, LARGE_SPARSE_HIGH, FALSE, HighByte) &&
+         SparseProbeByte(File, LARGE_SPARSE_EOF - 1, FALSE, 0);
+}
+
+static BOOL LargeSparseLayout(HANDLE File) {
+  FILE_ALLOCATED_RANGE_BUFFER Query = {0}, Ranges[8];
+  Query.Length.QuadPart = LARGE_SPARSE_EOF;
+  DWORD Bytes = 0;
+  if (!DeviceIoControl(File, FSCTL_QUERY_ALLOCATED_RANGES, &Query, sizeof Query,
+                       Ranges, sizeof Ranges, &Bytes, NULL) ||
+      Bytes > sizeof Ranges || Bytes % sizeof Ranges[0])
+    return FALSE;
+  LONGLONG Allocated = 0;
+  BOOL Low = FALSE, High = FALSE;
+  for (DWORD I = 0; I < Bytes / sizeof Ranges[0]; ++I) {
+    LONGLONG Start = Ranges[I].FileOffset.QuadPart;
+    LONGLONG Length = Ranges[I].Length.QuadPart;
+    Allocated += Length;
+    Low |= Start <= LARGE_SPARSE_LOW && LARGE_SPARSE_LOW - Start < Length;
+    High |= Start <= LARGE_SPARSE_HIGH && LARGE_SPARSE_HIGH - Start < Length;
+  }
+  return Low && High && Allocated < (1LL << 20);
+}
+
+static int TestLargeSparseOffset(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper,
+                                 BOOL Write) {
+  PCWSTR Leaf = L"\\sparse-high-offset.bin";
+  PWSTR L = StrCat2(Lower, Leaf), U = StrCat2(Upper, Leaf), M = StrCat2(Mounted, Leaf);
+  HANDLE Source = INVALID_HANDLE_VALUE, View = INVALID_HANDLE_VALUE, Copy = INVALID_HANDLE_VALUE;
+  int Step = 1;
+  if (!L || !U || !M)
+    goto Exit;
+  Source = CreateFileW(L, Write ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ, OVL_SHARE,
+                       NULL, Write ? CREATE_NEW : OPEN_EXISTING, 0, NULL);
+  if (Source == INVALID_HANDLE_VALUE)
+    goto Exit;
+  if (Write) {
+    FILE_END_OF_FILE_INFO End = {0};
+    End.EndOfFile.QuadPart = LARGE_SPARSE_EOF;
+    DWORD Bytes;
+    Step = 2;
+    if (!DeviceIoControl(Source, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &Bytes, NULL) ||
+        !SetFileInformationByHandle(Source, FileEndOfFileInfo, &End, sizeof End) ||
+        !SparseProbeByte(Source, LARGE_SPARSE_LOW, TRUE, 'L') ||
+        !SparseProbeByte(Source, LARGE_SPARSE_HIGH, TRUE, 'H') ||
+        !FlushFileBuffers(Source))
+      goto Exit;
+  }
+  Step = 3;
+  if (!LargeSparseContents(Source, 'H') || !LargeSparseLayout(Source))
+    goto Exit;
+  View = CreateFileW(M, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  Step = 4;
+  if (View == INVALID_HANDLE_VALUE || !LargeSparseContents(View, Write ? 'H' : 'W'))
+    goto Exit;
+  if (Write) {
+    CloseHandle(View);
+    View = CreateFileW(M, GENERIC_READ | GENERIC_WRITE, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+    Step = 5;
+    if (View == INVALID_HANDLE_VALUE || !SparseProbeByte(View, LARGE_SPARSE_HIGH, TRUE, 'W') ||
+        !FlushFileBuffers(View) || !LargeSparseContents(View, 'W'))
+      goto Exit;
+  }
+  Step = 6;
+  Copy = CreateFileW(U, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  if (Copy == INVALID_HANDLE_VALUE || !LargeSparseContents(Copy, 'W') ||
+      !LargeSparseLayout(Copy) || !LargeSparseContents(Source, 'H'))
+    goto Exit;
+  Step = 0;
+
+Exit:
+  if (Step)
+    fprintf(stderr, "Large sparse offset probe failed at step %d, Win32 %lu\n", Step, GetLastError());
+  if (Copy != INVALID_HANDLE_VALUE) CloseHandle(Copy);
+  if (View != INVALID_HANDLE_VALUE) CloseHandle(View);
+  if (Source != INVALID_HANDLE_VALUE) CloseHandle(Source);
+  free(L);
+  free(U);
+  free(M);
+  return Step;
+}

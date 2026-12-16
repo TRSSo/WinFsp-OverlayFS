@@ -354,6 +354,7 @@ static BOOL ProbeHandleId(HANDLE H, ULONGLONG *Id) {
 #include "directory-metadata-probe.h"
 
 #include "sparse-probe.h"
+#include "large-offset-probe.h"
 
 static BOOL ReadDirectoryEaPair(PCWSTR Root, PCWSTR Name, DWORD Size[2]) {
   BOOL Bulk = DirectoryRecord(Root, Name, NULL, NULL, Size);
@@ -423,6 +424,8 @@ int wmain(int argc, wchar_t **argv) {
     return TestCompressedUpperSetup(argv[2]);
   if (argc == 5 && !wcscmp(argv[1], L"--sparse-resize"))
     return TestSparseResize(argv[2], argv[3], argv[4]);
+  if (argc == 6 && !wcscmp(argv[1], L"--large-sparse-offset"))
+    return TestLargeSparseOffset(argv[2], argv[3], argv[4], !wcscmp(argv[5], L"write"));
   if (argc == 6 && !wcscmp(argv[1], L"--sparse-copy-up"))
     return TestSparseCopyUp(argv[2], argv[3], argv[4], argv[5]);
   if (argc == 5 && !wcscmp(argv[1], L"--sparse-allocation"))

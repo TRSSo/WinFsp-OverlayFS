@@ -144,3 +144,85 @@ static int TestSparseCopyUp(PCWSTR Mounted, PCWSTR Lower, PCWSTR Upper, PCWSTR P
   int Result = TestSparseCopyOne(Mounted, Lower, Upper, Write, Dense, TRUE);
   return Result ? Result : TestSparseCopyOne(Mounted, Lower, Upper, Write, Dense, FALSE);
 }
+
+static BOOL SparseStageHasNoFile(void) {
+  PWSTR Pattern = StrCat2(g_UpperRoot, L"\\" COPY_STAGE_DIR L"\\*.tmp");
+  if (!Pattern)
+    return FALSE;
+  WIN32_FIND_DATAW Data;
+  HANDLE H = FindFirstFileW(Pattern, &Data);
+  DWORD Error = GetLastError();
+  free(Pattern);
+  if (H != INVALID_HANDLE_VALUE) {
+    FindClose(H);
+    return FALSE;
+  }
+  return MissingPath(Error);
+}
+
+static int TestSparseFailureRetry(void) {
+  PWSTR Src = StrCat2(g_LowerRoot, L"\\sparse-copy-ranges.bin");
+  PWSTR Dst = StrCat2(g_UpperRoot, L"\\sparse-copy-retry.bin");
+  HANDLE Lower = INVALID_HANDLE_VALUE, Upper = INVALID_HANDLE_VALUE;
+  int Step = 1;
+  NTSTATUS R = STATUS_UNSUCCESSFUL;
+  if (!Src || !Dst || !SparseStageHasNoFile())
+    goto Done;
+  DWORD Attr = GetFileAttributesW(Src);
+  if (Attr == INVALID_FILE_ATTRIBUTES || !(Attr & FILE_ATTRIBUTE_SPARSE_FILE))
+    goto Done;
+  Lower = CreateFileW(Src, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  if (Lower == INVALID_HANDLE_VALUE || !SparseProbeNativeRanges(Lower))
+    goto Done;
+
+  /* The first range batch is copied before we fail the second query. */
+  Step = 2;
+  SparseQueryError = ERROR_READ_FAULT;
+  SparseFailAt = 2;
+  SparseQueries = 0;
+  R = CopyFileRaw(Src, Attr, Dst);
+  SparseFailAt = 0;
+  DWORD DestAttr = GetFileAttributesW(Dst);
+  if (R != W32Err(ERROR_READ_FAULT) || SparseQueries != 2 ||
+      DestAttr != INVALID_FILE_ATTRIBUTES || !MissingPath(GetLastError()) ||
+      !SparseStageHasNoFile() || !SparseProbeContents(Lower, TRUE, FALSE))
+    goto Done;
+
+  Step = 3;
+  SparseQueryError = ERROR_NOT_SUPPORTED;
+  SparseFailAt = 1;
+  SparseQueries = 0;
+  R = CopyFileRaw(Src, Attr, Dst);
+  SparseFailAt = 0;
+  if (!NT_SUCCESS(R) || SparseQueries != 1)
+    goto Done;
+  Upper = CreateFileW(Dst, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  DestAttr = GetFileAttributesW(Dst);
+  if (Upper == INVALID_HANDLE_VALUE || DestAttr == INVALID_FILE_ATTRIBUTES ||
+      (DestAttr & FILE_ATTRIBUTE_SPARSE_FILE) || !SparseProbeContents(Upper, TRUE, FALSE))
+    goto Done;
+  CloseHandle(Upper);
+  Upper = INVALID_HANDLE_VALUE;
+  if (!DeleteFileW(Dst))
+    goto Done;
+
+  Step = 4;
+  R = CopyFileRaw(Src, Attr, Dst);
+  if (!NT_SUCCESS(R))
+    goto Done;
+  Upper = CreateFileW(Dst, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  if (Upper != INVALID_HANDLE_VALUE && SparseProbeContents(Upper, TRUE, FALSE) &&
+      SparseProbeLayout(Lower, Upper, TRUE) && SparseStageHasNoFile())
+    Step = 0;
+
+Done:
+  if (Step)
+    fprintf(stderr, "Sparse fallback/retry: step=%d status=%08lX queries=%lu Win32=%lu\n",
+            Step, (ULONG)R, SparseQueries, GetLastError());
+  if (Upper != INVALID_HANDLE_VALUE) CloseHandle(Upper);
+  if (Lower != INVALID_HANDLE_VALUE) CloseHandle(Lower);
+  if (Dst) DeleteFileW(Dst);
+  free(Dst);
+  free(Src);
+  return Step;
+}

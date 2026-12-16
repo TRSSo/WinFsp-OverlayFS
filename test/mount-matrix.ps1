@@ -590,6 +590,7 @@ try {
         [IO.File]::WriteAllText((Join-Path $dir 'child.txt'), 'lower child')
     }
     [IO.File]::WriteAllText((Join-Path $seed 'acl-data-copy.txt'), 'lower')
+    [IO.File]::WriteAllText((Join-Path $seed 'delete-on-close-upper-reader.txt'), 'masked factory')
     [IO.File]::WriteAllText((Join-Path $seed 'acl-edit.txt'), 'file data unchanged')
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'acl-edit-dir'))
     [IO.File]::WriteAllText((Join-Path $seed 'acl-edit-dir\child.txt'), 'lower child unchanged')
@@ -900,10 +901,6 @@ public static class MatrixWinFsp {
         & (Join-Path $PSScriptRoot 'benchmark/mount.ps1') -OverlayPath $overlayExe `
             -Dwarfs $dwarfsExe[0].FullName -MkDwarfs $mkdwarfsExe[0].FullName -Sdk $sdk -FixtureOwner $owner `
             -WorkDir (Join-Path $root 'benchmark') -ResultPath (Join-Path $env:GITHUB_WORKSPACE 'windows-mount-bench.csv')
-        & (Join-Path $PSScriptRoot 'benchmark/copy-buffer.ps1') -OverlayPath $overlayExe `
-            -Dwarfs $dwarfsExe[0].FullName -MkDwarfs $mkdwarfsExe[0].FullName -Sdk $sdk -FixtureOwner $owner `
-            -WorkDir (Join-Path $root 'buffer-benchmark') `
-            -ResultPath (Join-Path $env:GITHUB_WORKSPACE 'windows-mount-bench.profile-buffer-sweep.csv')
     }
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue

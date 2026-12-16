@@ -118,6 +118,11 @@ static BOOLEAN ParseMountNumber(PCWSTR Text, BOOLEAN AllowAllBits, PULONG Value)
   return TRUE;
 }
 
+/* Prefer an explicit relative path (e.g. .\\-data) for a dash-prefixed name. */
+static BOOLEAN IsMountPathArgument(PCWSTR Text, BOOLEAN AllowStderr) {
+  return Text[0] && (Text[0] != L'-' || (AllowStderr && !Text[1]));
+}
+
 /* 程序主入口，解析参数、初始化 WinFsp 并启动文件系统 */
 int wmain(int argc, wchar_t **argv) {
   setlocale(LC_ALL, ".UTF-8");
@@ -131,21 +136,26 @@ int wmain(int argc, wchar_t **argv) {
   for (int i = 1; i < argc; i++) {
     if (wcscmp(argv[i], L"--posix") == 0) {
       EnablePosix = TRUE;
+      continue;
     } else if (wcscmp(argv[i], L"-h") == 0) {
       Usage();
       return 0;
     } else if (i + 1 >= argc) {
       Usage();
       return 2;
-    } else if (wcscmp(argv[i], L"-u") == 0)
-      UpperArg = argv[++i];
-    else if (wcscmp(argv[i], L"-l") == 0)
-      LowerArg = argv[++i];
-    else if (wcscmp(argv[i], L"-m") == 0)
-      MountPoint = argv[++i];
-    else if (wcscmp(argv[i], L"-D") == 0)
-      DebugLogFile = argv[++i];
-    else {
+    }
+    PWSTR *Path = wcscmp(argv[i], L"-u") == 0 ? &UpperArg :
+                  wcscmp(argv[i], L"-l") == 0 ? &LowerArg :
+                  wcscmp(argv[i], L"-m") == 0 ? &MountPoint :
+                  wcscmp(argv[i], L"-D") == 0 ? &DebugLogFile : NULL;
+    if (Path) {
+      if (!IsMountPathArgument(argv[i + 1], Path == &DebugLogFile)) {
+        Usage();
+        fprintf(stderr, "无效的路径参数: %ls\n", argv[i]);
+        return 2;
+      }
+      *Path = argv[++i];
+    } else {
       PULONG Value = wcscmp(argv[i], L"-i") == 0 ? &InfoTimeout :
                      wcscmp(argv[i], L"-t") == 0 ? &Threads :
                      wcscmp(argv[i], L"-d") == 0 ? &DebugLog : NULL;

@@ -1600,7 +1600,7 @@ static int TestEaCreate(PCWSTR Path, BOOLEAN Directory) {
   HANDLE H = INVALID_HANDLE_VALUE;
   Entry[8] = ':';
   NTSTATUS R = CreateBackingFile(Normalized, Options, GENERIC_READ | GENERIC_WRITE,
-                              FILE_ATTRIBUTE_NORMAL, NULL, 0, Entry, sizeof Entry, &H);
+                              FILE_ATTRIBUTE_NORMAL, NULL, 0, Entry, sizeof Entry, OVL_SHARE, &H);
   if (NT_SUCCESS(R))
     CloseHandle(H);
   if (R != STATUS_INVALID_EA_NAME || GetFileAttributesW(Normalized) != INVALID_FILE_ATTRIBUTES) {
@@ -1611,7 +1611,7 @@ static int TestEaCreate(PCWSTR Path, BOOLEAN Directory) {
 
   Entry[8] = 'A';
   R = CreateBackingFile(Normalized, Options, GENERIC_READ | GENERIC_WRITE,
-                      FILE_ATTRIBUTE_NORMAL, NULL, Directory ? 0 : 65536, Entry, sizeof Entry, &H);
+                      FILE_ATTRIBUTE_NORMAL, NULL, Directory ? 0 : 65536, Entry, sizeof Entry, OVL_SHARE, &H);
   if (NT_SUCCESS(R))
     CloseHandle(H);
   int Result = NT_SUCCESS(R) ? NativeEaProbe(L"check", Normalized) : 158;
@@ -1647,7 +1647,7 @@ static int TestPreallocatedCreate(PCWSTR Root, BOOL TestLimit) {
     if (TestLimit) {
       NTSTATUS R = CreateBackingFile(Path, FILE_NON_DIRECTORY_FILE, Access,
           I ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_READONLY, NULL,
-          268435456ull + 4096, NULL, 0, &H);
+          268435456ull + 4096, NULL, 0, OVL_SHARE, &H);
       if (NT_SUCCESS(R))
         CloseHandle(H);
       HANDLE Leftover = OpenUnderlying(Path, I == 2, FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0);
@@ -1661,7 +1661,7 @@ static int TestPreallocatedCreate(PCWSTR Root, BOOL TestLimit) {
       }
     }
     NTSTATUS R = CreateBackingFile(Path, FILE_NON_DIRECTORY_FILE, Access, FILE_ATTRIBUTE_NORMAL,
-                                    NULL, 65536, NULL, 0, &H);
+                                    NULL, 65536, NULL, 0, OVL_SHARE, &H);
     FILE_STANDARD_INFO Info = {0};
     if (!NT_SUCCESS(R) ||
         !GetFileInformationByHandleEx(H, FileStandardInfo, &Info, sizeof Info) ||

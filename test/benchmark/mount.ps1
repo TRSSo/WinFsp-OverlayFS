@@ -188,6 +188,9 @@ for ($i = 0; $i -lt 8; $i++) {
     $null = [IO.Directory]::CreateSymbolicLink((Join-Path $attributeLinks ('a{0:D2}' -f $i)), '..\target')
     $null = [IO.File]::CreateSymbolicLink((Join-Path $attributeLinks ('m{0:D2}' -f $i)), '..\missing.txt')
 }
+$parentFixture = [IO.Directory]::CreateDirectory((Join-Path $fixture 'parent-query\hidden')).FullName
+[IO.File]::WriteAllText((Join-Path $parentFixture 'child.txt'), 'lower hidden child')
+[IO.File]::WriteAllText((Join-Path $fixture 'attribute-probe\target\parent-query.txt'), 'direct lower target')
 $metadata = [IO.Directory]::CreateDirectory((Join-Path $fixture 'meta-query')).FullName
 [IO.File]::WriteAllText((Join-Path $metadata 'value.bin'), 'metadata payload')
 & $MkDwarfs -i $fixture -o $image '--chmod=u+wx' "--set-owner=$FixtureOwner" "--set-group=$FixtureOwner"
@@ -398,6 +401,11 @@ try {
             $ack.Dispose()
         }
     }
+
+    & (Join-Path $PSScriptRoot 'parent-query.ps1') -Lower $mounts.direct -ControlMount $mounts.current `
+        -ControlUpper (Join-Path $WorkDir 'current-upper') -Sdk $Sdk `
+        -WorkDir (Join-Path $WorkDir 'parent-query') `
+        -ResultPath ([IO.Path]::ChangeExtension($ResultPath, '.profile-parent-query.csv'))
 
     & (Join-Path $PSScriptRoot 'directory-batch.ps1') -OverlayPath $OverlayPath `
         -ProfilePath $profileBinaries.current -Lower $mounts.direct -Upper (Join-Path $WorkDir 'current-upper') `

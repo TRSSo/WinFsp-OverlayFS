@@ -4,7 +4,9 @@ param(
     [Parameter(Mandatory)] [string] $WorkDir,
     [Parameter(Mandatory)] [string] $TestExe,
     [Parameter(Mandatory)] [ValidateSet('Drive', 'Directory')] [string] $Mode,
-    [switch] $Inventory
+    [switch] $Inventory,
+    [hashtable] $CiSummary,
+    [string] $SummaryLabel
 )
 
 $ErrorActionPreference = 'Stop'
@@ -32,6 +34,13 @@ if (!$all.Count -or @($all | Sort-Object -Unique).Count -ne $all.Count) {
   throw 'Empty or duplicate WinFsp test inventory'
 }
 $cases = @($all | Where-Object { $_ -notin $excluded })
+if ($CiSummary -and ($Inventory -or !$CiSummary.Inventory)) {
+  $CiSummary.Inventory = @{
+    Registered = $all.Count
+    Default = $cases.Count
+    Exclusions = $excludedByReason
+  }
+}
 if ($Inventory) {
   Write-Host "WinFsp external inventory: $($all.Count) registered; $($cases.Count) in the default mount suite"
   foreach ($reason in $excludedByReason.Keys) {
@@ -79,6 +88,8 @@ $known = @{
   wsl_stat_test = 'wsl-test.c:161:wsl_stat_dotest'
 }
 $failures = @()
+$passedCount = 0
+$matchedWarnings = [Collections.Generic.List[object]]::new()
 $expectedWarnings = @($cases | Where-Object { $known.ContainsKey($_) })
 $normal = @($cases | Where-Object { !$known.ContainsKey($_) })
 
@@ -122,7 +133,10 @@ try {
     $runs.Add($run)
     $output = Read-WinFspCaseSet $run
     $test = $run.Child
-    if ($test.ExitCode -eq 0 -and $output -match "(?m)^\s*$name\.{2,}\s+OK\b") { continue }
+    if ($test.ExitCode -eq 0 -and $output -match "(?m)^\s*$name\.{2,}\s+OK\b") {
+      $passedCount++
+      continue
+    }
     $assertion = if ($name -eq 'wsl_stat_test') {
       'STATUS_INVALID_INFO_CLASS == Result \|\| STATUS_NOT_IMPLEMENTED == Result'
     } else { '.+' }
@@ -140,6 +154,7 @@ try {
         'WinFsp passthrough without WslFeatures'
       } else { 'WinFsp passthrough' }
       Write-Host "::warning::Known ${control} assertion: $name at $($known[$name])"
+      $matchedWarnings.Add(@{ Name = $name; Control = $control; Assertion = $known[$name] })
       continue
     }
     $failures += "$name ($($test.ExitCode))"
@@ -149,12 +164,29 @@ try {
     $output = Read-WinFspCaseSet $run
     $passed = @([regex]::Matches($output, '(?m)^\s*(\w+_test)\.{2,}\s+OK\b') |
       ForEach-Object { $_.Groups[1].Value })
+    $missing = @($run.Names | Where-Object { $_ -notin $passed })
+    $passedCount += $run.Names.Count - $missing.Count
     if ($run.Child.ExitCode -ne 0 -or $passed.Count -ne $run.Names.Count -or
         (Compare-Object $run.Names $passed)) {
-      $failures += "$($run.Id) ($($run.Child.ExitCode)); $($passed.Count)/$($run.Names.Count) passed"
+      $detail = "$($run.Id) ($($run.Child.ExitCode)); $($passed.Count)/$($run.Names.Count) passed"
+      if ($missing.Count) { $detail += "; no PASS: $($missing -join ', ')" }
+      $failures += $detail
     }
   }
+} catch {
+  $failures += $_.Exception.GetBaseException().Message
+  throw
 } finally {
+  if ($CiSummary) {
+    $CiSummary.WinFsp.Add([pscustomobject]@{
+      Backend = $SummaryLabel
+      Mode = $Mode
+      Cases = $cases.Count
+      Passed = $passedCount
+      Warnings = $matchedWarnings
+      Errors = $failures
+    })
+  }
   foreach ($run in $runs) {
     if (!$run.Child.HasExited) {
       $run.Child.Kill($true)

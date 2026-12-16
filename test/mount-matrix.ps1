@@ -9,7 +9,8 @@ param(
     [string] $WinFspSha256 = $env:WINFSP_TESTS_SHA256,
     [string] $DwarfsVersion = $env:DWARFS_VER,
     [string] $DwarfsArchive = $env:DWARFS_NAME,
-    [string] $DwarfsSha256 = $env:DWARFS_SHA256
+    [string] $DwarfsSha256 = $env:DWARFS_SHA256,
+    [hashtable] $CiSummary
 )
 
 $ErrorActionPreference = 'Stop'
@@ -99,6 +100,9 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
     $linkAclEdits = @{}
     $lowerLinkAclEdits = @{}
     foreach ($phase in $phases) {
+        $phaseReport = [pscustomobject]@{ Backend = $Label; Phase = $phase; Status = 'Incomplete'; Errors = @() }
+        if ($CiSummary) { $CiSummary.Matrix.Add($phaseReport) }
+        $previousErrors = $errors.Count
         # Exercise normal file operations through a real directory mount.
         # Remount the same upper on O: for tests that assume a volume root.
         $drive = $phase -eq 'remount'
@@ -498,7 +502,12 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Write-Host "=== Official WinFsp suite: $Label / $mode ==="
                 $work = Join-Path $root "$Label-$mode"
                 $null = [IO.Directory]::CreateDirectory($work)
-                & (Join-Path $PSScriptRoot 'winfsp-tests.ps1') -Mount $mount -WorkDir $work -TestExe $winfspTestExe -Mode $mode -Inventory:($Label -eq 'ntfs-ntfs' -and !$drive)
+                $winfsp = @{
+                    Mount = $mount; WorkDir = $work; TestExe = $winfspTestExe; Mode = $mode
+                    Inventory = ($Label -eq 'ntfs-ntfs' -and !$drive)
+                    CiSummary = $CiSummary; SummaryLabel = $Label
+                }
+                & (Join-Path $PSScriptRoot 'winfsp-tests.ps1') @winfsp
                 if ($drive -and $NtfsFixtures) { Test-NtfsFixtures $mount $Upper $Lower }
                 if ($phase -eq 'write') {
                     if (@([IO.Directory]::GetDirectories($stageDir, '*.dir')).Count -ne 2 -or
@@ -518,6 +527,8 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             try { Test-PosixLiveMount $mount $mountPoint $Upper $Lower $Label $phase }
             catch { $errors.Add(('POSIX {0}: {1}' -f $phase, $_.Exception.GetBaseException().Message)) }
         }
+        $phaseReport.Status = if ($errors.Count -eq $previousErrors) { 'Passed' } else { 'Failed' }
+        $phaseReport.Errors = @($errors | Select-Object -Skip $previousErrors)
     }
     if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
 }

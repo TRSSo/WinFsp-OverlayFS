@@ -94,6 +94,10 @@ function Test-PurgeMappedUnlink($Root, $Lower, $OverlayExe, $CopyProbe) {
         & $CopyProbe '--mapped-unlink-control' (Join-Path $nativeDir "$mapping.bin") 'native' $mapping
         if ($LASTEXITCODE -ne 0) { throw "Native mapped unlink control failed / $mapping" }
     }
+    $heldLeaf = 'held-map.bin'
+    $heldLower = Join-Path $Lower $heldLeaf
+    & $CopyProbe '--dwarfs-large-seed' $heldLower
+    if ($LASTEXITCODE -ne 0) { throw 'Could not seed the held mapping control' }
     foreach ($label in @('default', 'purge')) {
         $upper = [IO.Directory]::CreateDirectory((Join-Path $Root "mapped-unlink-$label-upper")).FullName
         $mount = Join-Path $Root "mapped-unlink-$label-view"
@@ -108,6 +112,8 @@ function Test-PurgeMappedUnlink($Root, $Lower, $OverlayExe, $CopyProbe) {
                 & $CopyProbe '--mapped-unlink-control' (Join-Path $mount "$mapping.bin") $label $mapping
                 if ($LASTEXITCODE -ne 0) { throw "Mounted unlink control failed / $label / $mapping" }
             }
+            & $CopyProbe '--held-mapping-control' (Join-Path $mount $heldLeaf) $heldLower (Join-Path $upper $heldLeaf) $label
+            if ($LASTEXITCODE -ne 0) { throw "Copy-up with held mapping failed / $label" }
         } finally {
             Stop-Filesystem $child
         }

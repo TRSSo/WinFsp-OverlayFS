@@ -76,3 +76,40 @@ Done:
     CloseHandle(File);
   return Result;
 }
+
+/* Copy-up while the read-only mapping is still live, rather than just
+   warming a page and releasing the mapping before the write. */
+static int TestPurgeHeldMapping(PCWSTR Path, PCWSTR Lower, PCWSTR Backing, PCWSTR Label) {
+  HANDLE File = CreateFileW(Path, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  if (File == INVALID_HANDLE_VALUE)
+    return 1;
+  HANDLE Section = CreateFileMappingW(File, NULL, PAGE_READONLY, 0, 0, NULL);
+  SIZE_T Index;
+  volatile BYTE *View = Section ? LargeSparseMapView(Section, FILE_MAP_READ, LARGE_SPARSE_HIGH, &Index) : NULL;
+  BOOL Ready = View && View[Index] == 'H';
+  CloseHandle(File);
+
+  BYTE Held = 0, New = 0, Released = 0;
+  DWORD Fault = 0;
+  BOOL Ok = Ready && WriteLargeMappedControl(Path) &&
+            CheckDwarfsLargeView(Path, 'W', &New) &&
+            CheckDwarfsLargeView(Backing, 'W', NULL) &&
+            CheckDwarfsLargeView(Lower, 'H', NULL);
+  if (Ok) {
+    __try {
+      Held = View[Index];
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+      Fault = GetExceptionCode();
+    }
+  }
+  if (View)
+    UnmapViewOfFile((LPCVOID)View);
+  if (Section)
+    CloseHandle(Section);
+
+  Ok = Ok && CheckDwarfsLargeView(Path, 'W', &Released);
+  printf("Held mapping control %ls: existing=%u new=%u after release=%u fault=%08lX\n",
+         Label, Held, New, Released, Fault);
+  return Ok && (New == 'H' || New == 'W') && (Released == 'H' || Released == 'W') &&
+         (Fault || Held == 'H' || Held == 'W') ? 0 : 1;
+}

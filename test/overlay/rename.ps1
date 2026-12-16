@@ -289,11 +289,13 @@ function Test-RetainedDirectoryRename($Mount, $Lower, $Probe, $Phase, $Label) {
         Write-Host "PASS restarted enumeration follows the directory handle, not the reused name / $Label / $Phase / $kind"
         Assert-Content $to 'arrived.txt' 'moved-child'
         Assert-Content $to 'root-relative.txt' 'new-child'
-        foreach ($name in @('arrived.txt', 'root-relative.txt')) {
+        Assert-Content $to 'root-renamed.txt' 'relocated-child'
+        foreach ($name in @('arrived.txt', 'root-relative.txt', 'root-renamed.txt', 'incoming.tmp')) {
             if (Test-Path -LiteralPath (Join-Path $from $name)) {
                 throw "Handle-relative write reached the reused pathname / $Label / $Phase / $kind"
             }
         }
         Write-Host "PASS handle-relative child read, write and create stay in the moved directory / $Label / $Phase / $kind"
+        Write-Host "PASS native rename directed by the retained destination handle lands in the moved directory / $Label / $Phase / $kind"
     }
 }

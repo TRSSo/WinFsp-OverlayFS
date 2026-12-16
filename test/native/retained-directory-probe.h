@@ -100,6 +100,33 @@ static BOOL WriteRelativeProbeChild(HANDLE Directory, PCWSTR Leaf, ULONG Disposi
   return Ok;
 }
 
+static BOOL RenameProbeChildIntoHeldDirectory(HANDLE SourceDirectory, HANDLE Held) {
+  typedef NTSTATUS (NTAPI *SET_PROBE_INFO)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, FILE_INFORMATION_CLASS);
+  static const WCHAR NewName[] = L"root-renamed.txt";
+  struct {
+    BOOLEAN ReplaceIfExists;
+    HANDLE RootDirectory;
+    ULONG FileNameLength;
+    WCHAR FileName[ARRAYSIZE(NewName)];
+  } Info = {0};
+  SET_PROBE_INFO SetInfo = (SET_PROBE_INFO)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetInformationFile");
+  if (!SetInfo || !WriteRelativeProbeChild(SourceDirectory, L"incoming.tmp", FILE_CREATE, "relocated-child"))
+    return FALSE;
+  HANDLE H;
+  NTSTATUS Status = OpenRelativeProbeChild(SourceDirectory, L"incoming.tmp", DELETE, FILE_OPEN, &H);
+  if (!NT_SUCCESS(Status))
+    return FALSE;
+  Info.RootDirectory = Held;
+  Info.FileNameLength = sizeof NewName - sizeof(WCHAR);
+  memcpy(Info.FileName, NewName, Info.FileNameLength);
+  IO_STATUS_BLOCK Io = {0};
+  Status = SetInfo(H, &Io, &Info, sizeof Info, (FILE_INFORMATION_CLASS)10 /* FileRenameInformation */);
+  CloseHandle(H);
+  if (!NT_SUCCESS(Status))
+    fprintf(stderr, "Rename into retained directory returned NTSTATUS 0x%08lX\n", (ULONG)Status);
+  return NT_SUCCESS(Status) && ReadRelativeProbeChild(Held, NewName, "relocated-child");
+}
+
 static BOOL TestRetainedRelativeChildren(HANDLE Held) {
   HANDLE H;
   NTSTATUS Status = OpenRelativeProbeChild(Held, L"replacement.txt", FILE_READ_DATA, FILE_OPEN, &H);
@@ -140,7 +167,10 @@ static int TestRetainedDirectoryRename(PCWSTR Source, PCWSTR Destination) {
   if (!DirectoryContentsMatch(Held, 7, "retained after rename"))
     goto Done;
   Step = 5;
-  if (TestRetainedRelativeChildren(Held))
+  if (!TestRetainedRelativeChildren(Held))
+    goto Done;
+  Step = 6;
+  if (RenameProbeChildIntoHeldDirectory(FreshSource, Held))
     Step = 0;
 Done:
   if (Step)

@@ -125,6 +125,13 @@ try {
 } finally {
     $stream.Dispose()
 }
+$attributeLinks = Join-Path $fixture 'attribute-probe\links'
+$null = [IO.Directory]::CreateDirectory($attributeLinks)
+$null = [IO.Directory]::CreateDirectory((Join-Path $fixture 'attribute-probe\target'))
+for ($i = 0; $i -lt 8; $i++) {
+    $null = [IO.Directory]::CreateSymbolicLink((Join-Path $attributeLinks ('a{0:D2}' -f $i)), '..\target')
+    $null = [IO.File]::CreateSymbolicLink((Join-Path $attributeLinks ('m{0:D2}' -f $i)), '..\missing.txt')
+}
 & $MkDwarfs -i $fixture -o $image '--chmod=u+wx' "--set-owner=$FixtureOwner" "--set-group=$FixtureOwner"
 if ($LASTEXITCODE -ne 0) { throw 'Benchmark image creation failed' }
 
@@ -143,6 +150,8 @@ try {
         throw 'Benchmark DwarFS lower did not mount case-insensitively'
     }
     Write-Host 'PASS benchmark DwarFS lower case-insensitive lookup'
+    & (Join-Path $PSScriptRoot 'path-attributes.ps1') -WorkDir $WorkDir -Ntfs $fixture `
+        -Dwarfs $mounts.direct -ResultPath ([IO.Path]::ChangeExtension($ResultPath, '.profile-attributes.csv'))
     foreach ($name in @('baseline', 'current')) {
         $upper = Join-Path $WorkDir "$name-upper"
         $null = [IO.Directory]::CreateDirectory($upper)

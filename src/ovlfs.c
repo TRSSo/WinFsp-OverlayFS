@@ -201,6 +201,9 @@ int wmain(int argc, wchar_t **argv) {
   RootError = CheckBackingRoot(g_LowerRoot, 0, &LowerResolved);
   BOOLEAN SameRoot = !wcscmp(g_UpperRoot, g_LowerRoot) ||
                      (UpperResolved && LowerResolved && !wcscmp(UpperResolved, LowerResolved));
+  BOOLEAN NestedRoots = UpperResolved && LowerResolved &&
+                        (IsNestedBackingRoot(UpperResolved, LowerResolved) ||
+                         IsNestedBackingRoot(LowerResolved, UpperResolved));
   free(UpperResolved);
   free(LowerResolved);
   if (RootError != ERROR_SUCCESS) {
@@ -209,6 +212,12 @@ int wmain(int argc, wchar_t **argv) {
   }
   if (SameRoot) {
     fprintf(stderr, "顶层和底层不能使用同一个目录 (错误码: %lu)\n",
+            (DWORD)ERROR_INVALID_PARAMETER);
+    return 1;
+  }
+
+  if (NestedRoots) {
+    fprintf(stderr, "顶层和底层目录不能相互嵌套 (错误码: %lu)\n",
             (DWORD)ERROR_INVALID_PARAMETER);
     return 1;
   }

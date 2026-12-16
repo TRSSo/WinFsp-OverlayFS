@@ -105,6 +105,12 @@ static PWSTR ResolveBackingRoot(HANDLE H) {
   return Name;
 }
 
+/* Normalized kernel paths from ResolveBackingRoot have no trailing separator. */
+static BOOLEAN IsNestedBackingRoot(PCWSTR Parent, PCWSTR Candidate) {
+  SIZE_T Length = wcslen(Parent);
+  return !wcsncmp(Candidate, Parent, Length) && Candidate[Length] == L'\\';
+}
+
 /* Follow a configured backing mount, but reject a file used as its root. */
 static DWORD CheckBackingRoot(PCWSTR Path, DWORD Access, PWSTR *Resolved) {
   *Resolved = NULL;

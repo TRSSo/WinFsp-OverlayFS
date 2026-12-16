@@ -15,6 +15,7 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'overlayfs.ps1')
 . (Join-Path $PSScriptRoot 'posix.ps1')
+. (Join-Path $PSScriptRoot 'restricted-upper.ps1')
 if (!$WinFspVersion -or !$WinFspArchive -or !$WinFspSha256 -or
     !$DwarfsVersion -or !$DwarfsArchive -or !$DwarfsSha256) {
     throw 'The pinned WinFsp test and DwarFS release inputs are required'
@@ -530,6 +531,7 @@ try {
     }
     Test-DirectStreamOverwrite $root 'NTFS'
     Invoke-Memfs 'memfs-stream-control' -Body { param($Upper) Test-DirectStreamOverwrite $Upper 'MemFS' }
+    Test-RestrictedUpper
     if ($Posix) { Test-NativePosixControl $root $winfspTestExe $copyProbe }
 
     $archive = Join-Path $root $DwarfsArchive

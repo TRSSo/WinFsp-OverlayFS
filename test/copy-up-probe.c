@@ -2233,7 +2233,50 @@ End:
   return Step ? 208 : 0;
 }
 
+static int TestRestrictedUpper(PCWSTR Mount, PCWSTR Upper) {
+  const DWORD Mask = FILE_NAMED_STREAMS | FILE_SUPPORTS_EXTENDED_ATTRIBUTES;
+  DWORD Backing = 0, Advertised = 0;
+  if (!QueryVolumeFlags(Upper, &Backing) || !QueryVolumeFlags(Mount, &Advertised) ||
+      ((Backing | Advertised) & Mask) || !(Advertised & FILE_PERSISTENT_ACLS))
+    return 212;
+
+  PWSTR Ads = StrCat2(Mount, L"\\with-stream:payload");
+  PWSTR Plain = StrCat2(Mount, L"\\plain-upper");
+  PWSTR EaFile = StrCat2(Mount, L"\\with-ea");
+  if (!Ads || !Plain || !EaFile || !LoadEaFunctions())
+    return 213;
+  HANDLE H = CreateFileW(Ads, GENERIC_READ, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  if (H != INVALID_HANDLE_VALUE) {
+    CloseHandle(H);
+    return 214;
+  }
+  /* Query a lower file with real EAs; set on an already-upper file so
+     a denied request cannot be confused with access or copy-up failure. */
+  BYTE Entry[] = {0,0,0,0, 0,4,1,0, 'T','E','S','T',0, 1};
+  IO_STATUS_BLOCK Io = {0};
+  H = CreateFileW(EaFile, FILE_READ_EA | SYNCHRONIZE, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  if (H == INVALID_HANDLE_VALUE)
+    return 215;
+  ULONG Buffer[64];
+  NTSTATUS Query = g_QueryEa(H, &Io, Buffer, sizeof Buffer, FALSE, NULL, 0, NULL, TRUE);
+  CloseHandle(H);
+  H = CreateFileW(Plain, FILE_WRITE_EA | SYNCHRONIZE, OVL_SHARE, NULL, OPEN_EXISTING, 0, NULL);
+  if (H == INVALID_HANDLE_VALUE)
+    return 215;
+  NTSTATUS Set = g_SetEa(H, &Io, Entry, sizeof Entry);
+  CloseHandle(H);
+  printf("Restricted upper: backing=0x%08lX overlay=0x%08lX EA query=%08lX set=%08lX\n",
+         Backing, Advertised, (ULONG)Query, (ULONG)Set);
+  free(EaFile);
+  free(Plain);
+  free(Ads);
+  return Query == STATUS_INVALID_DEVICE_REQUEST &&
+      Set == STATUS_INVALID_DEVICE_REQUEST ? 0 : 216;
+}
+
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 4 && !wcscmp(argv[1], L"--restricted-upper"))
+    return TestRestrictedUpper(argv[2], argv[3]);
   if (argc == 4 && !wcscmp(argv[1], L"--overlay-volume"))
     return TestOverlayVolume(argv[2], argv[3]);
   if ((argc == 4 || argc == 6) && !wcscmp(argv[1], L"--legacy-case-rename"))

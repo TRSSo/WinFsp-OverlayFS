@@ -61,6 +61,8 @@ typedef NTSTATUS (NTAPI *OVL_NT_CREATE)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES
                                         PIO_STATUS_BLOCK, PLARGE_INTEGER, ULONG,
                                         ULONG, ULONG, ULONG, PVOID, ULONG);
 static OVL_NT_CREATE g_NtCreate;
+typedef WCHAR (NTAPI *OVL_UPCASE_CHAR)(WCHAR);
+static OVL_UPCASE_CHAR g_UpcaseChar;
 #define OVL_SEC (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)
 #define OVL_SHARE (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
 static CRITICAL_SECTION g_CopyUpCs;
@@ -490,7 +492,8 @@ static BOOLEAN LoadEaFunctions(void) {
   g_QueryInfo = (OVL_QUERY_INFO)GetProcAddress(Nt, "NtQueryInformationFile");
   g_QueryDirectory = (OVL_QUERY_DIRECTORY)GetProcAddress(Nt, "NtQueryDirectoryFile");
   g_NtCreate = (OVL_NT_CREATE)GetProcAddress(Nt, "NtCreateFile");
-  return g_QueryEa && g_SetEa && g_QueryInfo && g_NtCreate;
+  g_UpcaseChar = (OVL_UPCASE_CHAR)GetProcAddress(Nt, "RtlUpcaseUnicodeChar");
+  return g_QueryEa && g_SetEa && g_QueryInfo && g_NtCreate && g_UpcaseChar;
 }
 
 static DWORD GetLowerAttributes(PCWSTR Rel, PWSTR *Path) {
@@ -2255,16 +2258,26 @@ typedef struct _NAMESET {
   ULONG Count, Capacity;
 } NAMESET;
 
-/* 计算字符串的 FNV-1a 哈希值 (忽略大小写) */
-static ULONG NameHash(PCWSTR s) {
-  ULONG h = 2166136261u;
-  for (; *s; s++) {
-    WCHAR c = *s;
-    if (c >= L'A' && c <= L'Z')
-      c += 32;
-    h = (h ^ (USHORT)c) * 16777619u;
-  }
-  return h;
+/* Hash and equality must use exactly the same Windows uppercase mapping.
+   Do not normalize names: combining characters are part of the filename. */
+static WCHAR FoldDirectoryChar(WCHAR C) {
+  if (C < 0x80)
+    return C >= L'a' && C <= L'z' ? (WCHAR)(C - (L'a' - L'A')) : C;
+  return g_UpcaseChar(C);
+}
+
+static ULONG NameHash(PCWSTR Name) {
+  ULONG Hash = 2166136261u;
+  for (; *Name; ++Name)
+    Hash = (Hash ^ (USHORT)FoldDirectoryChar(*Name)) * 16777619u;
+  return Hash;
+}
+
+static BOOLEAN SameDirectoryName(PCWSTR A, PCWSTR B) {
+  for (; *A && *B; ++A, ++B)
+    if (*A != *B && FoldDirectoryChar(*A) != FoldDirectoryChar(*B))
+      return FALSE;
+  return *A == *B;
 }
 
 /* 初始化名称哈希集合 (用于目录合并去重) */
@@ -2313,7 +2326,7 @@ static char NameSetInsert(NAMESET *Set, PCWSTR Name) {
       Set->Count++;
       return 0;
     }
-    if (_wcsicmp(e, Name) == 0)
+    if (SameDirectoryName(e, Name))
       return 1;
     i = (i + 1) & (Set->Capacity - 1);
   }

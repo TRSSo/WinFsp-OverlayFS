@@ -2847,9 +2847,19 @@ static int TestSparseAllocation(PCWSTR Mounted, PCWSTR Upper, BOOL Seed) {
   printf("Sparse allocation: native=%lld/%lld mounted=%lld/%lld\n",
          A.AllocationSize.QuadPart, A.EndOfFile.QuadPart,
          B.AllocationSize.QuadPart, B.EndOfFile.QuadPart);
-  if (A.EndOfFile.QuadPart == Size && A.AllocationSize.QuadPart >= 0 &&
-      A.AllocationSize.QuadPart < Size && B.EndOfFile.QuadPart == Size &&
-      B.AllocationSize.QuadPart == A.AllocationSize.QuadPart)
+  LONGLONG NativeBulk = -1, NativeExact = -1, MountedBulk = -1, MountedExact = -1;
+  PCWSTR Name = L"allocation-sparse.bin";
+  BOOL Listed = DirectoryRecord(Upper, Name, NULL, &NativeBulk, NULL) &&
+      ExactDirectoryRecord(Upper, Name, NULL, &NativeExact, NULL) &&
+      DirectoryRecord(Mounted, Name, NULL, &MountedBulk, NULL) &&
+      ExactDirectoryRecord(Mounted, Name, NULL, &MountedExact, NULL);
+  printf("Sparse directory allocation: native=%lld/%lld mounted=%lld/%lld\n",
+         NativeBulk, NativeExact, MountedBulk, MountedExact);
+  /* WinFsp normalizes handle allocation to at least EOF in its file node.
+     Directory responses are separate and can expose the native result. */
+  if (Listed && NativeBulk >= 0 && NativeExact >= 0 &&
+      MountedBulk == NativeBulk && MountedExact == NativeExact &&
+      A.EndOfFile.QuadPart == Size && B.EndOfFile.QuadPart == Size)
     Result = 0;
   goto Done;
 Fail:
@@ -2867,7 +2877,8 @@ Done:
 
 int wmain(int argc, wchar_t **argv) {
   if (argc == 5 && !wcscmp(argv[1], L"--sparse-allocation"))
-    return TestSparseAllocation(argv[2], argv[3], !wcscmp(argv[4], L"write"));
+    return LoadEaFunctions() && g_QueryDirectory ?
+        TestSparseAllocation(argv[2], argv[3], !wcscmp(argv[4], L"write")) : 150;
   if (argc == 4 && !wcscmp(argv[1], L"--directory-ea-sizes"))
     return LoadEaFunctions() && g_QueryDirectory ? TestDirectoryEaSizes(argv[2], argv[3]) : 150;
   if (argc == 4 && !wcscmp(argv[1], L"--exact-change-time"))

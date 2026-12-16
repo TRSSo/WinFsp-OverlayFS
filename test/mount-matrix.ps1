@@ -167,8 +167,8 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Write-Host "PASS native directory EA sizes / $Label / $phase"
                 if ($Label -in @('ntfs-ntfs', 'dwarfs-ntfs')) {
                     & $copyProbe '--sparse-allocation' $mount $Upper $phase
-                    if ($LASTEXITCODE -ne 0) { throw "Native NTFS sparse allocation mismatch: $LASTEXITCODE" }
-                    Write-Host "PASS native NTFS sparse allocation / $Label / $phase"
+                    if ($LASTEXITCODE -ne 0) { throw "NTFS sparse file directory metadata mismatch: $LASTEXITCODE" }
+                    Write-Host "PASS native NTFS sparse file directory metadata / $Label / $phase"
                 }
             }
             if ($phase -eq 'write') {

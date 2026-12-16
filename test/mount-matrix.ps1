@@ -822,7 +822,7 @@ public static class MatrixWinFsp {
         $identity.Dispose()
     }
 
-    Test-DwarfsLargeReadOnly $root $overlayExe $dwarfsExe[0].FullName $mkdwarfsExe[0].FullName $copyProbe $owner $group
+    Test-DwarfsLargeFile $root $overlayExe $dwarfsExe[0].FullName $mkdwarfsExe[0].FullName $copyProbe $owner $group
 
     New-RelativeLinkFixture $seed
     New-LowerLinkSecurityFixture $seed

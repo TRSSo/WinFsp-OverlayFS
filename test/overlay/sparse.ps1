@@ -88,7 +88,7 @@ function Test-CompressedSparseUpper($Root, $OverlayExe, $NtfsLower, $CopyProbe) 
     Wait-Path (Join-Path $compressedMount 'sparse-copy-ranges.bin') $null -Unmounted
 }
 
-function Test-DwarfsLargeReadOnly($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $CopyProbe, $Owner, $Group) {
+function Test-DwarfsLargeFile($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $CopyProbe, $Owner, $Group) {
     $name = 'huge.bin'
     $seed = [IO.Directory]::CreateDirectory((Join-Path $Root 'dwarfs-large-seed')).FullName
     & $CopyProbe '--dwarfs-large-seed' (Join-Path $seed $name)
@@ -126,10 +126,27 @@ function Test-DwarfsLargeReadOnly($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $CopyP
             }
             Wait-Path $file $null -Unmounted
         }
+        & $CopyProbe '--compressed-upper-setup' $ntfs
+        if ($LASTEXITCODE -ne 0) { throw 'Could not enable NTFS compression for the large-file upper' }
         & $checkRead $ntfs 'ntfs'
         Invoke-Memfs 'dwarfs-large-memfs-upper' -Body {
             param($Upper)
             & $checkRead $Upper 'memfs'
+        }
+
+        foreach ($phase in @('write', 'remount')) {
+            $mount = if ($phase -eq 'write') { Join-Path $Root 'dwarfs-large-write-view' } else { 'O:' }
+            $file = if ($phase -eq 'write') { Join-Path $mount $name } else { "O:\$name" }
+            $overlay = Start-Filesystem $OverlayExe @('-l', $lower, '-u', $ntfs, '-m', $mount)
+            try {
+                Wait-Path $file $overlay
+                & $CopyProbe '--dwarfs-large-write' $file $lowerFile (Join-Path $ntfs $name) $phase
+                if ($LASTEXITCODE -ne 0) { throw "DwarFS >4 GiB NTFS write/remount failed ($phase): $LASTEXITCODE" }
+                Write-Host "PASS >4 GiB DwarFS-to-NTFS copy-up, mapping and upper data / $phase"
+            } finally {
+                Stop-Filesystem $overlay
+            }
+            Wait-Path $file $null -Unmounted
         }
     } finally {
         Stop-Filesystem $dwarfsProcess

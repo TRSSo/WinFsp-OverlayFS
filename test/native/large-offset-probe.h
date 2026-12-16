@@ -237,3 +237,32 @@ static BOOL CheckDwarfsLargeView(PCWSTR Path, BYTE Expected) {
   CloseHandle(File);
   return Ok;
 }
+
+static int TestDwarfsLargeWrite(PCWSTR Mounted, PCWSTR Lower, PCWSTR Backing, BOOL Write) {
+  if (!CheckDwarfsLargeView(Lower, 'H') ||
+      !CheckDwarfsLargeView(Mounted, Write ? 'H' : 'W'))
+    return 1;
+  if (Write) {
+    HANDLE File = CreateFileW(Mounted, GENERIC_READ | GENERIC_WRITE, OVL_SHARE,
+                              NULL, OPEN_EXISTING, 0, NULL);
+    if (File == INVALID_HANDLE_VALUE) {
+      fprintf(stderr, "DwarFS copy-up open failed: Win32 %lu\n", GetLastError());
+      return 2;
+    }
+    BOOL Ok = SparseProbeByte(File, LARGE_SPARSE_HIGH, TRUE, 'W') && FlushFileBuffers(File);
+    CloseHandle(File);
+    if (!Ok)
+      return 3;
+  }
+  if (!CheckDwarfsLargeView(Mounted, 'W') || !CheckDwarfsLargeView(Backing, 'W') ||
+      !CheckDwarfsLargeView(Lower, 'H'))
+    return 4;
+
+  /* The Windows DwarFS mount cannot advertise holes. Copy-up may stream the
+     full logical length; the compressed NTFS fixture keeps disk usage small. */
+  DWORD High = 0;
+  DWORD Low = GetCompressedFileSizeW(Backing, &High);
+  UINT64 Bytes = ((UINT64)High << 32) | Low;
+  printf("DwarFS NTFS upper physical bytes=%llu logical bytes=%lld\n", Bytes, LARGE_SPARSE_EOF);
+  return Bytes > 0 && Bytes < 64 * 1024 * 1024 ? 0 : 5;
+}

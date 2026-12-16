@@ -176,8 +176,8 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 & $copyProbe $Lower $Upper 'delete-staged-recovered'
                 if ($LASTEXITCODE -ne 0) { throw "Recovery of a detached directory failed: $LASTEXITCODE" }
                 Write-Host "PASS startup recovery finishes already-detached directory removal / $Label"
-                Test-AtomicCopyUp $mount $Upper $Lower $copyProbe $Label
                 Test-PausedDirectoryCopy $mount $Upper $Lower $copyProbe $Label
+                Test-AtomicCopyUp $mount $Upper $Lower $copyProbe $Label
                 Test-PausedDirectoryCopy $mount $Upper $Lower $copyProbe $Label -Abort
                 & $copyProbe '--guid-identity' (Join-Path $mount 'guid-identity-probe')
                 if ($LASTEXITCODE -ne 0) { throw "GUID reparse identity test failed: $LASTEXITCODE" }
@@ -421,8 +421,9 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 & (Join-Path $PSScriptRoot 'winfsp-tests.ps1') -Mount $mount -WorkDir $work -TestExe $winfspTestExe -Mode $mode -Inventory:($Label -eq 'ntfs-ntfs' -and !$drive)
                 if ($drive -and $NtfsFixtures) { Test-NtfsFixtures $mount $Upper $Lower }
                 if ($phase -eq 'write' -and
-                    @([IO.Directory]::GetDirectories($stageDir, '*.dir')).Count -ne 2) {
-                    throw 'An inline recovery probe removed the staged directories before unmount'
+                    (@([IO.Directory]::GetDirectories($stageDir, '*.dir')).Count -ne 2 -or
+                     @([IO.Directory]::GetFiles($stageDir, '*.tmp')).Count -ne 1)) {
+                    throw 'An inline recovery probe removed crash residues before unmount'
                 }
             }
         } catch {

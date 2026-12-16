@@ -4,20 +4,21 @@ param()
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'windows-test-summary.ps1')
+. (Join-Path $PSScriptRoot 'download.ps1')
 $report = @{
     Matrix = [Collections.Generic.List[object]]::new()
     WinFsp = [Collections.Generic.List[object]]::new()
     Inventory = $null
 }
-$stage = 'WinFsp installation'
+$stage = 'CI download checks'
 $failure = $null
 Push-Location $repo
 try {
+    & (Join-Path $repo 'test/download.ps1')
+    $stage = 'WinFsp installation'
     $installer = Join-Path $env:RUNNER_TEMP 'winfsp.msi'
     $installLog = Join-Path $env:RUNNER_TEMP 'winfsp-install.log'
-    Invoke-WebRequest -Uri "https://github.com/winfsp/winfsp/releases/download/$env:WINFSP_VER/$env:WINFSP_NAME" -OutFile $installer
-    $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash
-    if ($hash -ne $env:WINFSP_SHA256) { throw "WinFsp MSI SHA256 mismatch: $hash" }
+    Get-VerifiedDownload -Uri "https://github.com/winfsp/winfsp/releases/download/$env:WINFSP_VER/$env:WINFSP_NAME" -Path $installer -Sha256 $env:WINFSP_SHA256
     $proc = Start-Process msiexec.exe -ArgumentList @(
         '/qn', '/norestart', '/i', ('"{0}"' -f $installer),
         'ADDLOCAL=F.Developer', '/l*v', ('"{0}"' -f $installLog)

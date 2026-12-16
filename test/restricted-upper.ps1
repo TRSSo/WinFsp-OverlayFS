@@ -34,11 +34,8 @@ function Test-RestrictedUpper {
     $src = Join-Path $fixture 'passthrough.c'
     $exe = Join-Path $fixture 'passthrough.exe'
     $revision = 'fde790d8ea41283606d1c56b557608a17e455f59'
-    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/winfsp/winfsp/$revision/tst/passthrough/passthrough.c" -OutFile $src
-    $blob = & git hash-object --no-filters $src
-    if ($LASTEXITCODE -ne 0 -or $blob -ne '2ffe20026fdffb731d1e4e1361c47e29590c7595') {
-        throw 'Unexpected pinned WinFsp passthrough source'
-    }
+    Get-VerifiedDownload -Uri "https://raw.githubusercontent.com/winfsp/winfsp/$revision/tst/passthrough/passthrough.c" -Path $src `
+        -GitBlob '2ffe20026fdffb731d1e4e1361c47e29590c7595'
     Push-Location -LiteralPath $fixture
     try {
         & cl /utf-8 /O2 /W3 /DUNICODE /D_UNICODE /I (Join-Path $sdk 'inc') $src /link "/LIBPATH:$(Join-Path $sdk 'lib')" winfsp-x64.lib advapi32.lib delayimp.lib /DELAYLOAD:winfsp-x64.dll "/OUT:$exe"

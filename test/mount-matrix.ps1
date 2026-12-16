@@ -179,6 +179,11 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 & $copyProbe '--directory-copy-up-ids' $mount $Lower $Upper $phase
                 if ($LASTEXITCODE -ne 0) { throw "File identity after copy-up differs: $LASTEXITCODE" }
                 Write-Host "PASS file IDs after copy-up / $Label / $phase"
+                if ($Label -eq 'ntfs-ntfs') {
+                    & $copyProbe '--sparse-copy-up' $mount $Lower $Upper $phase
+                    if ($LASTEXITCODE -ne 0) { throw "NTFS sparse copy-up regression: $LASTEXITCODE" }
+                    Write-Host "PASS sparse copy-up retains holes / $Label / $phase"
+                }
                 if ($Label -in @('ntfs-ntfs', 'dwarfs-ntfs')) {
                     & $copyProbe '--sparse-allocation' $mount $Upper $phase
                     if ($LASTEXITCODE -ne 0) { throw "NTFS sparse file directory metadata mismatch: $LASTEXITCODE" }

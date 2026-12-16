@@ -431,8 +431,11 @@ static BOOL SetDirectoryProbeEa(PCWSTR Path) {
 
 #include "shutdown-probe.h"
 #include "packaged-write-probe.h"
+#include "notification-probe.h"
 
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 4 && !wcscmp(argv[1], L"--directory-notifications"))
+    return TestDirectoryNotifications(argv[2], argv[3]);
   if (argc == 8 && !wcscmp(argv[1], L"--first-writer"))
     return TestFirstWriter(argv[2], argv[3], argv[4], argv[5], argv[6], !wcscmp(argv[7], L"last"));
   if (argc == 3 && !wcscmp(argv[1], L"--bounded-write"))

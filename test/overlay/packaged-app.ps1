@@ -26,6 +26,7 @@ function New-PackagedAppFixture([string] $Seed, [string] $BuildDir) {
     [IO.File]::WriteAllText((Join-Path $folder 'settings.ini'), 'factory')
     [IO.File]::WriteAllText((Join-Path $folder 'settings-atomic.ini'), 'factory')
     [IO.File]::WriteAllText((Join-Path $folder 'settings-replaced.ini'), 'factory')
+    [IO.File]::WriteAllText((Join-Path $folder 'settings-interrupted.ini'), 'factory')
 }
 
 function Test-PackagedAppFixture([string] $Mount, [string] $Lower, [string] $Upper,
@@ -69,7 +70,17 @@ function Test-PackagedAppFixture([string] $Mount, [string] $Lower, [string] $Upp
         }
     }
 
-    Invoke-PackagedApp $Mount $expected $replacement "$Label / $Phase"
+    if ($Phase -eq 'write') {
+        Test-PackagedConfigInterruption $Mount $Upper $Label
+        if (Test-Path -LiteralPath (Join-Path $Upper 'packaged-app\settings-interrupted.ini')) {
+            throw "Staging the interrupted save copied up the original configuration / $Label"
+        }
+    } elseif ($Phase -eq 'remount') {
+        Test-PackagedConfigRetry $Mount $Upper $Label
+    }
+    Assert-Content (Join-Path $Lower 'packaged-app') 'settings-interrupted.ini' 'factory'
+
+    Invoke-PackagedApp $Mount @($expected, $replacement) "$Label / $Phase"
 
     $upperFolder = Join-Path $Upper 'packaged-app'
     foreach ($leaf in @('ovl-fixture.exe', 'ovl-fixture-sidecar.dll', 'ovl-fixture-sqlite.exe', 'assets\message.txt')) {
@@ -174,16 +185,56 @@ function Test-PackagedSqliteRollbackRecovery($Mount, $Backing, $Label) {
     Write-Host "PASS SQLite rollback restores all committed rows and deletes its journal / $Label"
 }
 
-function Invoke-PackagedApp([string] $Mount, [string] $expected, [string] $replacement, [string] $Label) {
-    $folder = Join-Path $Mount 'packaged-app'
-    $exe = Join-Path $folder 'ovl-fixture.exe'
-    # Keep the CWD outside the image. The DLL loader and app must use the EXE path.
+function Start-PackagedApp([string] $Mount, [string[]] $Arguments) {
+    $exe = Join-Path $Mount 'packaged-app\ovl-fixture.exe'
     $info = [Diagnostics.ProcessStartInfo]::new($exe)
     $info.UseShellExecute = $false
     $info.WorkingDirectory = $root
-    $info.ArgumentList.Add($expected)
-    $info.ArgumentList.Add($replacement)
-    $child = [Diagnostics.Process]::Start($info)
+    foreach ($arg in $Arguments) { $info.ArgumentList.Add($arg) }
+    [Diagnostics.Process]::Start($info)
+}
+
+function Test-PackagedConfigInterruption($Mount, $Backing, $Label) {
+    $key = 'Local\OverlayConfig-' + [guid]::NewGuid()
+    $ready = [Threading.EventWaitHandle]::new($false, 'ManualReset', $key)
+    $child = $null
+    try {
+        $child = Start-PackagedApp $Mount @('factory', 'stage', $key)
+        if (!$ready.WaitOne(10000) -or $child.HasExited) {
+            throw "Application did not reach the staged config save / $Label"
+        }
+        $child.Kill()
+        if (!$child.WaitForExit(10000)) { throw "Could not interrupt config save / $Label" }
+        Assert-Content (Join-Path $Mount 'packaged-app') 'settings-interrupted.ini' 'factory'
+        Assert-Content (Join-Path $Backing 'packaged-app') 'settings-interrupted.tmp' 'partial'
+    } finally {
+        if ($child) {
+            if (!$child.HasExited) {
+                $child.Kill()
+                $child.WaitForExit()
+            }
+            $child.Dispose()
+        }
+        $ready.Dispose()
+    }
+}
+
+function Test-PackagedConfigRetry($Mount, $Backing, $Label) {
+    $view = Join-Path $Mount 'packaged-app'
+    Assert-Content $view 'settings-interrupted.ini' 'factory'
+    Assert-Content $view 'settings-interrupted.tmp' 'partial'
+    Invoke-PackagedApp $Mount @('factory', 'retry', '-') $Label
+    $upper = Join-Path $Backing 'packaged-app'
+    Assert-Content $upper 'settings-interrupted.ini' 'saved-after-restart'
+    if (Test-Path -LiteralPath (Join-Path $upper 'settings-interrupted.tmp')) {
+        throw "Application retry left a stale config temp file / $Label"
+    }
+    Write-Host "PASS interrupted config save preserves original and retries successfully / $Label"
+}
+
+function Invoke-PackagedApp([string] $Mount, [string[]] $Arguments, [string] $Label) {
+    # Keep the CWD outside the image. The DLL loader and app must use the EXE path.
+    $child = Start-PackagedApp $Mount $Arguments
     try {
         if (!$child.WaitForExit(10000)) { throw "Packaged app did not exit / $Label" }
         if ($child.ExitCode -ne 0) { throw "Packaged app failed / $Label / exit $($child.ExitCode)" }
@@ -242,6 +293,8 @@ function Test-PackagedDwarfsApp($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $Owner, 
     $rollbackDigest = (Get-FileHash -LiteralPath (Join-Path $appSeed 'packaged-app\rollback.sqlite3')).Hash
     Test-PackagedSqliteRollbackCrash $appSeed $appSeed $rollbackDigest 'direct NTFS'
     Test-PackagedSqliteRollbackRecovery $appSeed $appSeed 'direct NTFS'
+    Test-PackagedConfigInterruption $appSeed $appSeed 'direct NTFS'
+    Test-PackagedConfigRetry $appSeed $appSeed 'direct NTFS'
     $lower = Join-Path $Root 'application-lower'
     $leaf = 'packaged-app\ovl-fixture.exe'
     $lowerReady = Join-Path $lower $leaf
@@ -262,7 +315,7 @@ function Test-PackagedDwarfsApp($Root, $OverlayExe, $Dwarfs, $MkDwarfs, $Owner, 
     }
     try {
         Wait-Path $lowerReady $dwarfsChild
-        Invoke-PackagedApp $lower 'factory' '-' 'direct DwarFS'
+        Invoke-PackagedApp $lower @('factory', '-') 'direct DwarFS'
         Invoke-PackagedSqlite $lower @('read', 'factory')
         Write-Host 'PASS direct DwarFS launches executable and adjacent DLL'
         $upper = [IO.Directory]::CreateDirectory((Join-Path $Root 'application-ntfs-upper')).FullName

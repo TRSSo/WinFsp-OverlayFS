@@ -402,6 +402,9 @@ try {
         }
     }
 
+    & (Join-Path $PSScriptRoot 'parent-root-change.ps1') -Dwarfs $Dwarfs -MkDwarfs $MkDwarfs `
+        -WorkDir (Join-Path $WorkDir 'parent-root-change')
+
     & (Join-Path $PSScriptRoot 'parent-query.ps1') -Lower $mounts.direct -ControlMount $mounts.current `
         -ControlUpper (Join-Path $WorkDir 'current-upper') -Sdk $Sdk `
         -WorkDir (Join-Path $WorkDir 'parent-query') `

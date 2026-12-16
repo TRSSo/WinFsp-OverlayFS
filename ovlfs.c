@@ -1860,7 +1860,8 @@ static NTSTATUS EnsureWhiteoutStorage(PCWSTR Rel, PWSTR *MarkerPath) {
     if (!CreateDirectoryW(Path, NULL)) {
       DWORD Error = GetLastError();
       DWORD Attr = GetFileAttributesW(Path);
-      if (Error != ERROR_ALREADY_EXISTS || Attr == INVALID_FILE_ATTRIBUTES ||
+      if ((Error != ERROR_ALREADY_EXISTS && Error != ERROR_FILE_EXISTS) ||
+          Attr == INVALID_FILE_ATTRIBUTES ||
           (Attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != FILE_ATTRIBUTE_DIRECTORY) {
         free(Path);
         return W32Err(Error);

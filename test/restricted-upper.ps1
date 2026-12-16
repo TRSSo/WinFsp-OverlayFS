@@ -17,13 +17,13 @@ function Test-RestrictedUpper {
     }
     Push-Location -LiteralPath $fixture
     try {
-        & cl /utf-8 /O2 /W3 /I (Join-Path $sdk 'inc') $src /link "/LIBPATH:$(Join-Path $sdk 'lib')" winfsp-x64.lib advapi32.lib delayimp.lib /DELAYLOAD:winfsp-x64.dll "/OUT:$exe"
+        & cl /utf-8 /O2 /W3 /DUNICODE /D_UNICODE /I (Join-Path $sdk 'inc') $src /link "/LIBPATH:$(Join-Path $sdk 'lib')" winfsp-x64.lib advapi32.lib delayimp.lib /DELAYLOAD:winfsp-x64.dll "/OUT:$exe"
         if ($LASTEXITCODE -ne 0) { throw 'Restricted upper passthrough build failed' }
     } finally {
         Pop-Location
     }
 
-    foreach ($name in @('plain', 'with-stream', 'with-ea')) {
+    foreach ($name in @('plain', 'with-stream', 'with-ea', 'hide-a', 'hide-b')) {
         [IO.File]::WriteAllText((Join-Path $lower $name), $name)
     }
     Set-Content -LiteralPath (Join-Path $lower 'with-stream') -Stream payload -Value 'lower ADS' -NoNewline
@@ -70,7 +70,16 @@ function Test-RestrictedUpper {
             [IO.File]::AppendAllText((Join-Path $mount 'plain'), ' updated')
             Assert-Content $backing 'plain' 'plain updated'
             Assert-Content $lower 'plain' 'plain'
-            Write-Host 'PASS upper without ADS/EA: flags, requests, plain writes, staging reuse and lossless copy-up rejection'
+            $markers = Join-Path $backing "$([char]0xF03A)whiteout$([char]0xF02E)"
+            foreach ($name in @('hide-a', 'hide-b')) {
+                [IO.File]::Delete((Join-Path $mount $name))
+                if ([IO.File]::Exists((Join-Path $mount $name)) -or
+                    ![IO.File]::Exists((Join-Path $markers $name))) {
+                    throw "Could not publish lower-file whiteout: $name"
+                }
+                Assert-Content $lower $name $name
+            }
+            Write-Host 'PASS upper without ADS/EA: flags, requests, plain writes, staging/whiteout reuse and lossless copy-up rejection'
         } finally {
             Stop-Filesystem $overlay
         }

@@ -83,15 +83,15 @@ function Add-WindowsBenchmarkSummary($Lines, [string] $Directory, [hashtable] $I
     }
 
     if ($main | Where-Object arm -eq 'copy64') {
-        $Lines.Add('### Current build: 1 MiB vs 64 KiB copy buffer')
+        $Lines.Add('### Current build: adaptive vs fixed copy buffer')
         $Lines.Add('')
-        $Lines.Add('Both arms use identical current sources and batched parent lookup. The 64 KiB build is a benchmark variant, not a shipped setting.')
+        $Lines.Add('Both arms use the current sources and batched parent lookup. Only the adaptive build can grow from 64 KiB to 1 MiB.')
         $Lines.Add('')
         $bufferSamples = @(foreach ($row in $main) {
             if ($row.workload -in @('copy-up', 'copy-boundary') -and $row.arm -in @('current', 'copy64')) {
                 [pscustomobject]@{
                     workload = $row.workload
-                    buffer = if ($row.arm -eq 'current') { '1 MiB' } else { '64 KiB' }
+                    buffer = if ($row.arm -eq 'current') { 'Adaptive 64 KiB–1 MiB' } else { 'Fixed 64 KiB' }
                     milliseconds = $row.milliseconds
                 }
             }

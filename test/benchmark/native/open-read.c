@@ -69,11 +69,11 @@ static BOOL ReadSmallFiles(PCWSTR Mode, unsigned Round) {
   return TRUE;
 }
 
-/* Match the 1 MiB transfer-buffer fixture in mount.ps1. A write-open
+/* Match the 64 KiB and 1 MiB fixtures in mount.ps1. A write-open
    copies up first; test the upper file size before modifying its last byte. */
 static BOOL CopyBoundaryFiles(unsigned Round) {
-  static const DWORD Sizes[] = {0, STREAM_BLOCK_BYTES - 1,
-                                STREAM_BLOCK_BYTES, STREAM_BLOCK_BYTES + 1};
+  static const DWORD Sizes[] = {0, 64 * 1024 - 1, 64 * 1024, 64 * 1024 + 1,
+                                STREAM_BLOCK_BYTES - 1, STREAM_BLOCK_BYTES, STREAM_BLOCK_BYTES + 1};
   for (unsigned Group = 0; Group < ARRAYSIZE(Sizes); ++Group) {
     for (unsigned i = 0; i < 4; ++i) {
       WCHAR Path[64];

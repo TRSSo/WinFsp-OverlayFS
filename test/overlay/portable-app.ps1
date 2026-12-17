@@ -30,6 +30,7 @@ $relative = 'portable\editor\amd64'
 $document = 'overlay-startup.txt'
 # An ASCII document lets SCI_GETLENGTH confirm that the editor loaded the data, not just a window.
 $fixtureLength = 39
+$savedDocument = 'x'
 
 $root = $WorkDir
 $fixture = [IO.Directory]::CreateDirectory((Join-Path $WorkDir 'fixture')).FullName
@@ -151,6 +152,18 @@ function Test-PortableSettings([string] $Arm, [string] $Mount, [string] $Lower, 
     }
 }
 
+function Assert-PortableSave($App, [string] $Upper, [string] $Expected) {
+    # SCI_GETLENGTH and the application's File > Save command.
+    if ([OvlPortableEditor]::Send($App.Editor, 2006, 0) -ne $Expected.Length -or
+        [OvlPortableEditor]::Send($App.Main, 0x111, 41006) -eq -1) {
+        throw 'Notepad++ could not save the edited document'
+    }
+    if (![IO.File]::Exists($Upper) -or [IO.File]::ReadAllText($Upper) -cne $Expected -or
+        [IO.FileInfo]::new($Upper).Length -ne $Expected.Length) {
+        throw "Notepad++ did not save the expected $($Expected.Length) bytes to the upper layer"
+    }
+}
+
 function Save-PortableDocument([string] $Arm, $State) {
     $path = Join-Path $relative $document
     $lower = Join-Path $State.Lower $path
@@ -161,17 +174,23 @@ function Save-PortableDocument([string] $Arm, $State) {
     $app = Open-PortableEditor $State.Mount
     $saved = $false
     try {
-        # SCI_DOCUMENTEND, WM_CHAR, and the application's File > Save command.
-        if ([OvlPortableEditor]::Send($app.Editor, 2318, 0) -eq -1 -or
-            [OvlPortableEditor]::Send($app.Editor, 0x102, 33) -eq -1 -or
-            [OvlPortableEditor]::Send($app.Editor, 2006, 0) -ne ($fixtureLength + 1) -or
-            [OvlPortableEditor]::Send($app.Main, 0x111, 41006) -eq -1) {
-            throw "$Arm could not edit and save the lower-layer document"
+        Invoke-PortableCheck $Arm 'First document save copies up' {
+            # SCI_DOCUMENTEND and WM_CHAR (!).
+            if ([OvlPortableEditor]::Send($app.Editor, 2318, 0) -eq -1 -or
+                [OvlPortableEditor]::Send($app.Editor, 0x102, 33) -eq -1) {
+                throw 'Notepad++ could not append to the image document'
+            }
+            Assert-PortableSave $app $upper ($before + '!')
         }
-        if (![IO.File]::Exists($upper) -or [IO.File]::ReadAllText($upper) -cne ($before + '!')) {
-            throw "$Arm did not save the expected document to the upper layer"
+        Invoke-PortableCheck $Arm 'Second save truncates the upper copy' {
+            # SCI_SELECTALL and WM_CHAR replace the whole buffer with a single byte.
+            if ([OvlPortableEditor]::Send($app.Editor, 2013, 0) -eq -1 -or
+                [OvlPortableEditor]::Send($app.Editor, 0x102, [int][char]$savedDocument) -eq -1) {
+                throw 'Notepad++ could not shorten the saved document'
+            }
+            Assert-PortableSave $app $upper $savedDocument
+            if ((Get-FileHash -LiteralPath $lower).Hash -ne $lowerHash) { throw "$Arm modified the lower document" }
         }
-        if ((Get-FileHash -LiteralPath $lower).Hash -ne $lowerHash) { throw "$Arm modified the lower document" }
         $saved = $true
     } finally {
         if ($saved) { Close-PortableEditor $app }
@@ -183,7 +202,7 @@ function Test-PortableEditorState([string] $Arm, $State, [switch] $Saved) {
     $path = Join-Path $relative $document
     $expected = [IO.File]::ReadAllText((Join-Path $fixture $path))
     if ($Saved) {
-        $expected += '!'
+        $expected = $savedDocument
     } else {
         foreach ($entry in @($document, 'config.xml')) {
             if (Test-Path -LiteralPath (Join-Path (Join-Path $State.Upper $relative) $entry)) {
@@ -253,7 +272,7 @@ function Test-PortableUpper([string] $Arm, [string] $Tag, [string] $UpperPath = 
         Invoke-PortableCheck $arm 'Start editor and save word wrap' {
             Test-PortableSettings $arm $state.Mount $state.Lower $state.Upper
         }
-        Invoke-PortableCheck $arm 'Save document and verify backing files' { Save-PortableDocument $arm $state }
+        Invoke-PortableCheck $arm 'Edit and save document twice' { Save-PortableDocument $arm $state }
         $persistentUpper = $state.Upper
     } finally {
         Invoke-PortableCheck $arm 'Unmount after saving' { Remove-PortableMount $state }

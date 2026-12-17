@@ -31,6 +31,8 @@ $document = 'Overlay 保存 Étage.txt'
 $alternateDocument = 'OVERLAY 保存 Étage.TXT'
 $benchmarkDocument = 'overlay-startup.txt'
 $initialText = 'OverlayFS portable editor startup check'
+$siblingDir = 'documents\archive\reference'
+$siblingText = 'This separately archived document must not change.'
 # An ASCII document lets SCI_GETLENGTH confirm that the editor loaded the data, not just a window.
 $fixtureLength = $initialText.Length
 $savedDocument = 'x'
@@ -51,6 +53,9 @@ Invoke-PortableCheck 'Both' 'Prepare pinned fixture' {
     foreach ($name in @($document, $benchmarkDocument)) {
         [IO.File]::WriteAllText((Join-Path $portableDir $name), $initialText)
     }
+
+    $siblingPath = [IO.Directory]::CreateDirectory((Join-Path $portableDir $siblingDir)).FullName
+    [IO.File]::WriteAllText((Join-Path $siblingPath $document), $siblingText)
 
     [IO.File]::WriteAllText((Join-Path $fixture 'portable-ready.txt'), 'ready')
     & $MkDwarfs -i $fixture -o $image '--chmod=u+wx' "--set-owner=$FixtureOwner" "--set-group=$FixtureGroup"
@@ -106,6 +111,7 @@ function Open-PortableEditor([string] $Mount, [string] $Settings = '', [int] $Le
     $arguments = @('-multiInst', '-nosession')
     if ($Settings) { $arguments += "-settingsDir=$Settings" }
     $arguments += (Join-Path $folder $Name)
+    $titleName = [IO.Path]::GetFileName($Name)
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $child = Start-Filesystem (Join-Path $folder 'notepad++.exe') $arguments
     try {
@@ -114,7 +120,7 @@ function Open-PortableEditor([string] $Mount, [string] $Settings = '', [int] $Le
             $child.Refresh()
             if ($child.HasExited) { throw "Notepad++ exited before opening the document: $($child.ExitCode)" }
             $main = $child.MainWindowHandle
-            if ($main -ne [IntPtr]::Zero -and $child.MainWindowTitle.Contains($Name, [StringComparison]::OrdinalIgnoreCase)) {
+            if ($main -ne [IntPtr]::Zero -and $child.MainWindowTitle.Contains($titleName, [StringComparison]::OrdinalIgnoreCase)) {
                 $editor = [OvlPortableEditor]::ReadyEditor($main, $Length)
                 if ($editor -ne [IntPtr]::Zero) {
                     return @{ Process = $child; Main = $main; Editor = $editor; ReadyMs = $watch.Elapsed.TotalMilliseconds }
@@ -242,6 +248,24 @@ function Test-PortableEditorState([string] $Arm, $State, [switch] $Saved) {
     }
 }
 
+function Test-PortableSibling([string] $Arm, $State) {
+    $name = Join-Path $siblingDir $document
+    $path = Join-Path $relative $name
+    foreach ($view in @($State.Lower, $State.Mount)) {
+        if ([IO.File]::ReadAllText((Join-Path $view $path)) -cne $siblingText) {
+            throw "$Arm read unexpected contents for the archived document in $view"
+        }
+    }
+    # Open the archived file in the real editor too; its distinct length
+    # distinguishes it from both versions of the other same-named document.
+    $app = Open-PortableEditor $State.Mount -Name $name -Length $siblingText.Length
+    Close-PortableEditor $app
+    if (Test-Path -LiteralPath (Join-Path $State.Upper $path)) {
+        throw "$Arm unexpectedly copied the untouched archived document to the upper layer"
+    }
+    Write-Host "PASS portable Notepad++ $upperBackend/${Arm}: same-named archived document remained on lower and opened unchanged"
+}
+
 function New-PortableMount([string] $Arm, [string] $Tag, [string] $UpperPath = '') {
     $name = "$Tag-lower"
     $lower = Join-Path $WorkDir $name
@@ -296,6 +320,7 @@ function Test-PortableUpper([string] $Arm, [string] $Tag, [string] $UpperPath = 
     $state = Invoke-PortableCheck $arm 'Remount with saved upper' { New-PortableMount $arm "reopen-$Tag" $persistentUpper }
     try {
         Invoke-PortableCheck $arm 'Reopen Unicode document, case alias and settings' { Test-PortableEditorState $arm $state -Saved }
+        Invoke-PortableCheck $arm 'Open unchanged same-named archived document' { Test-PortableSibling $arm $state }
     } finally {
         Invoke-PortableCheck $arm 'Final unmount' { Remove-PortableMount $state }
     }

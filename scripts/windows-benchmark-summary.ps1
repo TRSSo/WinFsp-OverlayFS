@@ -58,6 +58,7 @@ function Add-WindowsBenchmarkSummary($Lines, [string] $Directory, [hashtable] $I
     $Lines.Add('- Timings are from this runner; small or overlapping ranges are not evidence of a speedup. Fresh mounts reuse a warmed image; this is not cold-disk timing.')
     $Lines.Add('')
 
+    $main = @()
     $mainPath = Join-Path $Directory "$prefix.csv"
     if (Test-Path -LiteralPath $mainPath) {
         $main = Import-Csv -LiteralPath $mainPath
@@ -65,7 +66,7 @@ function Add-WindowsBenchmarkSummary($Lines, [string] $Directory, [hashtable] $I
         $Lines.Add('')
         $Lines.Add('| Workload | Work per sample | n/arm | Direct DwarFS (ms) | Baseline (ms) | Current (ms) | Current vs baseline |')
         $Lines.Add('| --- | --- | ---: | ---: | ---: | ---: | ---: |')
-        foreach ($workload in ($main | Group-Object workload)) {
+        foreach ($workload in ($main | Where-Object arm -ne 'copy64' | Group-Object workload)) {
             $arms = @{}
             foreach ($arm in ($workload.Group | Group-Object arm)) {
                 $arms[$arm.Name] = Get-ReportStats $arm.Group 'milliseconds'
@@ -78,6 +79,24 @@ function Add-WindowsBenchmarkSummary($Lines, [string] $Directory, [hashtable] $I
             $first = $workload.Group[0]
             $Lines.Add("| $($workload.Name) | $($first.units) $($first.unit) | $counts | $(Format-BenchmarkRange $arms.direct) | $(Format-BenchmarkRange $arms.baseline) | $(Format-BenchmarkRange $arms.current) | $relative |")
         }
+        $Lines.Add('')
+    }
+
+    if ($main | Where-Object arm -eq 'copy64') {
+        $Lines.Add('### Current build: 1 MiB vs 64 KiB copy buffer')
+        $Lines.Add('')
+        $Lines.Add('Both arms use identical current sources and batched parent lookup. The 64 KiB build is a benchmark variant, not a shipped setting.')
+        $Lines.Add('')
+        $bufferSamples = @(foreach ($row in $main) {
+            if ($row.workload -in @('copy-up', 'copy-boundary') -and $row.arm -in @('current', 'copy64')) {
+                [pscustomobject]@{
+                    workload = $row.workload
+                    buffer = if ($row.arm -eq 'current') { '1 MiB' } else { '64 KiB' }
+                    milliseconds = $row.milliseconds
+                }
+            }
+        })
+        Add-BenchmarkMetricTable $Lines $bufferSamples @('workload', 'buffer') ([ordered]@{ 'Batch ms' = 'milliseconds' })
         $Lines.Add('')
     }
 

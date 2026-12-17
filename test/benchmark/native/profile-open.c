@@ -82,11 +82,12 @@ static __declspec(thread) BOOL InSecurityByName;
 static HANDLE Command, Ack;
 static PCWSTR ReportPath, NameReportPath;
 
-#define MAX_NAMED_ROWS 96
+#define MAX_NAMED_ROWS 256
 typedef struct {
   WCHAR Path[512];
   BUCKET_ID Id;
-  NTSTATUS Status;
+  ULONG Status;
+  const char *Api;
   LONGLONG Calls, Ticks;
 } NAMED_ROW;
 
@@ -113,6 +114,39 @@ static void Record(BUCKET_ID Id, LONGLONG Start) {
   }
 }
 
+/* With NamedLock held. Empty API denotes the outer callback, with NTSTATUS.
+   Named Win32 API calls use their Win32 error; NtQueryInformationFile uses NTSTATUS. */
+static void AppendNamed(BUCKET_ID Id, PCWSTR Path, const char *Api, ULONG Status, LONGLONG Delta) {
+  if (Path && !*Path)
+    Path = L"\\";
+  SIZE_T Length = Path ? wcslen(Path) : 0;
+  if (!Length || Length >= ARRAYSIZE(NamedRows[0].Path)) {
+    NamedOverflow = TRUE;
+    return;
+  }
+  unsigned I;
+  for (I = 0; I < NamedCount; ++I) {
+    NAMED_ROW *Row = &NamedRows[I];
+    if (Row->Id == Id && Row->Status == Status && !strcmp(Row->Api, Api) &&
+        CompareStringOrdinal(Row->Path, -1, Path, -1, TRUE) == CSTR_EQUAL)
+      break;
+  }
+  if (I == MAX_NAMED_ROWS) {
+    NamedOverflow = TRUE;
+    return;
+  }
+  NAMED_ROW *Row = &NamedRows[I];
+  if (I == NamedCount) {
+    ++NamedCount;
+    Row->Id = Id;
+    Row->Status = Status;
+    Row->Api = Api;
+    memcpy(Row->Path, Path, (Length + 1) * sizeof(WCHAR));
+  }
+  ++Row->Calls;
+  Row->Ticks += Delta;
+}
+
 static void RecordName(BUCKET_ID Id, LONGLONG Start, PCWSTR Path, NTSTATUS Status) {
   if (!Start)
     return;
@@ -125,39 +159,20 @@ static void RecordName(BUCKET_ID Id, LONGLONG Start, PCWSTR Path, NTSTATUS Statu
 
   /* Measure before the lock; ignore callbacks not finished by capture end. */
   AcquireSRWLockExclusive(&NamedLock);
-  if (!Enabled) {
-    ReleaseSRWLockExclusive(&NamedLock);
+  if (Enabled) {
+    InterlockedIncrement64(&Profile[Id].Calls);
+    InterlockedAdd64(&Profile[Id].Ticks, Delta);
+    AppendNamed(Id, Path, "", (ULONG)Status, Delta);
+  }
+  ReleaseSRWLockExclusive(&NamedLock);
+}
+
+static void RecordNamedApi(const char *Api, ULONG Status, LONGLONG Delta) {
+  if (!NameReportPath || !CallbackName)
     return;
-  }
-  InterlockedIncrement64(&Profile[Id].Calls);
-  InterlockedAdd64(&Profile[Id].Ticks, Delta);
-  if (Path && !*Path)
-    Path = L"\\";
-  SIZE_T Length = Path ? wcslen(Path) : 0;
-  if (!Length || Length >= ARRAYSIZE(NamedRows[0].Path)) {
-    NamedOverflow = TRUE;
-  } else {
-    unsigned I;
-    for (I = 0; I < NamedCount; ++I) {
-      NAMED_ROW *Row = &NamedRows[I];
-      if (Row->Id == Id && Row->Status == Status &&
-          CompareStringOrdinal(Row->Path, -1, Path, -1, TRUE) == CSTR_EQUAL)
-        break;
-    }
-    if (I < MAX_NAMED_ROWS) {
-      NAMED_ROW *Row = &NamedRows[I];
-      if (I == NamedCount) {
-        ++NamedCount;
-        Row->Id = Id;
-        Row->Status = Status;
-        memcpy(Row->Path, Path, (Length + 1) * sizeof(WCHAR));
-      }
-      ++Row->Calls;
-      Row->Ticks += Delta;
-    } else {
-      NamedOverflow = TRUE;
-    }
-  }
+  AcquireSRWLockExclusive(&NamedLock);
+  if (Enabled)
+    AppendNamed(InSecurityByName ? CallbackSecurity : CallbackOpen, CallbackName, Api, Status, Delta);
   ReleaseSRWLockExclusive(&NamedLock);
 }
 
@@ -221,6 +236,24 @@ static BOOL UnderRoot(PCWSTR Path, PCWSTR Root) {
 /* These detail rows are a breakdown of the original total, not additional
    time. Compare against the callback name to distinguish ancestors from leaf
    operations without relying on particular benchmark filenames. */
+static const char *NamedAttributeApi(PCWSTR Path) {
+  BOOL Upper = UnderRoot(Path, g_UpperRoot);
+  if (Upper && wcsstr(Path, L"\\" WHITEOUT_DIR L"\\"))
+    return "whiteout attributes";
+  if (!Upper && !UnderRoot(Path, g_LowerRoot))
+    return "other attributes";
+  PCWSTR Relative = Path + wcslen(Upper ? g_UpperRoot : g_LowerRoot);
+  PCWSTR Name = CallbackName;
+  if (*Relative == L'\\') ++Relative;
+  if (*Name == L'\\') ++Name;
+  SIZE_T Length = wcslen(Relative);
+  if (!_wcsicmp(Relative, Name))
+    return Upper ? "upper leaf attributes" : "lower leaf attributes";
+  if (Length < wcslen(Name) && Name[Length] == L'\\' && !_wcsnicmp(Relative, Name, Length))
+    return Upper ? "upper ancestor attributes" : "lower ancestor attributes";
+  return Upper ? "other upper attributes" : "other lower attributes";
+}
+
 static void RecordCallbackLower(PCWSTR Path, LONGLONG Delta, BOOL Attribute) {
   if (!CallbackName || !UnderRoot(Path, g_LowerRoot))
     return;
@@ -277,6 +310,10 @@ static HANDLE WINAPI ProfileCreateFile(PCWSTR Path, DWORD Access, DWORD Share,
             UnderRoot(Path, g_LowerRoot) ? LowerOpen : OtherOpen,
             do {
               RecordCallbackLower(Path, Delta, FALSE);
+              if (NameReportPath && CallbackName)
+                RecordNamedApi(UnderRoot(Path, g_UpperRoot) ? "open upper" :
+                               UnderRoot(Path, g_LowerRoot) ? "open lower" : "open other",
+                               H == INVALID_HANDLE_VALUE ? Error : ERROR_SUCCESS, Delta);
               if (InSecurityByName) {
                 if ((Access & READ_CONTROL) && UnderRoot(Path, g_LowerRoot)) {
                   InterlockedIncrement64(&Profile[SecurityLowerReadControl].Calls);
@@ -317,14 +354,20 @@ static DWORD WINAPI ProfileAttributes(PCWSTR Path) {
             UnderRoot(Path, g_UpperRoot) ?
                 (wcsstr(Path, L"\\" WHITEOUT_DIR L"\\") ? Whiteout : UpperAttrs) :
             UnderRoot(Path, g_LowerRoot) ? LowerAttrs : OtherAttrs,
-            RecordCallbackLower(Path, Delta, TRUE));
+            do {
+              RecordCallbackLower(Path, Delta, TRUE);
+              if (NameReportPath && CallbackName)
+                RecordNamedApi(NamedAttributeApi(Path),
+                               Result == INVALID_FILE_ATTRIBUTES ? Error : ERROR_SUCCESS, Delta);
+            } while (0));
   return Result;
 }
 
 static BOOL WINAPI ProfileHandleInfo(HANDLE H, LPBY_HANDLE_FILE_INFORMATION Data) {
   TIMED_BEGIN;
   BOOL Result = GetFileInformationByHandle(H, Data);
-  TIMED_END(HandleInfo);
+  TIMED_END_DETAIL(HandleInfo,
+      RecordNamedApi("handle attributes", Result ? ERROR_SUCCESS : Error, Delta));
   return Result;
 }
 
@@ -332,14 +375,16 @@ static BOOL WINAPI ProfileAllocation(HANDLE H, FILE_INFO_BY_HANDLE_CLASS Class,
                                      LPVOID Data, DWORD Size) {
   TIMED_BEGIN;
   BOOL Result = GetFileInformationByHandleEx(H, Class, Data, Size);
-  TIMED_END(InDirectory ? EnumBacking : Allocation);
+  TIMED_END_DETAIL(InDirectory ? EnumBacking : Allocation,
+      RecordNamedApi("extended handle information", Result ? ERROR_SUCCESS : Error, Delta));
   return Result;
 }
 
 static DWORD WINAPI ProfileNormalizedName(HANDLE H, LPWSTR Name, DWORD Size, DWORD Flags) {
   TIMED_BEGIN;
   DWORD Result = GetFinalPathNameByHandleW(H, Name, Size, Flags);
-  TIMED_END(NormalizedName);
+  TIMED_END_DETAIL(NormalizedName,
+      RecordNamedApi("normalized handle name", Result ? ERROR_SUCCESS : Error, Delta));
   return Result;
 }
 
@@ -348,6 +393,7 @@ static BOOL WINAPI ProfileSecurity(HANDLE H, SECURITY_INFORMATION Flags,
   TIMED_BEGIN;
   BOOL Result = GetKernelObjectSecurity(H, Flags, Desc, Size, Needed);
   TIMED_END_DETAIL(Security, do {
+    RecordNamedApi("security descriptor", Result ? ERROR_SUCCESS : Error, Delta);
     if (InSecurityByName) {
       InterlockedIncrement64(&Profile[SecurityByNameDescriptor].Calls);
       InterlockedAdd64(&Profile[SecurityByNameDescriptor].Ticks, Delta);
@@ -362,7 +408,8 @@ static BOOL WINAPI ProfileSecurity(HANDLE H, SECURITY_INFORMATION Flags,
 static BOOL WINAPI ProfileClose(HANDLE H) {
   TIMED_BEGIN;
   BOOL Result = CloseHandle(H);
-  TIMED_END(Close);
+  TIMED_END_DETAIL(Close,
+      RecordNamedApi("close backing handle", Result ? ERROR_SUCCESS : Error, Delta));
   return Result;
 }
 
@@ -528,10 +575,30 @@ static NTSTATUS NTAPI ProfileNativeParent(POBJECT_ATTRIBUTES Object, OVL_BASIC_A
 }
 #endif
 
+#ifdef OVL_PROFILE_SAVE_APIS
+static OVL_QUERY_INFO UnprofiledQueryInfo;
+
+static NTSTATUS NTAPI ProfileQueryInfo(HANDLE Handle, PIO_STATUS_BLOCK Io,
+                                      PVOID Info, ULONG Size, FILE_INFORMATION_CLASS Class) {
+  LONGLONG Start = CallbackName ? Begin() : 0;
+  NTSTATUS R = UnprofiledQueryInfo(Handle, Io, Info, Size, Class);
+  if (Start)
+    RecordNamedApi(Class == OVL_FILE_ALL_CLASS ? "native all-file information" :
+                    "other native file information", (ULONG)R, Now() - Start);
+  return R;
+}
+#endif
+
 static NTSTATUS ProfileFsCreate(PWSTR Device, const FSP_FSCTL_VOLUME_PARAMS *Params,
                                 const FSP_FILE_SYSTEM_INTERFACE *Original, FSP_FILE_SYSTEM **Fs) {
   static FSP_FILE_SYSTEM_INTERFACE Wrapped;
   SaveCallbacks = Wrapped = *Original;
+#ifdef OVL_PROFILE_SAVE_APIS
+  if (NameReportPath && g_QueryInfo && g_QueryInfo != ProfileQueryInfo) {
+    UnprofiledQueryInfo = g_QueryInfo;
+    g_QueryInfo = ProfileQueryInfo;
+  }
+#endif
   Wrapped.Open = ProfileOpen;
   Wrapped.GetSecurityByName = ProfileSecurityByName;
   Wrapped.Read = ProfileRead;
@@ -563,7 +630,7 @@ static BOOL WriteNameReport(LONGLONG Frequency) {
   if (!Report)
     return FALSE;
   AcquireSRWLockShared(&NamedLock);
-  fputws(L"path,callback,status,calls,ticks,frequency,overflow\n", Report);
+  fputws(L"path,callback,api,status,calls,ticks,frequency,overflow\n", Report);
   for (unsigned I = 0; I < NamedCount; ++I) {
     const NAMED_ROW *Row = &NamedRows[I];
     fputwc(L'"', Report);
@@ -572,8 +639,8 @@ static BOOL WriteNameReport(LONGLONG Frequency) {
         fputwc(L'"', Report);
       fputwc(*P, Report);
     }
-    fwprintf(Report, L"\",%hs,0x%08lX,%lld,%lld,%lld,%d\n",
-             BucketNames[Row->Id], (ULONG)Row->Status,
+    fwprintf(Report, L"\",%hs,%hs,0x%08lX,%lld,%lld,%lld,%d\n",
+             BucketNames[Row->Id], Row->Api, Row->Status,
              Row->Calls, Row->Ticks, Frequency, NamedOverflow);
   }
   ReleaseSRWLockShared(&NamedLock);

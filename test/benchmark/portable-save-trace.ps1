@@ -5,7 +5,7 @@ $traceRoot = [IO.Directory]::CreateDirectory((Join-Path $WorkDir 'save-trace')).
 $source = Join-Path $PSScriptRoot 'native/profile-open.c'
 $srcDir = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../../src')).Path
 $profile = Join-Path $traceRoot 'profile.exe'
-& cl.exe /nologo /utf-8 /O2 /W3 /I (Join-Path $Sdk 'inc') /I $srcDir $source "/Fo:$(Join-Path $traceRoot 'profile.obj')" /link "/LIBPATH:$(Join-Path $Sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$profile"
+& cl.exe /nologo /utf-8 /O2 /W3 /DOVL_PROFILE_SAVE_APIS /I (Join-Path $Sdk 'inc') /I $srcDir $source "/Fo:$(Join-Path $traceRoot 'profile.obj')" /link "/LIBPATH:$(Join-Path $Sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$profile"
 if ($LASTEXITCODE -ne 0) { throw 'Could not build the Notepad++ save callback profiler' }
 
 $settings = [IO.Directory]::CreateDirectory((Join-Path $traceRoot 'settings')).FullName
@@ -105,13 +105,14 @@ function Trace-Save([string] $Arm, [string] $Phase, [int] $Round, [string] $Uppe
                 path = $entry.path
                 role = Get-SavePathRole $entry.path
                 callback = $entry.callback
+                api = $entry.api
                 status = $entry.status
                 calls = [long]$entry.calls
                 callback_ms = 1000.0 * [long]$entry.ticks / [long]$entry.frequency
             }
         })
         foreach ($callback in $namedCallbacks) {
-            $subset = @($sampleNames | Where-Object callback -eq $callback)
+            $subset = @($sampleNames | Where-Object { $_.callback -eq $callback -and !$_.api })
             if (($subset | Measure-Object -Property calls -Sum).Sum -ne
                 [long]($buckets | Where-Object category -eq $callback).calls) {
                 throw "$tag $callback path counts differ from the callback total"
@@ -129,9 +130,12 @@ function Trace-Save([string] $Arm, [string] $Phase, [int] $Round, [string] $Uppe
                 })
             }
         }
+        if (!($sampleNames | Where-Object api -eq 'open upper')) {
+            throw "$tag did not capture backing opens"
+        }
         foreach ($entry in $sampleNames) {
             $named.Add($entry)
-            if ($Round -eq 1) {
+            if ($Round -eq 1 -and !$entry.api) {
                 Write-Host ('PORTABLE-SAVE-NAME {0} {1} {2} {3} calls={4} ms={5:F3} {6}' -f
                     $Arm, $Phase, $entry.callback, $entry.status, $entry.calls, $entry.callback_ms, $entry.path)
             }
@@ -183,4 +187,28 @@ $roleRows | Export-Csv -LiteralPath (Join-Path $exportDir "$stem-roles.csv") -No
 foreach ($row in $roleRows) {
     Write-Host ('PORTABLE-SAVE-ROLE {0} {1} round={2} {3} calls={4} ms={5:F3} {6}' -f
         $row.arm, $row.phase, $row.round, $row.callback, $row.calls, $row.callback_ms, $row.role)
+}
+
+# Show the simpler overwrite case in the summary; both phases and statuses
+# remain in the path detail CSV. Include zeroes in quiet rounds.
+$apiRows = @(foreach ($apiGroup in ($named | Where-Object { $_.phase -eq 'overwrite' -and $_.api } |
+        Group-Object -Property arm, role, callback, api)) {
+    $key = $apiGroup.Group[0]
+    foreach ($round in 1..3) {
+        $group = @($apiGroup.Group | Where-Object round -eq $round)
+        [pscustomobject]@{
+            arm = $key.arm
+            role = $key.role
+            callback = $key.callback
+            api = $key.api
+            round = $round
+            calls = [long]($group | Measure-Object -Property calls -Sum).Sum
+            api_ms = [double]($group | Measure-Object -Property callback_ms -Sum).Sum
+        }
+    }
+})
+$apiRows | Export-Csv -LiteralPath (Join-Path $exportDir "$stem-apis.csv") -NoTypeInformation
+foreach ($row in $apiRows) {
+    Write-Host ('PORTABLE-SAVE-API {0} round={1} {2} calls={3} ms={4:F3} {5} | {6}' -f
+        $row.arm, $row.round, $row.callback, $row.calls, $row.api_ms, $row.role, $row.api)
 }

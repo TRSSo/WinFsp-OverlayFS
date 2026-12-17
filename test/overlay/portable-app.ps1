@@ -195,17 +195,8 @@ function Wait-PortableWrapMode($App, [int] $Expected, [string] $Label) {
     throw "${Label}: expected wrap mode $Expected, last reported $lastMode ($timeouts query failures)"
 }
 
-function Test-PortableSettings([string] $Arm, [string] $Mount, [string] $Lower, [string] $Upper) {
+function Assert-PortableSettings([string] $Arm, [string] $Lower, [string] $Upper) {
     $config = Join-Path $relative 'config.xml'
-    $app = Open-PortableEditor $Mount
-    try {
-        Wait-PortableWrapMode $app 0 "$Arm before toggling word wrap"
-        # Post one IDM_VIEW_WRAP command. Never resend a toggle after a timeout:
-        # the original could still be processed, reversing a second toggle.
-        $posted = [OvlPortableEditor]::QueueMenuCommand($app.Main, 44022)
-        if ($posted -ne 0) { throw "$Arm could not queue Notepad++ View > Word Wrap (Win32 $posted)" }
-        Wait-PortableWrapMode $app 1 "$Arm after queuing word wrap"
-    } finally { Close-PortableEditor $app }
     foreach ($expected in @(@{ Root = $Lower; Wrap = 'no' }, @{ Root = $Upper; Wrap = 'yes' })) {
         $xml = [xml][IO.File]::ReadAllText((Join-Path $expected.Root $config))
         $node = $xml.SelectSingleNode("//GUIConfig[@name='ScintillaPrimaryView']")
@@ -240,6 +231,13 @@ function Save-PortableDocument([string] $Arm, $State) {
     $saved = $false
     try {
         Assert-PortableEditorText $app $before "$Arm opened the original document through its case alias"
+        Invoke-PortableCheck $Arm 'Set word wrap in editor' {
+            Wait-PortableWrapMode $app 0 "$Arm before toggling word wrap"
+            # Submit one toggle; observe its result without resending it.
+            $posted = [OvlPortableEditor]::QueueMenuCommand($app.Main, 44022)
+            if ($posted -ne 0) { throw "$Arm could not queue Notepad++ View > Word Wrap (Win32 $posted)" }
+            Wait-PortableWrapMode $app 1 "$Arm after queuing word wrap"
+        }
         Invoke-PortableCheck $Arm 'First document save copies up' {
             # SCI_DOCUMENTEND and WM_CHAR (!).
             if ([OvlPortableEditor]::Send($app.Editor, 2318, 0) -eq -1 -or
@@ -363,10 +361,10 @@ if ($ResultPath) {
 function Test-PortableUpper([string] $Arm, [string] $Tag, [string] $UpperPath = '') {
     $state = Invoke-PortableCheck $arm 'Initial mount' { New-PortableMount $arm "save-$Tag" $UpperPath }
     try {
-        Invoke-PortableCheck $arm 'Start editor and save word wrap' {
-            Test-PortableSettings $arm $state.Mount $state.Lower $state.Upper
-        }
         Invoke-PortableCheck $arm 'Edit and save document twice' { Save-PortableDocument $arm $state }
+        Invoke-PortableCheck $arm 'Verify word wrap saved to upper' {
+            Assert-PortableSettings $arm $state.Lower $state.Upper
+        }
         $persistentUpper = $state.Upper
     } finally {
         Invoke-PortableCheck $arm 'Unmount after saving' { Remove-PortableMount $state }

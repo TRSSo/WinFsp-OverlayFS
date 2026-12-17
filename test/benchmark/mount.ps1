@@ -45,7 +45,7 @@ function Get-Sample([string] $Workload, [string] $MountPath, [int] $Round = 0) {
     $exe = if ($isApp) { Join-Path $MountPath 'packaged\bin\x64\fixture-app.exe' }
         elseif ($Workload -eq 'startup') { Join-Path $MountPath 'open-read.exe' } else { $probe }
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    $arguments = if ($isApp) { @('full') } else { @($Workload) }
+    $arguments = @(if ($isApp) { 'full' } else { $Workload })
     if ($Workload -in @('copy-up', 'copy-boundary')) { $arguments += [string]$Round }
     $sampleDir = if ($isApp) { $WorkDir } else { $MountPath }
     $process = Start-BenchProcess $exe $arguments $sampleDir -Capture:($Workload -ne 'startup')

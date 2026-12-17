@@ -143,34 +143,60 @@ static BOOLEAN ReservedMetadataPath(PCWSTR Path) {
   return FALSE;
 }
 
-static PWSTR WhiteoutPathOf(PCWSTR Rel) {
-  PCWSTR Slash = wcsrchr(Rel, L'\\');
-  SIZE_T ParentLen = Slash ? Slash - Rel : 0;
-  PCWSTR Leaf = Slash ? Slash + 1 : Rel;
-  SIZE_T RootLen = wcslen(g_UpperRoot);
-  SIZE_T Skip = ParentLen && g_UpperRoot[RootLen - 1] == L'\\' && *Rel == L'\\';
-  SIZE_T Total = RootLen + ParentLen + ARRAYSIZE(WHITEOUT_DIR) + wcslen(Leaf) + 2;
-  PWSTR p = malloc(Total * sizeof(WCHAR));
-  if (!p)
+/* A span lets the ancestor walk query a prefix without making or editing
+   a full copy of the name. The marker spelling is shared with mutations. */
+static PWSTR FormatWhiteoutPath(PCWSTR Rel, SIZE_T Length, PWSTR Local, SIZE_T Capacity) {
+  static const WCHAR Marker[] = WHITEOUT_DIR L"\\";
+  SIZE_T Parent = 0, Leaf = 0;
+  for (SIZE_T End = Length; End; ) {
+    if (Rel[--End] == L'\\') {
+      Parent = End;
+      Leaf = End + 1;
+      break;
+    }
+  }
+  SIZE_T Root = wcslen(g_UpperRoot);
+  SIZE_T Skip = Parent && g_UpperRoot[Root - 1] == L'\\' && *Rel == L'\\';
+  SIZE_T ParentChars = Parent - Skip;
+  BOOL Separator = (ParentChars ? Rel[Parent - 1] : g_UpperRoot[Root - 1]) != L'\\';
+  SIZE_T Total = Root + ParentChars + Separator + ARRAYSIZE(Marker) + Length - Leaf;
+  PWSTR Path = Total <= Capacity ? Local : malloc(Total * sizeof(WCHAR));
+  if (!Path)
     return NULL;
-  wcscpy_s(p, Total, g_UpperRoot);
-  wcsncat_s(p, Total, Rel + Skip, ParentLen - Skip);
-  if (p[wcslen(p) - 1] != L'\\')
-    wcscat_s(p, Total, L"\\");
-  wcscat_s(p, Total, WHITEOUT_DIR L"\\");
-  wcscat_s(p, Total, Leaf);
-  return p;
+
+  PWSTR Out = Path;
+  memcpy(Out, g_UpperRoot, Root * sizeof(WCHAR));
+  Out += Root;
+  memcpy(Out, Rel + Skip, ParentChars * sizeof(WCHAR));
+  Out += ParentChars;
+  if (Separator)
+    *Out++ = L'\\';
+  memcpy(Out, Marker, (ARRAYSIZE(Marker) - 1) * sizeof(WCHAR));
+  Out += ARRAYSIZE(Marker) - 1;
+  memcpy(Out, Rel + Leaf, (Length - Leaf) * sizeof(WCHAR));
+  Out[Length - Leaf] = 0;
+  return Path;
 }
 
-static NTSTATUS QueryWhiteout(PCWSTR Rel, BOOLEAN *Hidden) {
-  PWSTR Path = WhiteoutPathOf(Rel);
+static PWSTR WhiteoutPathOf(PCWSTR Rel) {
+  return FormatWhiteoutPath(Rel, wcslen(Rel), NULL, 0);
+}
+
+static NTSTATUS QueryWhiteoutSpan(PCWSTR Rel, SIZE_T Length, BOOLEAN *Hidden) {
+  WCHAR Local[MAX_PATH * 2];
+  PWSTR Path = FormatWhiteoutPath(Rel, Length, Local, ARRAYSIZE(Local));
   if (!Path)
     return STATUS_NO_MEMORY;
   DWORD Attr = GetFileAttributesW(Path);
   DWORD Error = Attr == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
-  free(Path);
+  if (Path != Local)
+    free(Path);
   *Hidden = Attr != INVALID_FILE_ATTRIBUTES;
   return MissingPath(Error) ? STATUS_SUCCESS : W32Err(Error);
+}
+
+static NTSTATUS QueryWhiteout(PCWSTR Rel, BOOLEAN *Hidden) {
+  return QueryWhiteoutSpan(Rel, wcslen(Rel), Hidden);
 }
 
 /* A directory recreated in upper keeps its entry's whiteout. Upper
@@ -182,20 +208,8 @@ static NTSTATUS QueryLowerHiddenFrom(PCWSTR Rel, BOOLEAN IncludeLeaf,
   *Hidden = FALSE;
   if (!*Rel || (Rel[0] == L'\\' && !Rel[1]))
     return STATUS_SUCCESS;
-  PCWSTR First = wcschr(Rel + Checked + 1, L'\\');
-  if (First) {
-    PWSTR Copy = StrDup(Rel);
-    if (!Copy)
-      return STATUS_NO_MEMORY;
-    NTSTATUS R = STATUS_SUCCESS;
-    for (PWSTR End = Copy + (First - Rel); End && End[1]; End = wcschr(End + 1, L'\\')) {
-      *End = 0;
-      R = QueryWhiteout(Copy, Hidden);
-      *End = L'\\';
-      if (!NT_SUCCESS(R) || *Hidden)
-        break;
-    }
-    free(Copy);
+  for (PCWSTR End = wcschr(Rel + Checked + 1, L'\\'); End && End[1]; End = wcschr(End + 1, L'\\')) {
+    NTSTATUS R = QueryWhiteoutSpan(Rel, End - Rel, Hidden);
     if (!NT_SUCCESS(R) || *Hidden)
       return R;
   }

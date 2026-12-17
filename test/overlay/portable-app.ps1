@@ -6,9 +6,23 @@ param(
     [Parameter(Mandatory)] [uint16] $FixtureOwner,
     [Parameter(Mandatory)] [uint16] $FixtureGroup,
     [Parameter(Mandatory)] [string] $WorkDir,
-    [string] $ResultPath
+    [string] $ResultPath,
+    [System.Collections.Generic.List[object]] $CheckReport
 )
 $ErrorActionPreference = 'Stop'
+function Invoke-PortableCheck([string] $Mode, [string] $Phase, [scriptblock] $Action) {
+    $row = [pscustomobject]@{ Mode = $Mode; Phase = $Phase; Status = 'Incomplete'; Detail = '' }
+    if ($null -ne $CheckReport) { $CheckReport.Add($row) }
+    try {
+        & $Action
+        $row.Status = 'Passed'
+    } catch {
+        $row.Status = 'Failed'
+        $row.Detail = $_.Exception.GetBaseException().Message
+        throw
+    }
+}
+
 . (Join-Path $PSScriptRoot '../mount-process.ps1')
 $null = [IO.Directory]::CreateDirectory($WorkDir)
 $relative = 'portable\editor\amd64'
@@ -19,23 +33,22 @@ $fixtureLength = 39
 $root = $WorkDir
 $fixture = [IO.Directory]::CreateDirectory((Join-Path $WorkDir 'fixture')).FullName
 $image = Join-Path $WorkDir 'portable-editor.dwarfs'
-. (Join-Path $PSScriptRoot '../../scripts/download.ps1')
-# Pin the unmodified portable executable and its bundled DLLs/resources.
-$portableZip = Join-Path $WorkDir 'notepad-plus-plus.zip'
-$portableDir = Join-Path $fixture 'portable\editor\amd64'
-Get-VerifiedDownload -Uri 'https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.9.9.1/npp.8.9.9.1.portable.x64.zip' -Path $portableZip -Sha256 'cbcefa34677e10fe6dd19802f7d6b3b9860cd6de62afeaae7680e09c51b47779'
-Expand-Archive -LiteralPath $portableZip -DestinationPath $portableDir
-if (!(Test-Path -LiteralPath (Join-Path $portableDir 'notepad++.exe') -PathType Leaf)) { throw 'Unexpected Notepad++ portable archive layout' }
-[IO.File]::WriteAllText((Join-Path $portableDir 'doLocalConf.xml'), '')
-[IO.File]::WriteAllText((Join-Path $portableDir 'config.xml'), '<NotepadPlus><GUIConfigs><GUIConfig name="noUpdate">yes</GUIConfig><GUIConfig name="ScintillaPrimaryView" Wrap="no"/></GUIConfigs></NotepadPlus>')
-[IO.File]::WriteAllText((Join-Path $portableDir 'overlay-startup.txt'), 'OverlayFS portable editor startup check')
+Invoke-PortableCheck 'Both' 'Prepare pinned fixture' {
+    . (Join-Path $PSScriptRoot '../../scripts/download.ps1')
+    # Pin the unmodified portable executable and its bundled DLLs/resources.
+    $portableZip = Join-Path $WorkDir 'notepad-plus-plus.zip'
+    $portableDir = Join-Path $fixture 'portable\editor\amd64'
+    Get-VerifiedDownload -Uri 'https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.9.9.1/npp.8.9.9.1.portable.x64.zip' -Path $portableZip -Sha256 'cbcefa34677e10fe6dd19802f7d6b3b9860cd6de62afeaae7680e09c51b47779'
+    Expand-Archive -LiteralPath $portableZip -DestinationPath $portableDir
+    if (!(Test-Path -LiteralPath (Join-Path $portableDir 'notepad++.exe') -PathType Leaf)) { throw 'Unexpected Notepad++ portable archive layout' }
+    [IO.File]::WriteAllText((Join-Path $portableDir 'doLocalConf.xml'), '')
+    [IO.File]::WriteAllText((Join-Path $portableDir 'config.xml'), '<NotepadPlus><GUIConfigs><GUIConfig name="noUpdate">yes</GUIConfig><GUIConfig name="ScintillaPrimaryView" Wrap="no"/></GUIConfigs></NotepadPlus>')
+    [IO.File]::WriteAllText((Join-Path $portableDir 'overlay-startup.txt'), 'OverlayFS portable editor startup check')
 
-[IO.File]::WriteAllText((Join-Path $fixture 'portable-ready.txt'), 'ready')
-& $MkDwarfs -i $fixture -o $image '--chmod=u+wx' "--set-owner=$FixtureOwner" "--set-group=$FixtureGroup"
-if ($LASTEXITCODE -ne 0) { throw "Could not build portable Notepad++ image ($LASTEXITCODE)" }
-$originalHash = (Get-FileHash -LiteralPath $image).Hash
-
-Add-Type -TypeDefinition @'
+    [IO.File]::WriteAllText((Join-Path $fixture 'portable-ready.txt'), 'ready')
+    & $MkDwarfs -i $fixture -o $image '--chmod=u+wx' "--set-owner=$FixtureOwner" "--set-group=$FixtureGroup"
+    if ($LASTEXITCODE -ne 0) { throw "Could not build portable Notepad++ image ($LASTEXITCODE)" }
+    Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -70,6 +83,8 @@ public static class OvlPortableEditor {
     }
 }
 '@
+}
+$originalHash = (Get-FileHash -LiteralPath $image).Hash
 
 function Wait-PortableMount([string] $Mount, $Process) {
     $deadline = [DateTime]::UtcNow.AddSeconds(20)
@@ -209,19 +224,40 @@ function Remove-PortableMount($Mount) {
     if ($Mount) { try { Stop-Filesystem $Mount.Overlay } finally { Stop-Filesystem $Mount.Dwarfs } }
 }
 
-# Keep timings before the functional edit/save check, using isolated uppers.
+$failures = [Collections.Generic.List[string]]::new()
+# Preserve measurement order without letting an optional benchmark failure hide correctness results.
 if ($ResultPath) {
-    & (Join-Path $PSScriptRoot '../benchmark/portable-app.ps1') -ResultPath $ResultPath
+    try {
+        Invoke-PortableCheck 'All' 'Optional startup benchmark' {
+            & (Join-Path $PSScriptRoot '../benchmark/portable-app.ps1') -ResultPath $ResultPath
+        }
+    } catch { $failures.Add($_.Exception.GetBaseException().Message) }
 }
 foreach ($arm in @('default', 'batch')) {
-    $state = New-PortableMount $arm "save-$arm"
     try {
-        Test-PortableSettings $arm $state.Mount $state.Lower $state.Upper
-        Save-PortableDocument $arm $state
-        $persistentUpper = $state.Upper
-    } finally { Remove-PortableMount $state }
-    $state = New-PortableMount $arm "reopen-$arm" $persistentUpper
-    try { Test-RestartedPortableEditor $arm $state }
-    finally { Remove-PortableMount $state }
+        $state = Invoke-PortableCheck $arm 'Initial mount' { New-PortableMount $arm "save-$arm" }
+        try {
+            Invoke-PortableCheck $arm 'Start editor and save word wrap' {
+                Test-PortableSettings $arm $state.Mount $state.Lower $state.Upper
+            }
+            Invoke-PortableCheck $arm 'Save document and verify backing files' { Save-PortableDocument $arm $state }
+            $persistentUpper = $state.Upper
+        } finally {
+            Invoke-PortableCheck $arm 'Unmount after saving' { Remove-PortableMount $state }
+        }
+        $state = Invoke-PortableCheck $arm 'Remount with saved upper' { New-PortableMount $arm "reopen-$arm" $persistentUpper }
+        try {
+            Invoke-PortableCheck $arm 'Reopen document and settings' { Test-RestartedPortableEditor $arm $state }
+        } finally {
+            Invoke-PortableCheck $arm 'Final unmount' { Remove-PortableMount $state }
+        }
+    } catch {
+        $failures.Add(('{0}: {1}' -f $arm, $_.Exception.GetBaseException().Message))
+    }
 }
-if ((Get-FileHash -LiteralPath $image).Hash -ne $originalHash) { throw 'Portable Notepad++ image changed' }
+try {
+    Invoke-PortableCheck 'Both' 'Verify image hash' {
+        if ((Get-FileHash -LiteralPath $image).Hash -ne $originalHash) { throw 'Portable Notepad++ image changed' }
+    }
+} catch { $failures.Add($_.Exception.GetBaseException().Message) }
+if ($failures.Count) { throw "Portable Notepad++ checks failed: $($failures -join '; ')" }

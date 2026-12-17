@@ -63,30 +63,7 @@ function Invoke-SaveBenchArms([string] $DirectMemory, [string] $OverlayUpper) {
             }
         }
         & (Join-Path $PSScriptRoot 'portable-save-query.ps1') -States $states -Arms $arms `
-            -ResultPath ($Path -replace '\.csv
-    } finally {
-        try { Remove-PortableMount $states['overlay-memfs'] }
-        finally { Remove-PortableMount $states['overlay-ntfs'] }
-    }
-}
-
-# Separate direct MemFS contents from the overlay upper; neither arm can
-# see or accidentally overwrite the other's output.
-Invoke-Memfs 'save-bench-direct-memory' -Body {
-    param($directMemory)
-    Copy-Item -LiteralPath (Join-Path $fixture 'portable') -Destination $directMemory -Recurse -Force
-    Invoke-Memfs 'save-bench-memfs' -Body {
-        param($overlayUpper)
-        Invoke-SaveBenchArms $directMemory $overlayUpper
-    }
-}
-if ($samples.Count -ne 40) { throw "Expected 40 portable save samples, got $($samples.Count)" }
-$samples | Export-Csv -LiteralPath $Path -NoTypeInformation
-foreach ($sample in $samples) {
-    Write-Host ('PORTABLE-SAVE {0} {1} round={2} app_ms={3:F3} first_save_ms={4:F3} overwrite_ms={5:F3}' -f
-        $sample.arm, $sample.size, $sample.round, $sample.app_ms, $sample.first_save_ms, $sample.overwrite_ms)
-}
-, '-query.csv')
+            -ResultPath (Join-Path (Split-Path -Parent $Path) ([IO.Path]::GetFileNameWithoutExtension($Path) + '-query.csv'))
     } finally {
         try { Remove-PortableMount $states['overlay-memfs'] }
         finally { Remove-PortableMount $states['overlay-ntfs'] }

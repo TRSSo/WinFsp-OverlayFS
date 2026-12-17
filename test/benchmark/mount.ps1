@@ -129,6 +129,11 @@ for ($folder = 0; $folder -lt 32; $folder++) {
         $name = 'f{0:D4}.txt' -f $index
         [IO.File]::WriteAllBytes((Join-Path $dir $name), $bytes)
         if ($folder -lt 8) {
+            foreach ($walk in @('depth3\a', 'depth4\a\b')) {
+                $walkDir = Join-Path $fixture (Join-Path $walk ('d{0:D2}' -f $folder))
+                if ($offset -eq 0) { $null = [IO.Directory]::CreateDirectory($walkDir) }
+                [IO.File]::WriteAllBytes((Join-Path $walkDir $name), $bytes)
+            }
             $deepDir = Join-Path $fixture ('deep\a\b\c\d{0:D2}' -f $folder)
             if ($offset -eq 0) { $null = [IO.Directory]::CreateDirectory($deepDir) }
             [IO.File]::WriteAllBytes((Join-Path $deepDir $name), $bytes)
@@ -407,7 +412,7 @@ try {
     & (Join-Path $PSScriptRoot 'parent-root-change.ps1') -Dwarfs $Dwarfs -MkDwarfs $MkDwarfs `
         -WorkDir (Join-Path $WorkDir 'parent-root-change')
 
-    & (Join-Path $PSScriptRoot 'parent-query.ps1') -Lower $mounts.direct -ControlMount $mounts.current `
+    & (Join-Path $PSScriptRoot 'parent-query.ps1') -Lower $mounts.direct -NtfsLower $fixture -OverlayPath $OverlayPath -ControlMount $mounts.current `
         -ControlUpper (Join-Path $WorkDir 'current-upper') -Sdk $Sdk `
         -WorkDir (Join-Path $WorkDir 'parent-query') `
         -ResultPath ([IO.Path]::ChangeExtension($ResultPath, '.profile-parent-query.csv'))

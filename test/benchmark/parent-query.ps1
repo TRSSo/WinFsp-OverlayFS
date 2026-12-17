@@ -2,6 +2,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string] $Lower,
+    [Parameter(Mandatory)] [string] $NtfsLower,
+    [Parameter(Mandatory)] [string] $OverlayPath,
     [Parameter(Mandatory)] [string] $ControlMount,
     [Parameter(Mandatory)] [string] $ControlUpper,
     [Parameter(Mandatory)] [string] $Sdk,
@@ -106,6 +108,10 @@ try {
         }
     }
     $results | Export-Csv -LiteralPath $ResultPath -NoTypeInformation
+    & (Join-Path $PSScriptRoot 'parent-depth.ps1') -DwarfsLower $Lower -NtfsLower $NtfsLower `
+        -ControlPath $OverlayPath -BatchedPath (Join-Path $WorkDir 'parent-batched.exe') -Sdk $Sdk `
+        -WorkDir (Join-Path $WorkDir 'parent-depth') `
+        -ResultPath ([IO.Path]::ChangeExtension($ResultPath, '.profile-parent-depth.csv'))
 } finally {
     foreach ($arm in $servers.Keys) {
         $process = $servers[$arm]

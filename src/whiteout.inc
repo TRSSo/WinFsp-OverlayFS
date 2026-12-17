@@ -14,9 +14,10 @@ static NTSTATUS EnsureWhiteoutStorage(PCWSTR Rel, PWSTR *MarkerPath) {
   {
     PWSTR End = wcsrchr(Path, L'\\');
     *End = 0;
+    DWORD Attr = FILE_ATTRIBUTE_DIRECTORY;
     if (!CreateDirectoryW(Path, NULL)) {
       DWORD Error = GetLastError();
-      DWORD Attr = GetFileAttributesW(Path);
+      Attr = GetFileAttributesW(Path);
       if ((Error != ERROR_ALREADY_EXISTS && Error != ERROR_FILE_EXISTS) ||
           Attr == INVALID_FILE_ATTRIBUTES ||
           (Attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != FILE_ATTRIBUTE_DIRECTORY) {
@@ -24,6 +25,7 @@ static NTSTATUS EnsureWhiteoutStorage(PCWSTR Rel, PWSTR *MarkerPath) {
         return W32Err(Error);
       }
     }
+    HideInternalDirectory(Path, Attr);
     *End = L'\\';
   }
   *MarkerPath = Path;

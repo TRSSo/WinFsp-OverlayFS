@@ -371,6 +371,10 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             }
             if ($phase -in @('write', 'remount')) {
                 $stageDir = Join-Path $Upper (Get-CopyStageName)
+                $whiteoutDir = Join-Path $Upper "$([char]0xF03A)whiteout$([char]0xF02E)"
+                Assert-InternalDirectoryAttributes $stageDir
+                Assert-InternalDirectoryAttributes $whiteoutDir
+                Write-Host "PASS private staging and whiteout attributes / $Label / $phase"
                 $staged = @(Get-ChildItem -LiteralPath $stageDir -Directory -Force -Filter '*.dir')
                 if ($staged.Count -ne (2 * [int]($phase -eq 'write')) -or
                     [IO.Directory]::Exists((Join-Path $mount 'delete-staged')) -or

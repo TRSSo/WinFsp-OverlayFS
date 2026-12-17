@@ -7,12 +7,14 @@ function Start-Filesystem([string] $Exe, [string[]] $Arguments, [switch] $Captur
     [Diagnostics.Process]::Start($info)
 }
 
-function Wait-Path([string] $Path, $Process, [switch] $Unmounted) {
-    $deadline = (Get-Date).AddSeconds(15)
-    while ([IO.File]::Exists($Path) -eq $Unmounted.IsPresent) {
+function Wait-Path([string] $Path, $Process, [switch] $Unmounted, [switch] $Directory) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $exists = if ($Directory) { [IO.Directory]::Exists($Path) } else { [IO.File]::Exists($Path) }
+        if ($exists -ne $Unmounted.IsPresent) { return }
         if (!$Unmounted -and $Process.HasExited) { throw "Mount process exited $($Process.ExitCode): $Path" }
-        if ((Get-Date) -ge $deadline) { throw "Mount state did not change: $Path (unmount=$Unmounted)" }
-        Start-Sleep -Milliseconds 150
+        if ($watch.ElapsedMilliseconds -ge 15000) { throw "Mount state did not change: $Path (unmount=$Unmounted)" }
+        Start-Sleep -Milliseconds 25
     }
 }
 

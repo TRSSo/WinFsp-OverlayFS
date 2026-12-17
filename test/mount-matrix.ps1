@@ -42,11 +42,7 @@ function Invoke-Memfs([string] $Name, [scriptblock] $Body, [uint32] $MaxFileByte
     # Match WinAppImg's --write-memory launcher settings.
     $server = Start-Filesystem (Join-Path $bin 'memfs-x64.exe') @('-i', '-n', '65536', '-s', "$MaxFileBytes", '-m', $Name)
     try {
-        $deadline = (Get-Date).AddSeconds(15)
-        while (![IO.Directory]::Exists($upper)) {
-            if ($server.HasExited -or (Get-Date) -ge $deadline) { throw "MemFS mount failed: $Name" }
-            Start-Sleep -Milliseconds 150
-        }
+        Wait-Path $upper $server -Directory
         [IO.File]::WriteAllText($ready, 'ready')
         & $Body $upper
     } finally {

@@ -104,7 +104,7 @@ ovlfs.exe -u C:\upper -l C:\dwarfs-lower -m O:
 工作流校验 WinFsp 和 DwarFS 下载文件、编译 OverlayFS，检查产物的命令行用法和版本，再在目录挂载及 `O:` 上跑 NTFS→NTFS、DwarFS→NTFS 和 DwarFS→MemFS 矩阵。各组运行适用的 WinFsp 官方用例和项目回归测试；已知警告、仅盘符用例和排除项记录在测试脚本中。 Actions 运行摘要按后端和挂载阶段列出结果，并将已知警告的归因与意外失败分开。标签的构建与发布流程保持不变。
 
 本地在 MSVC Developer PowerShell 中可用 `./scripts/build.ps1 -OutputPath .\ovlfs.exe` 编译；指定 `-ProbePath` 可同时生成测试探针。CI 用 `scripts/windows-ci.ps1` 统一安装、编译并运行矩阵。测试按目录合并、复制、元数据与写穿透、数据流、链接、改名和稀疏文件归类在 `test/overlay/`；POSIX 和官方 WinFsp 套件仍各自独立。
-常规 Windows CI 也会验证原版便携 Notepad++ 在 NTFS 和 MemFS 上层保存文档，以及重挂载 OverlayFS 后读回。MemFS 用例在重挂载时保留同一个 MemFS 进程，不代表关闭 MemFS 后数据仍会保留。启动计时与 CSV 仍只在启用 benchmark 时运行。
+常规 Windows CI 也会验证原版便携 Notepad++ 在 NTFS 和 MemFS 上层保存文档，以及重挂载 OverlayFS 后读回。用同一个 MemFS 进程重挂载时，文档和设置保留；停止并在原挂载路径新建 MemFS 后，文档和设置恢复为镜像里的版本。启动计时与 CSV 仍只在启用 benchmark 时运行。
 
 C 测试源码集中在 `test/native/`，由 `copy-up-probe.c` 统一分发，仍只编译一个测试程序。基准测试的 C 源码放在 `test/benchmark/native/`。
 

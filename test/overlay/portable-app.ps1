@@ -179,19 +179,32 @@ function Save-PortableDocument([string] $Arm, $State) {
     }
 }
 
-function Test-RestartedPortableEditor([string] $Arm, $State) {
+function Test-PortableEditorState([string] $Arm, $State, [switch] $Saved) {
     $path = Join-Path $relative $document
-    $expected = [IO.File]::ReadAllText((Join-Path $State.Lower $path)) + '!'
-    if ([IO.File]::ReadAllText((Join-Path $State.Mount $path)) -cne $expected) {
-        throw "$Arm lost the saved document after remount"
+    $expected = [IO.File]::ReadAllText((Join-Path $fixture $path))
+    if ($Saved) {
+        $expected += '!'
+    } else {
+        foreach ($entry in @($document, 'config.xml')) {
+            if (Test-Path -LiteralPath (Join-Path (Join-Path $State.Upper $relative) $entry)) {
+                throw "$Arm found a previous-session entry on the new MemFS upper: $entry"
+            }
+        }
     }
-    $app = Open-PortableEditor $State.Mount -Length ($fixtureLength + 1)
+    if ([IO.File]::ReadAllText((Join-Path $State.Mount $path)) -cne $expected) {
+        throw "$Arm reopened unexpected document contents (saved state expected: $Saved)"
+    }
+    $app = Open-PortableEditor $State.Mount -Length $expected.Length
     try {
-        if ([OvlPortableEditor]::Send($app.Editor, 2269, 0) -ne 1) {
-            throw "$Arm did not load the saved setting after remount"
+        if ([OvlPortableEditor]::Send($app.Editor, 2269, 0) -ne [int]$Saved.IsPresent) {
+            throw "$Arm reopened unexpected word wrap (saved state expected: $Saved)"
         }
     } finally { Close-PortableEditor $app }
-    Write-Host "PASS portable Notepad++ $upperBackend/${Arm}: reopened saved document and word wrap after remount; lower unchanged"
+    if ($Saved) {
+        Write-Host "PASS portable Notepad++ $upperBackend/${Arm}: reopened saved document and word wrap after remount; lower unchanged"
+    } else {
+        Write-Host "PASS portable Notepad++ $upperBackend/${Arm}: new MemFS process at the same mount path reopens original document and settings"
+    }
 }
 
 function New-PortableMount([string] $Arm, [string] $Tag, [string] $UpperPath = '') {
@@ -247,7 +260,7 @@ function Test-PortableUpper([string] $Arm, [string] $Tag, [string] $UpperPath = 
     }
     $state = Invoke-PortableCheck $arm 'Remount with saved upper' { New-PortableMount $arm "reopen-$Tag" $persistentUpper }
     try {
-        Invoke-PortableCheck $arm 'Reopen document and settings' { Test-RestartedPortableEditor $arm $state }
+        Invoke-PortableCheck $arm 'Reopen document and settings' { Test-PortableEditorState $arm $state -Saved }
     } finally {
         Invoke-PortableCheck $arm 'Final unmount' { Remove-PortableMount $state }
     }
@@ -262,6 +275,15 @@ foreach ($upperBackend in @('NTFS', 'MemFS')) {
                     Invoke-Memfs "memfs-$arm" -Body {
                         param($Upper)
                         Test-PortableUpper $arm "memfs-$arm" $Upper
+                    }
+                }
+                # Reuse both mount paths but start an empty, independent MemFS.
+                Invoke-PortableCheck $arm 'Reset MemFS and verify original document and settings' {
+                    Invoke-Memfs "memfs-$arm" -Body {
+                        param($Upper)
+                        $state = New-PortableMount $arm "reopen-memfs-$arm" $Upper
+                        try { Test-PortableEditorState $arm $state }
+                        finally { Remove-PortableMount $state }
                     }
                 }
             } else {

@@ -20,23 +20,53 @@ function Test-MountedChangeTime([string] $Mount, [string] $Upper, [string] $Prob
     Write-Host "PASS handle, bulk and exact-name ChangeTime match native backing / $Label / $Phase"
 }
 
-function Test-MountedDirectoryCache($Mount, $Upper, $Probe, $Label, $Phase, $TimeoutMs) {
-    $leaf = "dir-cache-$Phase"
-    & $Probe '--directory-cache' (Join-Path $Mount $leaf) (Join-Path $Upper $leaf) $TimeoutMs
-    if ($LASTEXITCODE -ne 0) { throw "Mounted directory cache regression: $LASTEXITCODE" }
-    Write-Host "PASS mounted directory cache / $Label / $Phase"
-}
-
-function Test-WarmDirectoryEa($Mount, $Upper, $Probe, $Label, $Phase, $TimeoutMs) {
+function Test-MountedCacheExpiry($Mount, $Upper, $Probe, $Label, $Phase, $TimeoutMs) {
+    # Each probe has its own directory or file. Keep the original timeout
+    # and assertions, but let the independent cache-expiry waits overlap.
     $native = Join-Path $Upper "warm-ea-native-$Phase"
-    $leaf = "warm-ea-mounted-$Phase"
-    Write-Host "Native warm directory EA / $Label / $Phase"
     $parent = if ($Label -like '*memfs*') { 'release' } else { 'hold' }
-    & $Probe '--warm-directory-ea' $native $native $TimeoutMs $parent
-    if ($LASTEXITCODE -ne 0) { throw "Native directory EA baseline failed: $LASTEXITCODE" }
-    Write-Host "Mounted warm directory EA / $Label / $Phase"
-    & $Probe '--warm-directory-ea' (Join-Path $Mount $leaf) (Join-Path $Upper $leaf) $TimeoutMs $parent
-    if ($LASTEXITCODE -ne 0) { throw "Mounted directory EA failed to refresh: $LASTEXITCODE" }
+    $cases = @(
+        @{ Name = 'mounted directory cache'; Args = @('--directory-cache', "dir-cache-$Phase") }
+        @{ Name = 'native warm directory EA'; Args = @('--warm-directory-ea', $native, $native, $TimeoutMs, $parent) }
+        @{ Name = 'mounted warm directory EA'; Args = @('--warm-directory-ea', "warm-ea-mounted-$Phase"); Extra = @($parent) }
+        @{ Name = 'ADS cache (file)'; Args = @('--stream-cache', 'file', "ads-cache-$Phase-file") }
+        @{ Name = 'ADS cache (directory)'; Args = @('--stream-cache', 'directory', "ads-cache-$Phase-directory") }
+    )
+    $runs = [Collections.Generic.List[object]]::new()
+    try {
+        foreach ($case in $cases) {
+            $argsForProbe = $case.Args
+            if ($case.Name -ne 'native warm directory EA') {
+                $leaf = $argsForProbe[-1]
+                $argsForProbe = $argsForProbe[0..($argsForProbe.Count - 2)] +
+                    @((Join-Path $Mount $leaf), (Join-Path $Upper $leaf), $TimeoutMs) + $case.Extra
+            }
+            $info = [Diagnostics.ProcessStartInfo]::new($Probe)
+            $info.UseShellExecute = $false
+            $info.RedirectStandardOutput = $true
+            $info.RedirectStandardError = $true
+            foreach ($arg in $argsForProbe) { if ($null -ne $arg) { $info.ArgumentList.Add([string]$arg) } }
+            $child = [Diagnostics.Process]::Start($info)
+            $runs.Add(@{ Name = $case.Name; Process = $child
+                         Output = $child.StandardOutput.ReadToEndAsync()
+                         ErrorOutput = $child.StandardError.ReadToEndAsync() })
+        }
+        $failures = foreach ($run in $runs) {
+            if (!$run.Process.WaitForExit(30000)) {
+                "$($run.Name) timed out"
+                continue
+            }
+            foreach ($log in @($run.Output, $run.ErrorOutput)) {
+                $output = $log.GetAwaiter().GetResult().TrimEnd()
+                if ($output) { Write-Host $output }
+            }
+            if ($run.Process.ExitCode -ne 0) { "$($run.Name) ($($run.Process.ExitCode))" }
+            else { Write-Host "PASS $($run.Name) / $Label / $Phase" }
+        }
+        if ($failures) { throw "Cache-expiry probes failed: $($failures -join '; ')" }
+    } finally {
+        foreach ($run in $runs) { Stop-Filesystem $run.Process }
+    }
 }
 
 function Test-MountedWriteMode($Mount, $Lower, $Upper, $CopyProbe, $Phase) {

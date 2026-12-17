@@ -80,6 +80,16 @@ public static class OvlPortableEditor {
         return value.ToInt64();
     }
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wparam, IntPtr lparam);
+
+    public static int QueueMenuCommand(IntPtr hwnd, int command) {
+        if (PostMessage(hwnd, 0x111, new IntPtr(command), IntPtr.Zero))
+            return 0;
+        int error = Marshal.GetLastWin32Error();
+        return error == 0 ? -1 : error;
+    }
+
     public static IntPtr ReadyEditor(IntPtr main, int length) {
         IntPtr found = IntPtr.Zero;
         EnumChildWindows(main, (hwnd, data) => {
@@ -143,16 +153,34 @@ function Close-PortableEditor($App) {
     } finally { Stop-Filesystem $App.Process }
 }
 
+function Wait-PortableWrapMode($App, [int] $Expected, [string] $Label) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $lastMode = $null
+    $timeouts = 0
+    do {
+        if ($App.Process.HasExited) { throw "${Label}: Notepad++ exited before reporting wrap mode $Expected" }
+        $mode = [OvlPortableEditor]::Send($App.Editor, 2269, 0) # SCI_GETWRAPMODE
+        if ($mode -eq $Expected) { return }
+        if ($mode -lt 0) { $timeouts++ }
+        else { $lastMode = $mode }
+        Start-Sleep -Milliseconds 25
+    } while ($watch.ElapsedMilliseconds -lt 5000)
+    if ($null -eq $lastMode) {
+        throw "${Label}: editor did not answer wrap queries ($timeouts timed out or failed)"
+    }
+    throw "${Label}: expected wrap mode $Expected, last reported $lastMode ($timeouts query failures)"
+}
+
 function Test-PortableSettings([string] $Arm, [string] $Mount, [string] $Lower, [string] $Upper) {
     $config = Join-Path $relative 'config.xml'
     $app = Open-PortableEditor $Mount
     try {
-        # SCI_GETWRAPMODE and Notepad++ IDM_VIEW_WRAP (44022).
-        if ([OvlPortableEditor]::Send($app.Editor, 2269, 0) -ne 0 -or
-            [OvlPortableEditor]::Send($app.Main, 0x111, 44022) -eq -1 -or
-            [OvlPortableEditor]::Send($app.Editor, 2269, 0) -ne 1) {
-            throw "$Arm did not toggle the editor's word wrap"
-        }
+        Wait-PortableWrapMode $app 0 "$Arm before toggling word wrap"
+        # Post one IDM_VIEW_WRAP command. Never resend a toggle after a timeout:
+        # the original could still be processed, reversing a second toggle.
+        $posted = [OvlPortableEditor]::QueueMenuCommand($app.Main, 44022)
+        if ($posted -ne 0) { throw "$Arm could not queue Notepad++ View > Word Wrap (Win32 $posted)" }
+        Wait-PortableWrapMode $app 1 "$Arm after queuing word wrap"
     } finally { Close-PortableEditor $app }
     foreach ($expected in @(@{ Root = $Lower; Wrap = 'no' }, @{ Root = $Upper; Wrap = 'yes' })) {
         $xml = [xml][IO.File]::ReadAllText((Join-Path $expected.Root $config))
@@ -237,9 +265,7 @@ function Test-PortableEditorState([string] $Arm, $State, [switch] $Saved) {
     }
     $app = Open-PortableEditor $State.Mount -Length $expected.Length
     try {
-        if ([OvlPortableEditor]::Send($app.Editor, 2269, 0) -ne [int]$Saved.IsPresent) {
-            throw "$Arm reopened unexpected word wrap (saved state expected: $Saved)"
-        }
+        Wait-PortableWrapMode $app ([int]$Saved.IsPresent) "$Arm reopened editor"
     } finally { Close-PortableEditor $app }
     if ($Saved) {
         Write-Host "PASS portable Notepad++ $upperBackend/${Arm}: reopened saved document and word wrap after remount; lower unchanged"

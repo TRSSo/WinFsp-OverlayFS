@@ -11,6 +11,8 @@
   X(CopySource, "Copy.source_open") \
   X(CopyDescriptorQuery, "Copy.descriptor_query") \
   X(CopySecurity, "Copy.security_open") \
+  X(CopyStageDirectoryCreate, "Copy.stage_dir_create") \
+  X(CopyStageDirectoryAttributes, "Copy.stage_dir_attributes") \
   X(CopyStage, "Copy.stage_create") \
   X(CopyReadFull, "Copy.read_full") \
   X(CopyReadShort, "Copy.read_short") \
@@ -91,6 +93,7 @@ static void Record(BUCKET_ID Id, LONGLONG Start) {
 static HANDLE WINAPI ProfileCreateFile(PCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES,
                                        DWORD, DWORD, HANDLE);
 static DWORD WINAPI ProfileAttributes(PCWSTR);
+static BOOL WINAPI ProfileCreateDirectory(PCWSTR, LPSECURITY_ATTRIBUTES);
 static BOOL WINAPI ProfileHandleInfo(HANDLE, LPBY_HANDLE_FILE_INFORMATION);
 static BOOL WINAPI ProfileAllocation(HANDLE, FILE_INFO_BY_HANDLE_CLASS, LPVOID, DWORD);
 static DWORD WINAPI ProfileNormalizedName(HANDLE, LPWSTR, DWORD, DWORD);
@@ -109,6 +112,7 @@ static NTSTATUS ProfileFsCreate(PWSTR, const FSP_FSCTL_VOLUME_PARAMS *,
 #define wmain OverlayMain
 #define CreateFileW ProfileCreateFile
 #define GetFileAttributesW ProfileAttributes
+#define CreateDirectoryW ProfileCreateDirectory
 #define GetFileInformationByHandle ProfileHandleInfo
 #define GetFileInformationByHandleEx ProfileAllocation
 #define GetFinalPathNameByHandleW ProfileNormalizedName
@@ -128,6 +132,7 @@ static NTSTATUS ProfileFsCreate(PWSTR, const FSP_FSCTL_VOLUME_PARAMS *,
 #undef GetFinalPathNameByHandleW
 #undef GetFileInformationByHandleEx
 #undef GetFileInformationByHandle
+#undef CreateDirectoryW
 #undef GetFileAttributesW
 #undef CreateFileW
 #undef wmain
@@ -214,10 +219,31 @@ static HANDLE WINAPI ProfileCreateFile(PCWSTR Path, DWORD Access, DWORD Share,
   return H;
 }
 
+static BOOL IsStageDirectoryPath(PCWSTR Path) {
+  PCWSTR Leaf = wcsrchr(Path, L'\\');
+  return Leaf && !_wcsicmp(Leaf + 1, COPY_STAGE_DIR) && UnderRoot(Path, g_UpperRoot);
+}
+
+static BOOL WINAPI ProfileCreateDirectory(PCWSTR Path, LPSECURITY_ATTRIBUTES Security) {
+  TIMED_BEGIN;
+  BOOL Result = CreateDirectoryW(Path, Security);
+  if (Start) {
+    DWORD Error = GetLastError();
+    LONGLONG Delta = Now() - Start;
+    if (IsStageDirectoryPath(Path)) {
+      InterlockedIncrement64(&Profile[CopyStageDirectoryCreate].Calls);
+      InterlockedAdd64(&Profile[CopyStageDirectoryCreate].Ticks, Delta);
+    }
+    SetLastError(Error);
+  }
+  return Result;
+}
+
 static DWORD WINAPI ProfileAttributes(PCWSTR Path) {
   TIMED_BEGIN;
   DWORD Result = GetFileAttributesW(Path);
-  TIMED_END_DETAIL(UnderRoot(Path, g_UpperRoot) ?
+  TIMED_END_DETAIL(IsStageDirectoryPath(Path) ? CopyStageDirectoryAttributes :
+            UnderRoot(Path, g_UpperRoot) ?
                 (wcsstr(Path, L"\\" WHITEOUT_DIR L"\\") ? Whiteout : UpperAttrs) :
             UnderRoot(Path, g_LowerRoot) ? LowerAttrs : OtherAttrs,
             RecordCallbackLower(Path, Delta, TRUE));

@@ -116,6 +116,12 @@ try {
                         [long]$sample.peak_commit -lt [long]$sample.idle_commit) {
                         throw "Invalid large copy-up sample: $tag"
                     }
+                    # The probe has closed its handles, but the live filesystem
+                    # can still be draining cleanup. Hash the published bytes
+                    # after the server exits, outside the timed interval.
+                    Stop-Filesystem $process
+                    $process = $null
+                    Wait-Path $ready $null -Unmounted
                     Assert-BufferHashes $upper $names $updated
                     $results.Add([pscustomobject]@{
                         workload = $workload

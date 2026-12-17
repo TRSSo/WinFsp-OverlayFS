@@ -737,7 +737,7 @@ int wmain(int argc, wchar_t **argv) {
     } else if (!wcscmp(argv[3], L"copy-directory-time")) {
       Result = TestCopyDirectoryMetadata();
     } else if (!wcscmp(argv[3], L"copy-short-read-grow")) {
-      Result = TestDenseReadProgress();
+      Result = TestDenseReadProgress(FALSE) || TestDenseReadProgress(TRUE);
     } else if (!wcscmp(argv[3], L"copy-sparse-failure-retry")) {
       Result = TestSparseFailureRetry();
     } else if (!wcscmp(argv[3], L"copy-stream-failure")) {

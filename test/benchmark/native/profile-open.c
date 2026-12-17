@@ -28,6 +28,11 @@
   X(SecurityLowerLeafAttrs, "SecurityByName.lower_leaf_attrs") \
   X(OpenLowerHandle, "Open.lower_handle") \
   X(SecurityLowerHandle, "SecurityByName.lower_handle") \
+  X(OpenLowerRootHandle, "Open.lower_root_handle") \
+  X(SecurityLowerRootHandle, "SecurityByName.lower_root_handle") \
+  X(OpenNativeParent, "Open.native_parent_query") \
+  X(SecurityNativeParent, "SecurityByName.native_parent_query") \
+  X(SuccessfulNativeParent, "ParentBatch.native_success") \
   X(SecurityLowerReadControl, "SecurityByName.lower_open_read_control") \
   X(SecurityUpperRootHandle, "SecurityByName.upper_root_open") \
   X(SecurityByNameDescriptor, "SecurityByName.descriptor_query") \
@@ -150,6 +155,11 @@ static void RecordCallbackLower(PCWSTR Path, LONGLONG Delta, BOOL Attribute) {
   BUCKET_ID Id;
   if (!Attribute) {
     Id = InSecurityByName ? SecurityLowerHandle : OpenLowerHandle;
+    if (!_wcsicmp(Path, g_LowerRoot)) {
+      BUCKET_ID RootId = InSecurityByName ? SecurityLowerRootHandle : OpenLowerRootHandle;
+      InterlockedIncrement64(&Profile[RootId].Calls);
+      InterlockedAdd64(&Profile[RootId].Ticks, Delta);
+    }
   } else if (_wcsicmp(Relative, Name) == 0) {
     Id = InSecurityByName ? SecurityLowerLeafAttrs : OpenLowerLeafAttrs;
   } else {
@@ -336,6 +346,19 @@ static NTSTATUS ProfileDirectory(FSP_FILE_SYSTEM *Fs, PVOID Context, PWSTR Patte
   return R;
 }
 
+#ifdef OVL_PROFILE_NATIVE_PARENT
+static OVL_QUERY_NAMED_ATTRS UnprofiledAttrQuery;
+
+static NTSTATUS NTAPI ProfileNativeParent(POBJECT_ATTRIBUTES Object, OVL_BASIC_ATTRIBUTES *Info) {
+  LONGLONG Start = Begin();
+  NTSTATUS Status = UnprofiledAttrQuery(Object, Info);
+  Record(InSecurityByName ? SecurityNativeParent : OpenNativeParent, Start);
+  if (Start && Status == STATUS_SUCCESS)
+    InterlockedIncrement64(&Profile[SuccessfulNativeParent].Calls);
+  return Status;
+}
+#endif
+
 static NTSTATUS ProfileFsCreate(PWSTR Device, const FSP_FSCTL_VOLUME_PARAMS *Params,
                                 const FSP_FILE_SYSTEM_INTERFACE *Original, FSP_FILE_SYSTEM **Fs) {
   static FSP_FILE_SYSTEM_INTERFACE Wrapped;
@@ -344,6 +367,12 @@ static NTSTATUS ProfileFsCreate(PWSTR Device, const FSP_FSCTL_VOLUME_PARAMS *Par
   Wrapped.GetSecurityByName = ProfileSecurityByName;
   Wrapped.Read = ProfileRead;
   Wrapped.ReadDirectory = ProfileDirectory;
+#ifdef OVL_PROFILE_NATIVE_PARENT
+  if (g_QueryNamedAttributes && g_QueryNamedAttributes != ProfileNativeParent) {
+    UnprofiledAttrQuery = g_QueryNamedAttributes;
+    g_QueryNamedAttributes = ProfileNativeParent;
+  }
+#endif
   return FspFileSystemCreate(Device, Params, &Wrapped, Fs);
 }
 

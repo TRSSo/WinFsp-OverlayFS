@@ -73,12 +73,13 @@ static int TestOverwriteAllocation(BOOL RealLimit) {
 
 static int TestCopyDirectoryMetadata(void) {
   const WCHAR Name[] = L"\\copy-directory-time";
+  const WCHAR Child[] = L"\\copy-directory-time\\child";
   PWSTR Dst = StrCat2(g_UpperRoot, Name);
   if (!Dst)
     return 93;
 
   FailCopySourceTime = TRUE;
-  NTSTATUS R = EnsureUpperDir(Name);
+  NTSTATUS R = EnsureUpperParents(Child);
   FailCopySourceTime = FALSE;
   if (R != W32Err(ERROR_READ_FAULT) || GetFileAttributesW(Dst) != INVALID_FILE_ATTRIBUTES) {
     fprintf(stderr, "Read failure published a copied directory: status=0x%08lX\n", (ULONG)R);
@@ -87,7 +88,7 @@ static int TestCopyDirectoryMetadata(void) {
 
   DirectoryCollisionPath = Dst;
   DirectoryCollisionFile = TRUE;
-  R = EnsureUpperDir(Name);
+  R = EnsureUpperParents(Child);
   DirectoryCollisionPath = NULL;
   if (R != STATUS_OBJECT_PATH_NOT_FOUND || !DeleteFileW(Dst)) {
     fprintf(stderr, "Directory copy-up accepted a colliding upper file: status=0x%08lX\n", (ULONG)R);
@@ -96,7 +97,7 @@ static int TestCopyDirectoryMetadata(void) {
 
   DirectoryCollisionPath = Dst;
   DirectoryCollisionFile = FALSE;
-  R = EnsureUpperDir(Name);
+  R = EnsureUpperParents(Child);
   DirectoryCollisionPath = NULL;
   DWORD Attr = GetFileAttributesW(Dst);
   if (!NT_SUCCESS(R) || Attr == INVALID_FILE_ATTRIBUTES || !(Attr & FILE_ATTRIBUTE_HIDDEN) ||
@@ -105,7 +106,17 @@ static int TestCopyDirectoryMetadata(void) {
     return 96;
   }
   free(Dst);
-  return NT_SUCCESS(EnsureUpperDir(Name)) ? 0 : 97;
+  /* Drive roots end in a slash; exercise StrCat2's shared separator
+     against the same backing directory without needing a spare drive. */
+  PWSTR OriginalRoot = g_UpperRoot;
+  PWSTR WithSlash = StrCat2(OriginalRoot, L"\\");
+  if (!WithSlash)
+    return 97;
+  g_UpperRoot = WithSlash;
+  R = EnsureUpperParents(Child);
+  g_UpperRoot = OriginalRoot;
+  free(WithSlash);
+  return NT_SUCCESS(R) ? 0 : 97;
 }
 
 static int TestCopySourceTimeError(void) {

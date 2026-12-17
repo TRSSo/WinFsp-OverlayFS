@@ -75,14 +75,10 @@ static NTSTATUS CopyUpperDirectory(PCWSTR Lower, DWORD LowerAttr, PCWSTR Upper) 
 }
 
 /* 确保 upper 层存在指定的目录，若不存在则从 lower 层 copy-up */
-static NTSTATUS EnsureUpperDir(PCWSTR Rel) {
-  PWSTR Upper = StrCat2(g_UpperRoot, Rel);
-  if (!Upper)
-    return STATUS_NO_MEMORY;
+static NTSTATUS EnsureUpperDir(PCWSTR Rel, PCWSTR Upper) {
   DWORD Attr;
   NTSTATUS R = QueryPathAttributes(Upper, &Attr);
   if (!NT_SUCCESS(R) || Attr != INVALID_FILE_ATTRIBUTES) {
-    free(Upper);
     if (!NT_SUCCESS(R))
       return R;
     if (Attr & FILE_ATTRIBUTE_REPARSE_POINT)
@@ -92,41 +88,46 @@ static NTSTATUS EnsureUpperDir(PCWSTR Rel) {
   BOOLEAN Hidden;
   R = QueryLowerHidden(Rel, TRUE, &Hidden);
   if (!NT_SUCCESS(R) || Hidden) {
-    free(Upper);
     return NT_SUCCESS(R) ? STATUS_OBJECT_PATH_NOT_FOUND : R;
   }
   PWSTR Lower = StrCat2(g_LowerRoot, Rel);
   DWORD LowerAttr;
   R = Lower ? QueryPathAttributes(Lower, &LowerAttr) : STATUS_NO_MEMORY;
   if (!NT_SUCCESS(R) || LowerAttr == INVALID_FILE_ATTRIBUTES) {
-    free(Upper);
     free(Lower);
     return NT_SUCCESS(R) ? STATUS_OBJECT_PATH_NOT_FOUND : R;
   }
   R = (LowerAttr & FILE_ATTRIBUTE_REPARSE_POINT) ? STATUS_NOT_SUPPORTED :
       !(LowerAttr & FILE_ATTRIBUTE_DIRECTORY) ? STATUS_OBJECT_PATH_NOT_FOUND :
       CopyUpperDirectory(Lower, LowerAttr, Upper);
-  free(Upper);
   free(Lower);
   return R;
 }
 
 /* 确保 upper 层存在指定路径的所有父目录 */
 static NTSTATUS EnsureUpperParents(PCWSTR Rel) {
-  PWSTR p = StrDup(Rel);
-  if (!p)
+  PCWSTR First = *Rel ? wcschr(Rel + 1, L'\\') : NULL;
+  if (!First)
+    return STATUS_SUCCESS;
+
+  /* Reuse one mutable backing path. Its suffix is the overlay-relative path. */
+  PWSTR Upper = StrCat2(g_UpperRoot, Rel);
+  if (!Upper)
     return STATUS_NO_MEMORY;
+  SIZE_T RootLength = wcslen(g_UpperRoot);
+  /* StrCat2 shares the delimiter when the backing root ends in a slash. */
+  BOOLEAN SharedSlash = RootLength && g_UpperRoot[RootLength - 1] == L'\\' && *Rel == L'\\';
+  PWSTR Relative = Upper + RootLength - SharedSlash;
   NTSTATUS R = STATUS_SUCCESS;
-  for (PWSTR s = p + 1; *s; s++) {
-    if (*s == L'\\') {
-      *s = 0;
-      R = EnsureUpperDir(p);
-      *s = L'\\';
+  for (PWSTR End = Relative + (First - Rel); *End; ++End) {
+    if (*End == L'\\') {
+      *End = L'\0';
+      R = EnsureUpperDir(Relative, Upper);
+      *End = L'\\';
       if (!NT_SUCCESS(R))
         break;
     }
   }
-  free(p);
+  free(Upper);
   return R;
 }
-

@@ -126,6 +126,32 @@ function Test-NtfsFixtures([string] $Mount, [string] $Upper, [string] $Lower) {
     }
     Write-Host 'ACL copy-up and upper-only SetSecurity passed'
 
+    # More than 512 bytes: force the heap-sized descriptor retry without
+    # granting any extra permissions to the account that runs the copy.
+    $large = 'acl-copy-large.txt'
+    $largeLower = Join-Path $Lower $large
+    $largeUpper = Join-Path $Upper $large
+    [IO.File]::WriteAllText($largeLower, 'lower')
+    $largeItem = [IO.FileInfo]::new($largeLower)
+    $largeAcl = [IO.FileSystemAclExtensions]::GetAccessControl($largeItem, 'Access')
+    foreach ($rid in 2000..2031) {
+        $unused = [Security.Principal.SecurityIdentifier]::new("S-1-5-21-666000001-666000002-666000003-$rid")
+        $ace = [Security.AccessControl.FileSystemAccessRule]::new($unused, 'ReadData', 'Deny')
+        $largeAcl.AddAccessRule($ace)
+    }
+    [IO.FileSystemAclExtensions]::SetAccessControl($largeItem, $largeAcl)
+    if ((Get-Acl -LiteralPath $largeLower).GetSecurityDescriptorBinaryForm().Length -le 512) {
+        throw 'Large copy-up security fixture does not exceed the inline buffer'
+    }
+    $expected = Get-CopySecuritySnapshot $largeLower
+    [IO.File]::AppendAllText((Join-Path $Mount $large), '+append')
+    Assert-CopySecurity $expected $largeUpper -RequireProtected
+    Assert-CopySecurity $expected $largeLower
+    Assert-Content $Upper $large 'lower+append'
+    Assert-Content $Lower $large 'lower'
+    Write-Host 'PASS copy-up larger than inline security buffer preserves owner, group and DACL'
+
+
     # A restrictive DACL with READ_CONTROL still visible to the backing
     # process must allow DELETE without granting file-data reads.
     $restrictedName = 'acl-delete-only.txt'

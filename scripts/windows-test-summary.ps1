@@ -16,6 +16,8 @@ function Write-WindowsTestSummary([string] $Path, [hashtable] $Report, [string] 
 
     $lines.Add(('- Run time before summary: {0:F1}s. WinFsp {1}; DwarFS {2}.' -f $Report.ElapsedSeconds, $env:WINFSP_VER, $env:DWARFS_VER))
     if ($Report.Matrix.Count -or $Report.WinFsp.Count -or $Report.Portable.Count) {
+        # GFM requires the table to start a new block after the run-time list item.
+        $lines.Add('')
         $lines.Add('| Coverage | Result |')
         $lines.Add('| --- | --- |')
         if ($Report.Matrix.Count) {

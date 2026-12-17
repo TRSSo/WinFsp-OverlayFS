@@ -230,16 +230,15 @@ static NTSTATUS StageLowerLink(const OVL_DESC *Desc, PVOID Data, DWORD Size,
   if (!Basic.FileAttributes)
     Basic.FileAttributes = FILE_ATTRIBUTE_NORMAL;
 
-  SECURITY_DESCRIPTOR Sd;
-  PVOID Backing;
-  NTSTATUS R = GetCopySecurity(Desc->LowerPath, INVALID_HANDLE_VALUE, &Sd, &Backing);
+  COPY_SECURITY Security;
+  NTSTATUS R = GetCopySecurity(Desc->LowerPath, INVALID_HANDLE_VALUE, &Security);
   if (!NT_SUCCESS(R))
     return R;
-  SECURITY_ATTRIBUTES Sa = {sizeof Sa, &Sd, FALSE};
+  SECURITY_ATTRIBUTES Sa = {sizeof Sa, &Security.Descriptor, FALSE};
   PWSTR Dir;
   R = EnsureStageDirectory(&Dir);
   if (!NT_SUCCESS(R)) {
-    free(Backing);
+    free(Security.Heap);
     return R;
   }
 
@@ -249,7 +248,7 @@ static NTSTATUS StageLowerLink(const OVL_DESC *Desc, PVOID Data, DWORD Size,
   if (!NT_SUCCESS(R)) {
     free(Eas);
     free(Dir);
-    free(Backing);
+    free(Security.Heap);
     return R;
   }
   HANDLE H = INVALID_HANDLE_VALUE;
@@ -267,7 +266,7 @@ static NTSTATUS StageLowerLink(const OVL_DESC *Desc, PVOID Data, DWORD Size,
     }
     if (Desc->IsDirectory) {
       R = CreateBackingFile(Path, FILE_DIRECTORY_FILE | WriteThroughOption(Desc),
-                            Access, FILE_ATTRIBUTE_NORMAL, &Sd, 0, NULL, 0, OVL_SHARE, &H);
+                            Access, FILE_ATTRIBUTE_NORMAL, &Security.Descriptor, 0, NULL, 0, OVL_SHARE, &H);
     } else {
       H = CreateFileW(Path, Access, OVL_SHARE, &Sa, CREATE_NEW, Flags, NULL);
       R = H == INVALID_HANDLE_VALUE ? W32Err(GetLastError()) : STATUS_SUCCESS;
@@ -281,7 +280,7 @@ static NTSTATUS StageLowerLink(const OVL_DESC *Desc, PVOID Data, DWORD Size,
       break;
   }
   free(Dir);
-  free(Backing);
+  free(Security.Heap);
   if (!NT_SUCCESS(R)) {
     free(Eas);
     return R;

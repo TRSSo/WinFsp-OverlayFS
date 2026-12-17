@@ -9,6 +9,7 @@
   X(LowerOpen, "CreateFile.lower") \
   X(OtherOpen, "CreateFile.other") \
   X(CopySource, "Copy.source_open") \
+  X(CopyDescriptorQuery, "Copy.descriptor_query") \
   X(CopySecurity, "Copy.security_open") \
   X(CopyStage, "Copy.stage_create") \
   X(CopyReadFull, "Copy.read_full") \
@@ -253,6 +254,9 @@ static BOOL WINAPI ProfileSecurity(HANDLE H, SECURITY_INFORMATION Flags,
     if (InSecurityByName) {
       InterlockedIncrement64(&Profile[SecurityByNameDescriptor].Calls);
       InterlockedAdd64(&Profile[SecurityByNameDescriptor].Ticks, Delta);
+    } else if (InOpen) {
+      InterlockedIncrement64(&Profile[CopyDescriptorQuery].Calls);
+      InterlockedAdd64(&Profile[CopyDescriptorQuery].Ticks, Delta);
     }
   } while (0));
   return Result;

@@ -41,26 +41,25 @@ static NTSTATUS CopyUpperDirectory(PCWSTR Lower, DWORD LowerAttr, PCWSTR Upper) 
   Basic.LastAccessTime.QuadPart = ((UINT64)A.dwHighDateTime << 32) | A.dwLowDateTime;
   Basic.LastWriteTime.QuadPart = ((UINT64)W.dwHighDateTime << 32) | W.dwLowDateTime;
 
-  SECURITY_DESCRIPTOR Sd;
-  PVOID Backing;
-  NTSTATUS R = GetCopySecurity(Lower, INVALID_HANDLE_VALUE, &Sd, &Backing);
+  COPY_SECURITY Security;
+  NTSTATUS R = GetCopySecurity(Lower, INVALID_HANDLE_VALUE, &Security);
   if (!NT_SUCCESS(R)) {
     CloseHandle(Sh);
     return R;
   }
-  SECURITY_ATTRIBUTES Sa = {sizeof Sa, &Sd, FALSE};
+  SECURITY_ATTRIBUTES Sa = {sizeof Sa, &Security.Descriptor, FALSE};
   BOOLEAN Handled = FALSE;
   if (g_LowerHasStreams || g_LowerHasEas)
     R = StageDirectoryMetadata(Sh, Lower, Upper, &Sa, &Basic, &Handled);
   CloseHandle(Sh);
   if (Handled || !NT_SUCCESS(R)) {
-    free(Backing);
+    free(Security.Heap);
     return R;
   }
 
   BOOL Ok = CreateDirectoryW(Upper, &Sa);
   DWORD Error = Ok ? ERROR_SUCCESS : GetLastError();
-  free(Backing);
+  free(Security.Heap);
   if (!Ok)
     return (Error == ERROR_ALREADY_EXISTS || Error == ERROR_FILE_EXISTS)
         ? CheckUpperDirectoryCollision(Upper) : W32Err(Error);

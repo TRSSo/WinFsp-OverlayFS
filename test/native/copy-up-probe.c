@@ -402,6 +402,7 @@ static NTSTATUS TestCreateDiagnosticFilesystem(PWSTR Device,
 
 #include "backing-metadata-probe.h"
 #include "handle-metadata-probe.h"
+#include "whiteout-path-probe.h"
 
 #include "cache-probe.h"
 
@@ -479,6 +480,8 @@ static BOOL SetDirectoryProbeEa(PCWSTR Path) {
 #include "retained-directory-probe.h"
 
 int wmain(int argc, wchar_t **argv) {
+  if (argc == 2 && !wcscmp(argv[1], L"--whiteout-path-layout"))
+    return TestWhiteoutPathLayout();
   if (argc == 7 && !wcscmp(argv[1], L"--probe-writable-map"))
     return ProbeWritableMapping(argv[2], !wcscmp(argv[3], L"-") ? NULL : argv[3],
                                 argv[4], argv[5], !wcscmp(argv[6], L"strict"),

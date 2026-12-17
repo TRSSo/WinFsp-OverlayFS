@@ -205,6 +205,7 @@ $shadowParent = [IO.Directory]::CreateDirectory((Join-Path $fixture 'shadow-pare
 [IO.File]::WriteAllText((Join-Path $shadowParent 'entry.txt'), 'lower child')
 $metadata = [IO.Directory]::CreateDirectory((Join-Path $fixture 'meta-query')).FullName
 [IO.File]::WriteAllText((Join-Path $metadata 'value.bin'), 'metadata payload')
+& (Join-Path $PSScriptRoot 'app-launch.ps1') -WorkDir $WorkDir -Fixture $fixture
 & $MkDwarfs -i $fixture -o $image '--chmod=u+wx' "--set-owner=$FixtureOwner" "--set-group=$FixtureOwner"
 if ($LASTEXITCODE -ne 0) { throw 'Benchmark image creation failed' }
 
@@ -435,6 +436,16 @@ try {
             $ack.Dispose()
         }
     }
+
+    # Compare the same release binary with the manual flag off and on.
+    $packagedUpper = [IO.Directory]::CreateDirectory((Join-Path $WorkDir 'packaged-default-upper')).FullName
+    $packagedDefault = Join-Path $WorkDir 'packaged-default-mount'
+    $packagedProcess = Start-BenchProcess $OverlayPath @('-l', $mounts.direct, '-u', $packagedUpper, '-m', 'packaged-default-mount') $WorkDir
+    $processes.Add($packagedProcess)
+    Wait-BenchMount $packagedProcess $packagedDefault
+    $packagedMounts = [ordered]@{ direct = $mounts.direct; default = $packagedDefault; batch = $mounts.current }
+    & (Join-Path $PSScriptRoot 'app-launch.ps1') -WorkDir $WorkDir -Mounts $packagedMounts `
+        -ResultPath ([IO.Path]::ChangeExtension($ResultPath, '.profile-app-launch.csv'))
 
     & (Join-Path $PSScriptRoot 'parent-root-change.ps1') -Dwarfs $Dwarfs -MkDwarfs $MkDwarfs `
         -WorkDir (Join-Path $WorkDir 'parent-root-change')

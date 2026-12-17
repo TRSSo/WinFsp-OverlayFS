@@ -19,8 +19,25 @@ function Measure-UpperParentApis([string] $Backend, [string] $Backing) {
     $null = [IO.Directory]::CreateSymbolicLink((Join-Path $fixtureRoot 'link'), 'target')
     $null = [IO.Directory]::CreateSymbolicLink((Join-Path $fixtureRoot 'dangling'), 'absent')
 
-    $output = & $exe $fixtureRoot
-    if ($LASTEXITCODE -ne 0) { throw "Upper-parent probe failed on $Backend ($LASTEXITCODE)" }
+    $restricted = Join-Path $fixtureRoot 'restricted'
+    $null = [IO.Directory]::CreateDirectory((Join-Path $restricted 'child'))
+    $originalAcl = Get-Acl -LiteralPath $restricted
+    $deniedAcl = Get-Acl -LiteralPath $restricted
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    # Deny reading attributes only on this ancestor, not on its child.
+    $deny = [Security.AccessControl.FileSystemAccessRule]::new(
+        $identity, [Security.AccessControl.FileSystemRights]::ReadAttributes,
+        [Security.AccessControl.InheritanceFlags]::None,
+        [Security.AccessControl.PropagationFlags]::None,
+        [Security.AccessControl.AccessControlType]::Deny)
+    $deniedAcl.AddAccessRule($deny)
+    Set-Acl -LiteralPath $restricted -AclObject $deniedAcl
+    try {
+        $output = & $exe $fixtureRoot
+        if ($LASTEXITCODE -ne 0) { throw "Upper-parent probe failed on $Backend ($LASTEXITCODE)" }
+    } finally {
+        Set-Acl -LiteralPath $restricted -AclObject $originalAcl
+    }
     foreach ($row in ($output | ConvertFrom-Csv)) {
         $row | Add-Member -NotePropertyName backend -NotePropertyValue $Backend
         $samples.Add($row)

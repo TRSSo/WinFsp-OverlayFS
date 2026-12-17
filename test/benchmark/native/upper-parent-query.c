@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <winternl.h>
 #include <stdio.h>
+#include <string.h>
 #include <wchar.h>
 
 typedef struct {
@@ -12,15 +13,15 @@ typedef struct {
 typedef NTSTATUS (NTAPI *QUERY_ATTRS)(POBJECT_ATTRIBUTES, ATTRS *);
 
 enum { PrefixLimit = 8, Samples = 5, Iterations = 256 };
-typedef enum { Walk, FreshRoot, Absolute, HeldRoot, MethodCount } METHOD;
-static const char *Methods[] = {"per-ancestor", "fresh-root", "absolute", "held-root-diagnostic"};
+typedef enum { Walk, NativeWalk, FreshRoot, Absolute, HeldRoot, MethodCount } METHOD;
+static const char *Methods[] = {"per-ancestor", "native-per-ancestor", "fresh-root", "absolute", "held-root-diagnostic"};
 static QUERY_ATTRS QueryAttributes;
 static LONGLONG Frequency;
 static WCHAR RootPath[1024];
 
 typedef struct {
   WCHAR Partial[PrefixLimit][1024];
-  WCHAR Native[1024];
+  WCHAR Native[PrefixLimit][1024];
   PCWSTR Relative;
   unsigned Count;
 } CHAIN;
@@ -34,13 +35,15 @@ static BOOL BuildChain(PCWSTR Root, PCWSTR Relative, CHAIN *Chain) {
     End = wcschr(End, L'\\');
     int Count = End ? (int)(End - Relative) : (int)wcslen(Relative);
     if (Chain->Count >= PrefixLimit ||
-        swprintf_s(Chain->Partial[Chain->Count++], 1024, L"\\\\?\\%ls\\%.*ls", Root, Count, Relative) < 0)
+        swprintf_s(Chain->Partial[Chain->Count], 1024, L"\\\\?\\%ls\\%.*ls", Root, Count, Relative) < 0 ||
+        swprintf_s(Chain->Native[Chain->Count], 1024, L"\\??\\%ls\\%.*ls", Root, Count, Relative) < 0)
       return FALSE;
+    ++Chain->Count;
     if (!End)
       break;
     ++End;
   }
-  return swprintf_s(Chain->Native, ARRAYSIZE(Chain->Native), L"\\??\\%ls\\%ls", Root, Relative) >= 0;
+  return TRUE;
 }
 
 static BOOL OrdinaryDirectory(DWORD Attr) {
@@ -55,7 +58,28 @@ static HANDLE OpenRoot(void) {
                      NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
 }
 
+static RESULT QueryNative(PCWSTR Value, HANDLE Root, ULONG Flags) {
+  USHORT Length = (USHORT)(wcslen(Value) * sizeof(WCHAR));
+  UNICODE_STRING Name = {Length, Length, (PWSTR)Value};
+  OBJECT_ATTRIBUTES Object = {sizeof Object, Root, &Name, Flags, NULL, NULL};
+  ATTRS Info = {0};
+  NTSTATUS Status = QueryAttributes(&Object, &Info);
+  return (RESULT){Status == 0 && OrdinaryDirectory(Info.Attributes), (ULONG)Status,
+                  Status == 0 ? Info.Attributes : INVALID_FILE_ATTRIBUTES};
+}
+
 static RESULT QueryChain(const CHAIN *Chain, METHOD Method, HANDLE Held) {
+  if (Method == NativeWalk) {
+    /* Like the Win32 walker, check each prefix before touching the next one.
+       Allow resolution of the configured host mount, not unchecked descendants. */
+    RESULT R;
+    for (unsigned I = 0; I < Chain->Count; ++I) {
+      R = QueryNative(Chain->Native[I], NULL, 0x40);
+      if (!R.Accept)
+        return R;
+    }
+    return R;
+  }
   if (Method == Walk) {
     DWORD Attr = INVALID_FILE_ATTRIBUTES;
     for (unsigned I = 0; I < Chain->Count; ++I) {
@@ -70,16 +94,11 @@ static RESULT QueryChain(const CHAIN *Chain, METHOD Method, HANDLE Held) {
   HANDLE Root = Method == FreshRoot ? OpenRoot() : Method == HeldRoot ? Held : NULL;
   if (Root == INVALID_HANDLE_VALUE)
     return (RESULT){FALSE, GetLastError(), INVALID_FILE_ATTRIBUTES};
-  PCWSTR Value = Method == Absolute ? Chain->Native : Chain->Relative;
-  USHORT Length = (USHORT)(wcslen(Value) * sizeof(WCHAR));
-  UNICODE_STRING Name = { Length, Length, (PWSTR)Value };
-  OBJECT_ATTRIBUTES Object = {sizeof Object, Root, &Name, 0x40 | 0x1000, NULL, NULL};
-  ATTRS Info = {0};
-  NTSTATUS Status = QueryAttributes(&Object, &Info);
+  PCWSTR Value = Method == Absolute ? Chain->Native[Chain->Count - 1] : Chain->Relative;
+  RESULT R = QueryNative(Value, Root, 0x40 | 0x1000);
   if (Method == FreshRoot)
     CloseHandle(Root);
-  return (RESULT){Status == 0 && OrdinaryDirectory(Info.Attributes), (ULONG)Status,
-                  Status == 0 ? Info.Attributes : INVALID_FILE_ATTRIBUTES};
+  return R;
 }
 
 int wmain(int argc, WCHAR **argv) {
@@ -103,17 +122,26 @@ int wmain(int argc, WCHAR **argv) {
     {"missing", L"a\\missing\\child", FALSE}, {"file-in-path", L"a\\file\\child", FALSE},
     {"junction-final", L"junction", FALSE}, {"junction-middle", L"junction\\child", FALSE},
     {"symlink-final", L"link", FALSE}, {"symlink-middle", L"link\\child", FALSE},
-    {"dangling", L"dangling\\child", FALSE}
+    {"dangling", L"dangling\\child", FALSE},
+    {"acl-denied-final", L"restricted", FALSE},
+    {"acl-denied-ancestor", L"restricted\\child", FALSE}
   };
   CHAIN Chain[ARRAYSIZE(Cases)];
-  BOOL Safe[MethodCount] = {TRUE, TRUE, TRUE, TRUE};
+  BOOL Safe[MethodCount] = {TRUE, TRUE, TRUE, TRUE, TRUE};
   puts("kind,scenario,method,round,accepted,status,attributes,mean_us");
   for (unsigned I = 0; I < ARRAYSIZE(Cases); ++I) {
     if (!BuildChain(argv[1], Cases[I].Path, &Chain[I]))
       return 5;
     RESULT Expected = QueryChain(&Chain[I], Walk, Held);
-    if (Expected.Accept != Cases[I].Ordinary)
+    if (Expected.Accept != Cases[I].Ordinary) {
+      fprintf(stderr, "Unexpected reference result for %s: accepted=%d code=0x%08lX\n",
+              Cases[I].Name, Expected.Accept, Expected.Code);
       return 6;
+    }
+    if (!strncmp(Cases[I].Name, "acl-", 4) && Expected.Code != ERROR_ACCESS_DENIED) {
+      fprintf(stderr, "The test ACL did not deny %s: 0x%08lX\n", Cases[I].Name, Expected.Code);
+      return 6;
+    }
     /* Make a positive control which would succeed if the API followed links. */
     if (I == 6 || I == 8) {
       DWORD Attr = GetFileAttributesW(Chain[I].Partial[Chain[I].Count - 1]);

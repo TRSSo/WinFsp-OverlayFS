@@ -14,19 +14,36 @@ $variant = [IO.Directory]::CreateDirectory((Join-Path $WorkDir 'src')).FullName
 Copy-Item -LiteralPath (Join-Path $sourceDir 'ovlfs.c') -Destination $variant
 $implementation = Get-Content -LiteralPath (Join-Path $sourceDir 'reparse-read.inc') -Raw
 $needle = '    Attr = GetFileAttributesW(Path);'
+$walkEntry = '  PWSTR Part = Copy + (*Copy == L''\\'');'
 $walkExit = [regex]'(?m)^  free\(Copy\);(?=\r?$)'
 if ([regex]::Matches($implementation, [regex]::Escape($needle)).Count -ne 1 -or
-    $walkExit.Matches($implementation).Count -ne 1) {
+    $walkExit.Matches($implementation).Count -ne 1 -or
+    [regex]::Matches($implementation, [regex]::Escape($walkEntry)).Count -ne 1) {
     throw 'Update parent-query benchmark to match its production lookup site'
 }
 $helper = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'native/parent-query.inc') -Raw
-$implementation = $implementation.Replace(
-    $needle, '    Attr = Checked ? BenchParentAttributes(Name, Path) : GetFileAttributesW(Path);')
+$attributeHook = @'
+#ifndef BENCH_PARENT_BATCHED
+    Attr = Checked ? BenchParentAttributes(Name, Path) : GetFileAttributesW(Path);
+#else
+    Attr = GetFileAttributesW(Path);
+#endif
+'@
+$implementation = $implementation.Replace($needle, $attributeHook)
+$walkHook = @'
+#ifdef BENCH_PARENT_BATCHED
+  if (BenchTryParentPrefix(Copy, First - Name, Checked)) {
+    free(Copy);
+    return STATUS_SUCCESS;
+  }
+#endif
+'@
+$implementation = $implementation.Replace($walkEntry, $walkHook + [Environment]::NewLine + $walkEntry)
 $implementation = $walkExit.Replace($implementation, "  BenchEndParentWalk();`n  free(Copy);")
 Set-Content -LiteralPath (Join-Path $variant 'reparse-read.inc') -Encoding utf8NoBOM -NoNewline -Value (
     $helper + [Environment]::NewLine + $implementation)
 $entry = Join-Path $variant 'ovlfs.c'
-$arms = @('control', 'pinned', 'scoped')
+$arms = @('control', 'scoped', 'batched')
 $mounts = @{ control = $ControlMount }
 $uppers = @{ control = $ControlUpper }
 $servers = @{}
@@ -34,7 +51,8 @@ try {
     foreach ($arm in $arms | Where-Object { $_ -ne 'control' }) {
         $exe = Join-Path $WorkDir "parent-$arm.exe"
         $object = Join-Path $WorkDir "parent-$arm.obj"
-        $defines = @(if ($arm -eq 'scoped') { '/DBENCH_PARENT_SCOPED' })
+        $defines = @('/DBENCH_PARENT_SCOPED')
+        if ($arm -eq 'batched') { $defines += '/DBENCH_PARENT_BATCHED' }
         & cl.exe /nologo /utf-8 /O2 /W3 @defines /I (Join-Path $Sdk 'inc') /I $sourceDir $entry "/Fo:$object" /link "/LIBPATH:$(Join-Path $Sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$exe"
         if ($LASTEXITCODE -ne 0) { throw "Parent query benchmark build failed: $arm" }
         $uppers[$arm] = [IO.Directory]::CreateDirectory((Join-Path $WorkDir "$arm-upper")).FullName
@@ -49,6 +67,12 @@ try {
         $reached = Join-Path $mounts[$arm] 'attribute-probe\links\a00\parent-query.txt'
         if ([IO.File]::ReadAllText($reached) -cne 'overlay upper target') {
             throw "Parent link did not resolve via the merged view: $arm"
+        }
+        $nested = [IO.Directory]::CreateDirectory((Join-Path $target 'nested')).FullName
+        [IO.File]::WriteAllText((Join-Path $nested 'parent-query.txt'), 'overlay nested target')
+        $nestedLink = Join-Path $mounts[$arm] 'attribute-probe\links\a00\nested\parent-query.txt'
+        if ([IO.File]::ReadAllText($nestedLink) -cne 'overlay nested target') {
+            throw "Intermediate parent link did not resolve via the merged view: $arm"
         }
         $whiteout = ([string][char]0xF03A) + 'whiteout' + [char]0xF02E
         $markers = [IO.Directory]::CreateDirectory((Join-Path $uppers[$arm] "parent-query\$whiteout")).FullName

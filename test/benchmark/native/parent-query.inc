@@ -52,6 +52,7 @@ static VOID BenchEndParentWalk(void) {
 #endif
 }
 
+#ifndef BENCH_PARENT_BATCHED
 static DWORD BenchParentAttributes(PCWSTR Name, PCWSTR Full) {
   HANDLE Root = BenchRootForWalk();
   if (Root != INVALID_HANDLE_VALUE) {
@@ -77,3 +78,67 @@ static DWORD BenchParentAttributes(PCWSTR Name, PCWSTR Full) {
   }
   return GetFileAttributesW(Full);
 }
+
+#else
+/* A diagnostic alternative: the upper tree and whiteouts still take
+   precedence. Only batch when every ancestor is on the lower layer.
+   Any uncertainty goes through the unchanged component-by-component walk. */
+static BOOL BenchTryParentPrefix(PWSTR Name, SIZE_T First, PSIZE_T Checked) {
+  PWSTR Last = wcsrchr(Name, L'\\');
+  if (!Last || (SIZE_T)(Last - Name) <= First || !Last[1] || ReservedMetadataPath(Name))
+    return FALSE;
+  PWSTR Upper = StrCat2(g_UpperRoot, Name);
+  if (!Upper)
+    return FALSE;
+  SIZE_T Offset = wcslen(Upper) - wcslen(Name);
+  for (PWSTR End = Name + First; End; End = wcschr(End + 1, L'\\')) {
+    SIZE_T Length = End - Name;
+    Upper[Offset + Length] = 0;
+    DWORD Attr = GetFileAttributesW(Upper);
+    DWORD Error = GetLastError();
+    Upper[Offset + Length] = L'\\';
+    BOOLEAN Hidden;
+    *End = 0;
+    BOOL Visible = Attr == INVALID_FILE_ATTRIBUTES && MissingPath(Error) &&
+                   QueryWhiteout(Name, &Hidden) == STATUS_SUCCESS && !Hidden;
+    *End = L'\\';
+    if (!Visible) {
+      free(Upper);
+      return FALSE;
+    }
+    if (End == Last)
+      break;
+  }
+  free(Upper);
+
+  PCWSTR Relative = Name + (*Name == L'\\');
+  SIZE_T Length = Last - Relative;
+  if (!Length || Length > USHRT_MAX / sizeof(WCHAR))
+    return FALSE;
+  HANDLE Root = BenchRootForWalk();
+  if (Root == INVALID_HANDLE_VALUE) {
+    BenchEndParentWalk();
+    return FALSE;
+  }
+  UNICODE_STRING Path = {0};
+  Path.Buffer = (PWSTR)Relative;
+  Path.Length = Path.MaximumLength = (USHORT)(Length * sizeof(WCHAR));
+  OBJECT_ATTRIBUTES Object;
+  /* OBJ_DONT_REPARSE: the lower path must not traverse a reparse point. */
+  InitializeObjectAttributes(&Object, &Path, OBJ_CASE_INSENSITIVE | 0x1000, Root, NULL);
+  BENCH_PARENT_BASIC Info;
+  NTSTATUS Status = BenchParentQuery(&Object, &Info);
+  BenchEndParentWalk();
+  if (Status != STATUS_SUCCESS ||
+      (Info.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) !=
+          FILE_ATTRIBUTE_DIRECTORY)
+    return FALSE;
+
+  *Checked = Last - Name;
+  if (InterlockedCompareExchange(&BenchParentUsed, 1, 0) == 0) {
+    puts("PARENT native relative directory query exercised");
+    fflush(stdout);
+  }
+  return TRUE;
+}
+#endif

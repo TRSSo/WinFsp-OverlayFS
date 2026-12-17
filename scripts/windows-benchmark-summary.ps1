@@ -120,6 +120,7 @@ function Add-WindowsBenchmarkSummary($Lines, [string] $Directory, [hashtable] $I
         'buffer-sweep' = @{ Title = 'Large copy-up buffer sweep'; Keys = @('workload', 'buffer_kib'); Metrics = [ordered]@{
             'MiB/s' = 'mib_per_second'; 'Copy ms' = 'milliseconds'; 'Commit growth MiB' = 'commit_growth_mib'; 'Peak working set bytes' = 'peak_working_set_bytes' } }
         'directory-batch' = @{ Title = 'Directory enumeration buffers'; Keys = @('workload', 'buffer_kib'); Metrics = [ordered]@{ 'ms' = 'milliseconds' } }
+        'upper-parent-query' = @{ Title = 'Upper parent-chain validation (held-root is diagnostic only)'; Keys = @('backend', 'scenario', 'method'); Metrics = [ordered]@{ 'µs per chain' = 'mean_us' } }
         'parent-depth' = @{ Title = 'Parent lookup by depth and backend pair'; Keys = @('pair', 'scenario', 'arm'); Metrics = [ordered]@{ 'ms' = 'milliseconds' } }
         'attributes' = @{ Title = 'Backing path attributes'; Keys = @('backend', 'workload', 'api', 'status'); Metrics = [ordered]@{ 'Mean µs per sample' = 'mean_us' } }
         'backing-open' = @{ Title = 'Backing open, relative query and close'; Keys = @('backend', 'workload', 'api', 'status'); Metrics = [ordered]@{

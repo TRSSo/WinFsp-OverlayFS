@@ -119,6 +119,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Baseline build failed' }
 if ($LASTEXITCODE -ne 0) { throw 'Fixture build failed' }
 
 $bytes = [byte[]]::new(128)
+$oneParent = [IO.Directory]::CreateDirectory((Join-Path $fixture 'shallow')).FullName
 for ($folder = 0; $folder -lt 32; $folder++) {
     $dir = Join-Path $fixture ('files\d{0:D2}' -f $folder)
     $null = [IO.Directory]::CreateDirectory($dir)
@@ -129,6 +130,8 @@ for ($folder = 0; $folder -lt 32; $folder++) {
         $name = 'f{0:D4}.txt' -f $index
         [IO.File]::WriteAllBytes((Join-Path $dir $name), $bytes)
         if ($folder -lt 8) {
+            [IO.File]::WriteAllBytes((Join-Path $fixture ('root{0:D4}.txt' -f $index)), $bytes)
+            [IO.File]::WriteAllBytes((Join-Path $oneParent $name), $bytes)
             foreach ($walk in @('depth3\a', 'depth4\a\b')) {
                 $walkDir = Join-Path $fixture (Join-Path $walk ('d{0:D2}' -f $folder))
                 if ($offset -eq 0) { $null = [IO.Directory]::CreateDirectory($walkDir) }
@@ -242,6 +245,9 @@ try {
     $workloads = [ordered]@{
         batch      = @{ Rounds = 9;  Units = 2048; Unit = 'files' }
         startup    = @{ Rounds = 15; Units = 1;    Unit = 'launch' }
+        depth0     = @{ Rounds = 6;  Units = 512;  Unit = 'files' }
+        depth1     = @{ Rounds = 6;  Units = 512;  Unit = 'files' }
+        depth2     = @{ Rounds = 6;  Units = 512;  Unit = 'files' }
         deep       = @{ Rounds = 5;  Units = 512;  Unit = 'files' }
         missing    = @{ Rounds = 5;  Units = 512;  Unit = 'lookups' }
         enumerate  = @{ Rounds = 5;  Units = 2048; Unit = 'entries' }
@@ -334,6 +340,9 @@ try {
 
     $profiles = [ordered]@{
         batch = @('current', 'batch')
+        depth0 = @('current', 'depth0')
+        depth1 = @('current', 'depth1')
+        depth2 = @('current', 'depth2')
         deep = @('current', 'deep')
         missing = @('current', 'missing')
         'copy-up-baseline' = @('baseline', 'copy-up')
@@ -385,9 +394,21 @@ try {
             if ([long]($profile | Where-Object category -eq $category).calls -lt $minimum) {
                 throw "Profile did not cover the expected requests: $label"
             }
-            if ($workload -in @('batch', 'deep')) {
-                foreach ($detail in @('Open.lower_parent_attrs', 'SecurityByName.lower_parent_attrs',
-                                      'Open.lower_handle', 'SecurityByName.lower_handle')) {
+            if ($workload -in @('batch', 'deep', 'depth0', 'depth1', 'depth2')) {
+                foreach ($detail in @('Open.lower_handle', 'SecurityByName.lower_handle')) {
+                    $row = $profile | Where-Object category -eq $detail
+                    if ([long]$row.calls -lt $minimum) {
+                        throw "Lower open profile did not cover ${detail}: $label"
+                    }
+                }
+            }
+            if ($workload -eq 'depth0') {
+                if (@($profile | Where-Object { $_.category -like '*.lower_parent_attrs' -and [long]$_.calls -gt 0 }).Count) {
+                    throw 'Root-level reads unexpectedly walked lower ancestors'
+                }
+            }
+            if ($workload -in @('batch', 'deep', 'depth1', 'depth2')) {
+                foreach ($detail in @('Open.lower_parent_attrs', 'SecurityByName.lower_parent_attrs')) {
                     $row = $profile | Where-Object category -eq $detail
                     if ([long]$row.calls -lt $minimum) {
                         throw "Lower path profile did not cover ${detail}: $label"

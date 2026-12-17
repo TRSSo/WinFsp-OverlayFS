@@ -22,11 +22,16 @@ static BOOL ReadSmallFiles(PCWSTR Mode, unsigned Round) {
   BOOL Copy = !wcscmp(Mode, L"copy-up");
   BOOL Upper = !wcscmp(Mode, L"upper-only") || !wcscmp(Mode, L"upper-shadow");
   PCWSTR Depth = DepthRoot(Mode);
-  unsigned Count = Startup ? 32 : (Deep || Upper || Depth) ? DEEP_COUNT : Copy ? COPY_COUNT : FILE_COUNT;
+  BOOL RootLevel = !wcscmp(Mode, L"depth0"), OneParent = !wcscmp(Mode, L"depth1");
+  unsigned Count = Startup ? 32 : (Deep || Upper || Depth || RootLevel || OneParent) ? DEEP_COUNT : Copy ? COPY_COUNT : FILE_COUNT;
   for (unsigned i = 0; i < Count; ++i) {
     unsigned Index = Startup ? i * (FILE_COUNT / Count) : i;
     WCHAR Path[96];
-    if (Deep)
+    if (RootLevel)
+      swprintf_s(Path, ARRAYSIZE(Path), L"root%04u.txt", Index);
+    else if (OneParent)
+      swprintf_s(Path, ARRAYSIZE(Path), L"shallow\\f%04u.txt", Index);
+    else if (Deep)
       swprintf_s(Path, ARRAYSIZE(Path), L"deep\\a\\b\\c\\d%02u\\%lc%04u.txt",
                  Index / 64, Missing ? L'm' : L'f', Index);
     else if (Copy)
@@ -214,7 +219,7 @@ int wmain(int argc, WCHAR **argv) {
   BOOL DirMerged = !wcscmp(Mode, L"enum-merged");
   BOOL Startup = !wcscmp(Mode, L"startup");
   if (!(Stream || Enum || DirUpper || DirMerged || Startup || Copy || !wcscmp(Mode, L"batch") ||
-        DepthRoot(Mode) || !wcscmp(Mode, L"deep") || !wcscmp(Mode, L"missing") ||
+        DepthRoot(Mode) || !wcscmp(Mode, L"depth0") || !wcscmp(Mode, L"depth1") || !wcscmp(Mode, L"deep") || !wcscmp(Mode, L"missing") ||
         !wcscmp(Mode, L"upper-only") || !wcscmp(Mode, L"upper-shadow")))
     return 2;
   LARGE_INTEGER Frequency, Start, End;

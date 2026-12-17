@@ -28,6 +28,9 @@
   X(SecurityLowerLeafAttrs, "SecurityByName.lower_leaf_attrs") \
   X(OpenLowerHandle, "Open.lower_handle") \
   X(SecurityLowerHandle, "SecurityByName.lower_handle") \
+  X(SecurityLowerReadControl, "SecurityByName.lower_open_read_control") \
+  X(SecurityUpperRootHandle, "SecurityByName.upper_root_open") \
+  X(SecurityByNameDescriptor, "SecurityByName.descriptor_query") \
   X(HandleInfo, "Handle.basic_info") \
   X(Allocation, "Handle.allocation_info") \
   X(NormalizedName, "Handle.normalized_name") \
@@ -185,7 +188,18 @@ static HANDLE WINAPI ProfileCreateFile(PCWSTR Path, DWORD Access, DWORD Share,
             InOpen && Disposition == CREATE_NEW && UnderRoot(Path, g_UpperRoot) ? CopyStage :
             UnderRoot(Path, g_UpperRoot) ? UpperOpen :
             UnderRoot(Path, g_LowerRoot) ? LowerOpen : OtherOpen,
-            RecordCallbackLower(Path, Delta, FALSE));
+            do {
+              RecordCallbackLower(Path, Delta, FALSE);
+              if (InSecurityByName) {
+                if ((Access & READ_CONTROL) && UnderRoot(Path, g_LowerRoot)) {
+                  InterlockedIncrement64(&Profile[SecurityLowerReadControl].Calls);
+                  InterlockedAdd64(&Profile[SecurityLowerReadControl].Ticks, Delta);
+                } else if (g_UpperRoot && !_wcsicmp(Path, g_UpperRoot)) {
+                  InterlockedIncrement64(&Profile[SecurityUpperRootHandle].Calls);
+                  InterlockedAdd64(&Profile[SecurityUpperRootHandle].Ticks, Delta);
+                }
+              }
+            } while (0));
   return H;
 }
 
@@ -225,7 +239,12 @@ static BOOL WINAPI ProfileSecurity(HANDLE H, SECURITY_INFORMATION Flags,
                                    PSECURITY_DESCRIPTOR Desc, DWORD Size, LPDWORD Needed) {
   TIMED_BEGIN;
   BOOL Result = GetKernelObjectSecurity(H, Flags, Desc, Size, Needed);
-  TIMED_END(Security);
+  TIMED_END_DETAIL(Security, do {
+    if (InSecurityByName) {
+      InterlockedIncrement64(&Profile[SecurityByNameDescriptor].Calls);
+      InterlockedAdd64(&Profile[SecurityByNameDescriptor].Ticks, Delta);
+    }
+  } while (0));
   return Result;
 }
 

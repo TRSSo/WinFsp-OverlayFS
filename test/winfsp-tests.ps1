@@ -114,6 +114,8 @@ function Read-WinFspCaseSet($Run) {
   if (!$Run.Child.WaitForExit(90000)) { throw "WinFsp $($Run.Id) timed out" }
   $output = (Get-Content -LiteralPath $Run.Out, $Run.Err -Raw) -join [Environment]::NewLine
   Write-Host $output
+  Write-Host ('WinFsp {0} {1} process elapsed: {2:F2}s' -f
+    $Mode, $Run.Id, ($Run.Child.ExitTime - $Run.Child.StartTime).TotalSeconds)
   $output
 }
 
@@ -128,36 +130,46 @@ try {
     if ($names.Count) { $runs.Add((Start-WinFspCaseSet "batch-$shard" $names)) }
   }
 
-  foreach ($name in $expectedWarnings) {
-    $run = Start-WinFspCaseSet $name @($name)
-    $runs.Add($run)
-    $output = Read-WinFspCaseSet $run
-    $test = $run.Child
-    if ($test.ExitCode -eq 0 -and $output -match "(?m)^\s*$name\.{2,}\s+OK\b") {
-      $passedCount++
-      continue
+  # Run separate warning processes in bounded waves. Every process still
+  # has its own work directory and must match its own exit/assertion signature.
+  $warningParallelism = 3
+  for ($offset = 0; $offset -lt $expectedWarnings.Count; $offset += $warningParallelism) {
+    $wave = @(for ($i = $offset; $i -lt [Math]::Min($offset + $warningParallelism, $expectedWarnings.Count); $i++) {
+      $name = $expectedWarnings[$i]
+      $run = Start-WinFspCaseSet $name @($name)
+      $runs.Add($run)
+      $run
+    })
+    foreach ($run in $wave) {
+      $name = $run.Id
+      $output = Read-WinFspCaseSet $run
+      $test = $run.Child
+      if ($test.ExitCode -eq 0 -and $output -match "(?m)^\s*$name\.{2,}\s+OK\b") {
+        $passedCount++
+        continue
+      }
+      $assertion = if ($name -eq 'wsl_stat_test') {
+        'STATUS_INVALID_INFO_CLASS == Result \|\| STATUS_NOT_IMPLEMENTED == Result'
+      } else { '.+' }
+      # WSL uses NtQueryInformationFile; the printed last-error pair is not its NTSTATUS return value.
+      $errorPair = if ($name -eq 'wsl_stat_test') { '[0-9a-fA-F]+:\d+' } else { 'c0000022:5' }
+      $expected = '(?m)^\s*ASSERT\(' + $assertion + '\) failed at ' +
+                  [regex]::Escape($known[$name]) + ' \(err=' + $errorPair + '\)\r?$'
+      if ($test.ExitCode -eq -1073740791 -and $output -match "(?m)^\s*$name\.{2,}\s+KO\b" -and
+          $output -match $expected) {
+        $control = if ($name -eq 'delete_access_test') {
+          'WinFsp passthrough without backup/restore privileges'
+        } elseif ($name -eq 'stream_rename_flipflop_test') {
+          'OverlayFS mapped ADS directory rename'
+        } elseif ($name -eq 'wsl_stat_test') {
+          'WinFsp passthrough without WslFeatures'
+        } else { 'WinFsp passthrough' }
+        Write-Host "::warning::Known ${control} assertion: $name at $($known[$name])"
+        $matchedWarnings.Add(@{ Name = $name; Control = $control; Assertion = $known[$name] })
+        continue
+      }
+      $failures += "$name ($($test.ExitCode))"
     }
-    $assertion = if ($name -eq 'wsl_stat_test') {
-      'STATUS_INVALID_INFO_CLASS == Result \|\| STATUS_NOT_IMPLEMENTED == Result'
-    } else { '.+' }
-    # WSL uses NtQueryInformationFile; the printed last-error pair is not its NTSTATUS return value.
-    $errorPair = if ($name -eq 'wsl_stat_test') { '[0-9a-fA-F]+:\d+' } else { 'c0000022:5' }
-    $expected = '(?m)^\s*ASSERT\(' + $assertion + '\) failed at ' +
-                [regex]::Escape($known[$name]) + ' \(err=' + $errorPair + '\)\r?$'
-    if ($test.ExitCode -eq -1073740791 -and $output -match "(?m)^\s*$name\.{2,}\s+KO\b" -and
-        $output -match $expected) {
-      $control = if ($name -eq 'delete_access_test') {
-        'WinFsp passthrough without backup/restore privileges'
-      } elseif ($name -eq 'stream_rename_flipflop_test') {
-        'OverlayFS mapped ADS directory rename'
-      } elseif ($name -eq 'wsl_stat_test') {
-        'WinFsp passthrough without WslFeatures'
-      } else { 'WinFsp passthrough' }
-      Write-Host "::warning::Known ${control} assertion: $name at $($known[$name])"
-      $matchedWarnings.Add(@{ Name = $name; Control = $control; Assertion = $known[$name] })
-      continue
-    }
-    $failures += "$name ($($test.ExitCode))"
   }
 
   foreach ($run in $runs | Where-Object { $_.Id -like 'batch-*' }) {

@@ -414,10 +414,12 @@ try {
     & (Join-Path $PSScriptRoot 'parent-root-change.ps1') -Dwarfs $Dwarfs -MkDwarfs $MkDwarfs `
         -WorkDir (Join-Path $WorkDir 'parent-root-change')
 
-    & (Join-Path $PSScriptRoot 'parent-query.ps1') -Lower $mounts.direct -NtfsLower $fixture -OverlayPath $OverlayPath -ControlMount $mounts.current `
-        -ControlUpper (Join-Path $WorkDir 'current-upper') -Sdk $Sdk `
+    & (Join-Path $PSScriptRoot 'parent-query.ps1') -Lower $mounts.direct -NtfsLower $fixture `
+        -OverlayPath $OverlayPath -BaselinePath $baseline -Sdk $Sdk `
+        -CurrentMount $mounts.current -CurrentUpper (Join-Path $WorkDir 'current-upper') `
+        -BaselineMount $mounts.baseline -BaselineUpper (Join-Path $WorkDir 'baseline-upper') `
         -WorkDir (Join-Path $WorkDir 'parent-query') `
-        -ResultPath ([IO.Path]::ChangeExtension($ResultPath, '.profile-parent-query.csv'))
+        -ResultPath ([IO.Path]::ChangeExtension($ResultPath, '.profile-parent-depth.csv'))
 
     & (Join-Path $PSScriptRoot 'directory-batch.ps1') -OverlayPath $OverlayPath `
         -ProfilePath $profileBinaries.current -Lower $mounts.direct -Upper (Join-Path $WorkDir 'current-upper') `

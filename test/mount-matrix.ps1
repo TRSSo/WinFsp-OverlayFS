@@ -739,8 +739,12 @@ try {
     $dwarfsUpper = Join-Path $root 'dwarfs-ntfs-upper'
     $null = [IO.Directory]::CreateDirectory($ntfsUpper)
     $null = [IO.Directory]::CreateDirectory($dwarfsUpper)
+    $probeParents = [IO.Directory]::CreateDirectory((Join-Path $seed 'batch-parent\a\b')).FullName
+    [IO.File]::WriteAllText((Join-Path $probeParents 'entry.txt'), 'batch parent fixture')
     $ntfsLower = Join-Path $root 'ntfs-lower'
     Copy-Item -LiteralPath $seed -Destination $ntfsLower -Recurse
+    & $copyProbe --parent-batch $ntfsLower $ntfsUpper ntfs '\batch-parent\a\b\entry.txt'
+    if ($LASTEXITCODE -ne 0) { throw "NTFS parent batching gate failed: $LASTEXITCODE" }
     New-RelativeLinkFixture $ntfsLower
     New-LowerLinkSecurityFixture $ntfsLower $copyProbe
     New-NtfsLinkMetadataFixture $ntfsLower $copyProbe
@@ -872,6 +876,9 @@ public static class MatrixWinFsp {
     $dwarfs = Start-Filesystem $dwarfsExe[0].FullName @($image, 'dwarfs-lower', '-o', 'case_insensitive')
     try {
         Wait-Path $dwarfsReady $dwarfs
+        & $copyProbe --parent-batch $dwarfsMount $dwarfsUpper dwarfs '\batch-parent\a\b\entry.txt'
+        if ($LASTEXITCODE -ne 0) { throw "DwarFS parent batching gate or native query failed: $LASTEXITCODE" }
+        Write-Host 'PASS production parent batching is active on DwarFS, inactive on NTFS'
         Assert-Pristine $dwarfsMount
         try { Invoke-LayerCase $dwarfsMount $dwarfsUpper 'dwarfs-ntfs' }
         catch { $failures.Add("DwarFS / NTFS: $($_.Exception.GetBaseException().Message)") }

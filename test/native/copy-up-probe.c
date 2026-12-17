@@ -651,6 +651,31 @@ int wmain(int argc, wchar_t **argv) {
     return TestMountedEaOverwrite(argv[2]);
   if (argc == 4 && !wcscmp(argv[1], L"--create-with-ea"))
     return TestEaCreate(argv[3], !wcscmp(argv[2], L"directory"));
+  if (argc == 6 && !wcscmp(argv[1], L"--parent-batch")) {
+    g_LowerRoot = NormalizeRootDir(argv[2]);
+    g_UpperRoot = NormalizeRootDir(argv[3]);
+    BOOL HasMarker = !wcscmp(argv[4], L"dwarfs");
+    if (!g_LowerRoot || !g_UpperRoot || !LoadEaFunctions() ||
+        !QueryVolumeFeatures(g_LowerRoot, &g_LowerHasAcls, &g_LowerHasStreams, &g_LowerHasEas) ||
+        DetectLowerParentBatch() != HasMarker)
+      return 1;
+    if (HasMarker) {
+      PWSTR Name = StrDup(argv[5]);
+      if (!Name)
+        return 2;
+      SIZE_T Checked = 0;
+      BOOL FirstUpperDirectory;
+      PWSTR First = wcschr(Name + 1, L'\\');
+      BOOL Fast = First && TryLowerParentPrefix(Name, First - Name, &Checked, &FirstUpperDirectory);
+      BOOL Ok = Fast && Checked == (SIZE_T)(wcsrchr(Name, L'\\') - Name);
+      free(Name);
+      if (!Ok)
+        return 3;
+    }
+    free(g_LowerRoot);
+    free(g_UpperRoot);
+    return 0;
+  }
   if (argc == 4 && !wcscmp(argv[1], L"--handle-metadata"))
     return TestHandleMetadata(argv[2], !wcscmp(argv[3], L"long"));
   if (argc == 3 && !wcscmp(argv[1], L"--ntfs-link-ea"))

@@ -107,6 +107,8 @@ function Add-WindowsBenchmarkSummary($Lines, [string] $Directory, [hashtable] $I
             'Launch and open ms' = 'app_ms'; 'First save ms' = 'first_save_ms'; 'Overwrite ms' = 'overwrite_ms' } }
         'portable-save-query' = @{ Title = 'Standalone save preflight APIs (warm µs/call; not editor timings)'; Keys = @('arm'); Metrics = [ordered]@{
             'Free space µs' = 'free_space_us'; 'Untouched-file attributes µs' = 'untouched_attrs_us'; 'Saved-file attributes µs' = 'saved_attrs_us' } }
+        'portable-save-trace' = @{ Title = 'Notepad++ save callback trace (inclusive ms; may overlap)'; Keys = @('phase', 'arm', 'callback'); Metrics = [ordered]@{
+            'Calls' = 'calls'; 'Callback ms' = 'callback_ms' } }
         'app-launch' = @{ Title = 'Packaged fixture: DLL and loose/packed resources'; Keys = @('mode', 'arm'); Metrics = [ordered]@{
             'Wall ms' = 'wall_ms'; 'DLL ms' = 'dll_ms'; 'Resources ms' = 'resources_ms'; 'Open sum ms' = 'open_sum_ms'; 'Read sum ms' = 'read_sum_ms'; 'Close sum ms' = 'close_sum_ms' } }
         'app-mount-startup' = @{ Title = 'Packaged fixture: fresh mounts'; Keys = @('arm'); Metrics = [ordered]@{

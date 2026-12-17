@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory)] [uint16] $FixtureOwner,
     [Parameter(Mandatory)] [uint16] $FixtureGroup,
     [Parameter(Mandatory)] [string] $WorkDir,
+    [string] $Sdk,
     [string] $ResultPath,
     [System.Collections.Generic.List[object]] $CheckReport
 )
@@ -372,7 +373,8 @@ function Test-PortableSibling([string] $Arm, $State) {
     Write-Host "PASS portable Notepad++ $upperBackend/${Arm}: same-named archived document remained on lower and opened unchanged"
 }
 
-function New-PortableMount([string] $Arm, [string] $Tag, [string] $UpperPath = '') {
+function New-PortableMount([string] $Arm, [string] $Tag, [string] $UpperPath = '',
+                           [string] $ProfileExe, [string[]] $ProfileArgs) {
     $name = "$Tag-lower"
     $lower = Join-Path $WorkDir $name
     $d = $o = $null
@@ -389,7 +391,12 @@ function New-PortableMount([string] $Arm, [string] $Tag, [string] $UpperPath = '
             $mount = Join-Path $WorkDir $name
             $options = @('-l', $lower, '-u', $upper, '-m', $name)
             if ($Arm -eq 'batch') { $options += '--batch-lower-parents' }
-            $o = Start-Filesystem $OverlayPath $options
+            $exe = $OverlayPath
+            if ($ProfileExe) {
+                $exe = $ProfileExe
+                $options += $ProfileArgs
+            }
+            $o = Start-Filesystem $exe $options
             Wait-PortableMount $mount $o
         }
         @{ Mount = $mount; Lower = $lower; Upper = $upper; Overlay = $o; Dwarfs = $d; MountMs = $watch.Elapsed.TotalMilliseconds }
@@ -415,6 +422,12 @@ if ($ResultPath) {
         Invoke-PortableCheck 'All' 'Optional save benchmark' {
             & (Join-Path $PSScriptRoot '../benchmark/portable-save.ps1') `
                 -Path ([IO.Path]::ChangeExtension($ResultPath, '.profile-portable-save.csv'))
+        }
+    } catch { $failures.Add($_.Exception.GetBaseException().Message) }
+    try {
+        Invoke-PortableCheck 'All' 'Optional save callback trace' {
+            & (Join-Path $PSScriptRoot '../benchmark/portable-save-trace.ps1') -Sdk $Sdk `
+                -ResultPath ([IO.Path]::ChangeExtension($ResultPath, '.profile-portable-save-trace.csv'))
         }
     } catch { $failures.Add($_.Exception.GetBaseException().Message) }
 }

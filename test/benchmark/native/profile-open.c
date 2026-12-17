@@ -46,6 +46,15 @@
   X(Close, "Handle.close") \
   X(CallbackOpen, "Callback.open_inclusive") \
   X(CallbackSecurity, "Callback.security_by_name_inclusive") \
+  X(CallbackCreate, "Callback.create_inclusive") \
+  X(CallbackOverwrite, "Callback.overwrite_inclusive") \
+  X(CallbackWrite, "Callback.write_inclusive") \
+  X(CallbackFlush, "Callback.flush_inclusive") \
+  X(CallbackCleanup, "Callback.cleanup_inclusive") \
+  X(CallbackClose, "Callback.close_inclusive") \
+  X(CallbackVolume, "Callback.volume_inclusive") \
+  X(CallbackSetSize, "Callback.set_size_inclusive") \
+  X(CallbackSetBasic, "Callback.set_basic_inclusive") \
   X(CallbackRead, "Callback.read_inclusive") \
   X(CallbackDirectory, "Callback.directory_inclusive") \
   X(OpenAllocate, "Open.malloc") \
@@ -353,6 +362,74 @@ static NTSTATUS ProfileRead(FSP_FILE_SYSTEM *Fs, PVOID Context, PVOID Buffer,
   return R;
 }
 
+/* Inclusive callback timings; underlying API buckets are subdivisions,
+   not additional elapsed time. The production build does not wrap these. */
+static FSP_FILE_SYSTEM_INTERFACE SaveCallbacks;
+
+#define PROFILE_SAVE_STATUS(Name, Bucket, Arguments, Parameters) \
+  static NTSTATUS Profile##Name Arguments { \
+    LONGLONG Start = Begin(); \
+    NTSTATUS R = SaveCallbacks.Name Parameters; \
+    Record(Bucket, Start); \
+    return R; \
+  }
+
+PROFILE_SAVE_STATUS(Create, CallbackCreate,
+    (FSP_FILE_SYSTEM *Fs, PCWSTR Name, UINT32 Options, UINT32 Access, UINT32 Attr,
+     PSECURITY_DESCRIPTOR Sd, UINT64 Allocation, PVOID *Context, FSP_FSCTL_FILE_INFO *Info),
+    (Fs, Name, Options, Access, Attr, Sd, Allocation, Context, Info))
+
+PROFILE_SAVE_STATUS(CreateEx, CallbackCreate,
+    (FSP_FILE_SYSTEM *Fs, PWSTR Name, UINT32 Options, UINT32 Access, UINT32 Attr,
+     PSECURITY_DESCRIPTOR Sd, UINT64 Allocation, PVOID Extra, ULONG Length,
+     BOOLEAN IsReparse, PVOID *Context, FSP_FSCTL_FILE_INFO *Info),
+    (Fs, Name, Options, Access, Attr, Sd, Allocation, Extra, Length, IsReparse, Context, Info))
+
+PROFILE_SAVE_STATUS(Overwrite, CallbackOverwrite,
+    (FSP_FILE_SYSTEM *Fs, PVOID Context, UINT32 Attr, BOOLEAN Replace,
+     UINT64 Allocation, FSP_FSCTL_FILE_INFO *Info),
+    (Fs, Context, Attr, Replace, Allocation, Info))
+
+PROFILE_SAVE_STATUS(OverwriteEx, CallbackOverwrite,
+    (FSP_FILE_SYSTEM *Fs, PVOID Context, UINT32 Attr, BOOLEAN Replace, UINT64 Allocation,
+     PFILE_FULL_EA_INFORMATION Ea, ULONG Length, FSP_FSCTL_FILE_INFO *Info),
+    (Fs, Context, Attr, Replace, Allocation, Ea, Length, Info))
+
+PROFILE_SAVE_STATUS(Write, CallbackWrite,
+    (FSP_FILE_SYSTEM *Fs, PVOID Context, PVOID Buffer, UINT64 Offset, ULONG Length,
+     BOOLEAN WriteToEnd, BOOLEAN Constrained, PULONG Bytes, FSP_FSCTL_FILE_INFO *Info),
+    (Fs, Context, Buffer, Offset, Length, WriteToEnd, Constrained, Bytes, Info))
+
+PROFILE_SAVE_STATUS(Flush, CallbackFlush,
+    (FSP_FILE_SYSTEM *Fs, PVOID Context, FSP_FSCTL_FILE_INFO *Info),
+    (Fs, Context, Info))
+
+PROFILE_SAVE_STATUS(GetVolumeInfo, CallbackVolume,
+    (FSP_FILE_SYSTEM *Fs, FSP_FSCTL_VOLUME_INFO *Info), (Fs, Info))
+
+PROFILE_SAVE_STATUS(SetFileSize, CallbackSetSize,
+    (FSP_FILE_SYSTEM *Fs, PVOID Context, UINT64 Size, BOOLEAN Allocate, FSP_FSCTL_FILE_INFO *Info),
+    (Fs, Context, Size, Allocate, Info))
+
+PROFILE_SAVE_STATUS(SetBasicInfo, CallbackSetBasic,
+    (FSP_FILE_SYSTEM *Fs, PVOID Context, UINT32 Attr, UINT64 Created, UINT64 Accessed,
+     UINT64 Written, UINT64 Changed, FSP_FSCTL_FILE_INFO *Info),
+    (Fs, Context, Attr, Created, Accessed, Written, Changed, Info))
+
+#undef PROFILE_SAVE_STATUS
+
+static VOID ProfileCleanup(FSP_FILE_SYSTEM *Fs, PVOID Context, PCWSTR Name, ULONG Flags) {
+  LONGLONG Start = Begin();
+  SaveCallbacks.Cleanup(Fs, Context, Name, Flags);
+  Record(CallbackCleanup, Start);
+}
+
+static VOID ProfileCloseContext(FSP_FILE_SYSTEM *Fs, PVOID Context) {
+  LONGLONG Start = Begin();
+  SaveCallbacks.Close(Fs, Context);
+  Record(CallbackClose, Start);
+}
+
 static void *ProfileMalloc(size_t Size) {
   LONGLONG Start = (InDirectory || InOpen) ? Begin() : 0;
   void *Result = malloc(Size);
@@ -393,11 +470,22 @@ static NTSTATUS NTAPI ProfileNativeParent(POBJECT_ATTRIBUTES Object, OVL_BASIC_A
 static NTSTATUS ProfileFsCreate(PWSTR Device, const FSP_FSCTL_VOLUME_PARAMS *Params,
                                 const FSP_FILE_SYSTEM_INTERFACE *Original, FSP_FILE_SYSTEM **Fs) {
   static FSP_FILE_SYSTEM_INTERFACE Wrapped;
-  Wrapped = *Original;
+  SaveCallbacks = Wrapped = *Original;
   Wrapped.Open = ProfileOpen;
   Wrapped.GetSecurityByName = ProfileSecurityByName;
   Wrapped.Read = ProfileRead;
   Wrapped.ReadDirectory = ProfileDirectory;
+  if (Original->Create) Wrapped.Create = ProfileCreate;
+  if (Original->CreateEx) Wrapped.CreateEx = ProfileCreateEx;
+  if (Original->Overwrite) Wrapped.Overwrite = ProfileOverwrite;
+  if (Original->OverwriteEx) Wrapped.OverwriteEx = ProfileOverwriteEx;
+  if (Original->Write) Wrapped.Write = ProfileWrite;
+  if (Original->Flush) Wrapped.Flush = ProfileFlush;
+  if (Original->Cleanup) Wrapped.Cleanup = ProfileCleanup;
+  if (Original->Close) Wrapped.Close = ProfileCloseContext;
+  if (Original->GetVolumeInfo) Wrapped.GetVolumeInfo = ProfileGetVolumeInfo;
+  if (Original->SetFileSize) Wrapped.SetFileSize = ProfileSetFileSize;
+  if (Original->SetBasicInfo) Wrapped.SetBasicInfo = ProfileSetBasicInfo;
 #ifdef OVL_PROFILE_NATIVE_PARENT
   if (g_QueryNamedAttributes && g_QueryNamedAttributes != ProfileNativeParent) {
     UnprofiledAttrQuery = g_QueryNamedAttributes;

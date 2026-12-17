@@ -932,6 +932,7 @@ public static class MatrixWinFsp {
         WorkDir = (Join-Path $root 'portable-app')
     }
     if ($Benchmark) {
+        $portable.Sdk = $sdk
         $portable.ResultPath = Join-Path $env:GITHUB_WORKSPACE 'windows-mount-bench.profile-portable-app.csv'
     }
     if ($CiSummary) { $portable.CheckReport = $CiSummary.Portable }

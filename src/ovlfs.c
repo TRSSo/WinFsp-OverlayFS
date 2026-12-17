@@ -98,6 +98,7 @@ static VOID Usage(void) {
                   "选项:\n"
                   "  -m <挂载点>   盘符或目录 (默认为自动选择)\n"
                   "  -i <毫秒>     内核元数据缓存超时 (默认值 1000)\n"
+                  "  --batch-lower-parents   批量检查深路径的底层父目录 (默认关闭)\n"
                   "  --posix       启用受支持的 POSIX 删除/替换 (默认关闭)\n"
                   "  -t <线程数>   分发线程数 (默认值 0)\n"
                   "  -d <级别>     调试日志级别\n"
@@ -138,10 +139,13 @@ int wmain(int argc, wchar_t **argv) {
 
   PWSTR UpperArg = 0, LowerArg = 0, MountPoint = 0, DebugLogFile = 0;
   ULONG InfoTimeout = 1000, Threads = 0, DebugLog = 0;
-  BOOLEAN EnablePosix = FALSE;
+  BOOLEAN EnablePosix = FALSE, EnableParentBatch = FALSE;
 
   for (int i = 1; i < argc; i++) {
-    if (wcscmp(argv[i], L"--posix") == 0) {
+    if (wcscmp(argv[i], L"--batch-lower-parents") == 0) {
+      EnableParentBatch = TRUE;
+      continue;
+    } else if (wcscmp(argv[i], L"--posix") == 0) {
       EnablePosix = TRUE;
       continue;
     } else if (wcscmp(argv[i], L"-h") == 0) {
@@ -233,6 +237,8 @@ int wmain(int argc, wchar_t **argv) {
     fprintf(stderr, "Unable to load native file operations\n");
     return 1;
   }
+
+  g_BatchLowerParents = EnableParentBatch && g_QueryNamedAttributes != NULL;
 
   if (EnablePosix) {
     DWORD Flags = 0;

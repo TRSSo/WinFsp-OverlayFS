@@ -382,6 +382,8 @@ static NTSTATUS OvlResolveReparsePoints(FSP_FILE_SYSTEM *Fs, PWSTR Name,
                                            Name, Index, ResolveLast, IoStatus, Buffer, Size);
 }
 
+#include "parent-lookup.inc"
+
 /* WinFsp checks the final component from its own attributes. Check any
    interior components before letting a backing open follow them. */
 static NTSTATUS CheckLinkParents(PCWSTR Name, PUINT32 Index, PSIZE_T Checked) {
@@ -394,6 +396,17 @@ static NTSTATUS CheckLinkParents(PCWSTR Name, PUINT32 Index, PSIZE_T Checked) {
     return STATUS_NO_MEMORY;
   NTSTATUS R = STATUS_SUCCESS;
   PWSTR Part = Copy + (*Copy == L'\\');
+  if (g_BatchLowerParents) {
+    BOOL FirstUpperDirectory;
+    if (TryLowerParentPrefix(Copy, First - Name, Checked, &FirstUpperDirectory)) {
+      free(Copy);
+      return STATUS_SUCCESS;
+    }
+    if (FirstUpperDirectory) {
+      Part = Copy + (First - Name) + 1;
+      First = wcschr(First + 1, L'\\');
+    }
+  }
   for (PWSTR End = Copy + (First - Name); End && End[1];
        Part = End + 1, End = wcschr(Part, L'\\')) {
     *End = 0;

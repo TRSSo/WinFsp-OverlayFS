@@ -65,6 +65,7 @@ ovlfs -u C:\upper -l C:\lower -m O:
 
 Windows 上的 DwarFS 默认区分大小写。作为 OverlayFS 的下层时，使用 [DwarFS 的挂载选项](https://github.com/mhx/dwarfs/blob/main/doc/dwarfs.md#options) `-o case_insensitive`，这样仅改目录大小写后仍可访问下层子文件。镜像内同一目录不能存在仅大小写不同的重名条目。
 
+
 先准备可写的 `C:\upper`，并确保 DwarFS 挂载点 `C:\dwarfs-lower` 尚不存在。在一个窗口挂载镜像：
 
 ```cmd
@@ -76,6 +77,8 @@ dwarfs.exe app.dwarfs C:\dwarfs-lower -o case_insensitive
 ```cmd
 ovlfs.exe -u C:\upper -l C:\dwarfs-lower -m O:
 ```
+
+需要优化 DwarFS 的深目录读取时，可在 `ovlfs.exe` 命令末尾手动添加 `--batch-lower-parents`。默认关闭，不探测底层类型；开启后只尝试批量检查至少三级的父目录，遇到不适用情况仍逐级检查。
 
 ### 命令行参数说明
 

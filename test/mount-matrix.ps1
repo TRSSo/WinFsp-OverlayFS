@@ -61,7 +61,7 @@ function Assert-NativeEa([string] $Mode, [string] $Path) {
 }
 
 function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
-                          [switch] $FreshOnly, [switch] $DeniedOnly, [switch] $NtfsFixtures) {
+                          [switch] $FreshOnly, [switch] $DeniedOnly, [switch] $NtfsFixtures, [switch] $BatchLowerParents) {
     $phases = if ($DeniedOnly) { @('denied') } elseif ($FreshOnly) { @('fresh') } else { @('write', 'remount') }
     $errors = [Collections.Generic.List[string]]::new()
     $aclEdits = @{}
@@ -83,7 +83,9 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
         }
         $visible = [IO.Path]::Combine($mount, 'config.txt')
         $cacheTimeoutMs = 1000
-        $overlay = Start-Filesystem $overlayExe @('-l', $Lower, '-u', $Upper, '-m', $mountPoint, '-i', [string]$cacheTimeoutMs)
+        $mountArgs = @('-l', $Lower, '-u', $Upper, '-m', $mountPoint, '-i', [string]$cacheTimeoutMs)
+        if ($BatchLowerParents) { $mountArgs += '--batch-lower-parents' }
+        $overlay = Start-Filesystem $overlayExe $mountArgs
         try {
             Wait-Path $visible $overlay
             if ($Posix -and $phase -eq 'remount') {
@@ -739,6 +741,8 @@ try {
     $dwarfsUpper = Join-Path $root 'dwarfs-ntfs-upper'
     $null = [IO.Directory]::CreateDirectory($ntfsUpper)
     $null = [IO.Directory]::CreateDirectory($dwarfsUpper)
+    $probeParents = [IO.Directory]::CreateDirectory((Join-Path $seed 'batch-parent\a\b')).FullName
+    [IO.File]::WriteAllText((Join-Path $probeParents 'entry.txt'), 'batch parent fixture')
     $ntfsLower = Join-Path $root 'ntfs-lower'
     Copy-Item -LiteralPath $seed -Destination $ntfsLower -Recurse
     New-RelativeLinkFixture $ntfsLower
@@ -812,7 +816,7 @@ try {
     $dwarfs = Start-Filesystem $dwarfsExe[0].FullName @($restrictiveImage, 'restrictive-lower', '-o', 'case_insensitive')
     try {
         Wait-Path (Join-Path $restrictiveMount 'config.txt') $dwarfs
-        Invoke-LayerCase $restrictiveMount $restrictiveUpper 'dwarfs-restrictive-ntfs' -DeniedOnly
+        Invoke-LayerCase $restrictiveMount $restrictiveUpper 'dwarfs-restrictive-ntfs' -DeniedOnly -BatchLowerParents
     } finally {
         Stop-Filesystem $dwarfs
     }
@@ -872,15 +876,18 @@ public static class MatrixWinFsp {
     $dwarfs = Start-Filesystem $dwarfsExe[0].FullName @($image, 'dwarfs-lower', '-o', 'case_insensitive')
     try {
         Wait-Path $dwarfsReady $dwarfs
+        & $copyProbe --parent-batch $dwarfsMount $dwarfsUpper '\batch-parent\a\b\entry.txt'
+        if ($LASTEXITCODE -ne 0) { throw "DwarFS native parent batching query failed: $LASTEXITCODE" }
+        Write-Host 'PASS DwarFS native ancestor-chain query on the production implementation'
         Assert-Pristine $dwarfsMount
-        try { Invoke-LayerCase $dwarfsMount $dwarfsUpper 'dwarfs-ntfs' }
+        try { Invoke-LayerCase $dwarfsMount $dwarfsUpper 'dwarfs-ntfs' -BatchLowerParents }
         catch { $failures.Add("DwarFS / NTFS: $($_.Exception.GetBaseException().Message)") }
 
         foreach ($session in @('live', 'restarted')) {
             try {
                 Invoke-Memfs 'memfs-upper' -Body {
                     param($Upper)
-                    Invoke-LayerCase $dwarfsMount $Upper "dwarfs-memfs-$session" -FreshOnly:($session -eq 'restarted')
+                    Invoke-LayerCase $dwarfsMount $Upper "dwarfs-memfs-$session" -BatchLowerParents -FreshOnly:($session -eq 'restarted')
                     if ($session -eq 'live') {
                         & $copyProbe $ntfsLower $Upper 'copy-stream-success'
                         if ($LASTEXITCODE -ne 0) { throw "Could not preserve NTFS streams on MemFS upper: $LASTEXITCODE" }

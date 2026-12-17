@@ -225,6 +225,8 @@ try {
     Write-Host 'PASS benchmark DwarFS lower case-insensitive lookup'
     & (Join-Path $PSScriptRoot 'path-attributes.ps1') -WorkDir $WorkDir -Ntfs $fixture `
         -Dwarfs $mounts.direct -ResultPath ([IO.Path]::ChangeExtension($ResultPath, '.profile-attributes.csv'))
+    & (Join-Path $PSScriptRoot 'backing-open.ps1') -WorkDir $WorkDir -Ntfs $fixture `
+        -Dwarfs $mounts.direct -ResultPath ([IO.Path]::ChangeExtension($ResultPath, '.profile-backing-open.csv'))
     & (Join-Path $PSScriptRoot 'handle-metadata.ps1') -Sdk $Sdk -WorkDir $WorkDir -Ntfs $fixture `
         -Dwarfs $mounts.direct -ResultPath ([IO.Path]::ChangeExtension($ResultPath, '.profile-handle-metadata.csv'))
     foreach ($name in @('baseline', 'current')) {

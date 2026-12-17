@@ -42,11 +42,7 @@ function Invoke-Memfs([string] $Name, [scriptblock] $Body, [uint32] $MaxFileByte
     # Match WinAppImg's --write-memory launcher settings.
     $server = Start-Filesystem (Join-Path $bin 'memfs-x64.exe') @('-i', '-n', '65536', '-s', "$MaxFileBytes", '-m', $Name)
     try {
-        $deadline = (Get-Date).AddSeconds(15)
-        while (![IO.Directory]::Exists($upper)) {
-            if ($server.HasExited -or (Get-Date) -ge $deadline) { throw "MemFS mount failed: $Name" }
-            Start-Sleep -Milliseconds 150
-        }
+        Wait-Path $upper $server -Directory
         [IO.File]::WriteAllText($ready, 'ready')
         & $Body $upper
     } finally {
@@ -415,9 +411,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 Test-LegacyLowerFileRename $mount $Upper $Lower $copyProbe $Label $phase
                 Test-PosixWhiteout $mount $Upper $Lower $copyProbe $Label $phase
                 Test-PosixBoundary $mount $Upper $copyProbe $Label $phase
-                Test-MountedDirectoryCache $mount $Upper $copyProbe $Label $phase $cacheTimeoutMs
-                Test-WarmDirectoryEa $mount $Upper $copyProbe $Label $phase $cacheTimeoutMs
-                Test-MountedStreamCache $mount $Upper $copyProbe $Label $phase $cacheTimeoutMs
+                Test-MountedCacheExpiry $mount $Upper $copyProbe $Label $phase $cacheTimeoutMs
                 Test-MountedStreamIdentity $mount $Upper $copyProbe $Label $phase
                 Test-MountedDirectoryStreams $mount $Lower $Upper $copyProbe $Label $phase
                 if ($Label -eq 'ntfs-ntfs') {

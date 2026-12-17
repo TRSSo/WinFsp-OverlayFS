@@ -76,16 +76,6 @@ function Test-MountedStreams([string] $Mount, [string] $Lower, [string] $Upper,
     Write-Host "PASS mounted file ADS / $Label / $Phase"
 }
 
-function Test-MountedStreamCache([string] $Mount, [string] $Upper, [string] $Probe,
-                                 [string] $Label, [string] $Phase, [int] $TimeoutMs) {
-    foreach ($kind in @('file', 'directory')) {
-        $leaf = "ads-cache-$Phase-$kind"
-        & $Probe '--stream-cache' $kind (Join-Path $Mount $leaf) (Join-Path $Upper $leaf) $TimeoutMs
-        if ($LASTEXITCODE -ne 0) { throw "Mounted ADS cache $kind regression: $LASTEXITCODE" }
-        Write-Host "PASS ADS listing continues across expiry and refreshes / $Label / $Phase / $kind"
-    }
-}
-
 function Assert-BackingStreams([string] $Root) {
     $path = Join-Path $Root 'stream-copy-probe.bin'
     $mark = Get-Content -LiteralPath $path -Stream Zone.Identifier -Raw

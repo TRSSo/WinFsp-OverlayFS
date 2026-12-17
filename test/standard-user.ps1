@@ -18,6 +18,9 @@ function Test-PackagedAppAsStandardUser($Root, $Seed, $Image, $OverlayExe, $Dwar
         & icacls.exe $work /grant "*$($account.SID.Value):(OI)(CI)M" | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'Could not grant access to the temporary standard-user workspace' }
 
+        # Create this file as the runner, not as the standard-user worker.
+        $foreign = [IO.Directory]::CreateDirectory((Join-Path $work 'foreign-owner-lower')).FullName
+        [IO.File]::WriteAllText((Join-Path $foreign 'foreign-owner.txt'), 'foreign owner')
         Copy-Item -LiteralPath $Seed -Destination (Join-Path $work 'factory-seed') -Recurse
         Copy-Item -LiteralPath $Image -Destination (Join-Path $work 'application.dwarfs')
         Copy-Item -LiteralPath $OverlayExe -Destination (Join-Path $work 'ovlfs.exe')
@@ -83,7 +86,7 @@ function Test-PackagedAppAsStandardUser($Root, $Seed, $Image, $OverlayExe, $Dwar
             }
         }
         if ($worker.ExitCode -ne 0) { throw "The standard-user filesystem smoke test failed (exit $($worker.ExitCode))" }
-        if ($rows.Count -ne 8) { throw 'The standard-user worker did not report all eight cases' }
+        if ($rows.Count -ne 9) { throw 'The standard-user worker did not report all nine cases' }
         if ((Get-FileHash -LiteralPath $Image).Hash -ne (Get-FileHash -LiteralPath (Join-Path $work 'application.dwarfs')).Hash) {
             throw 'The standard-user test altered the DwarFS image'
         }

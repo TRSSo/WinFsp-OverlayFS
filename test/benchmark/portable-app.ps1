@@ -10,7 +10,7 @@ function Get-Median([double[]] $Values) {
 }
 
 function Get-PortableSample([string] $Arm, [string] $Phase, [int] $Round, $State) {
-    $app = Open-PortableEditor $State.Mount $profile -Name $benchmarkDocument
+    $app = Open-PortableEditor $State.Mount $profile -Name $benchmarkDocument -Length $benchmarkText.Length
     try {
         $mountMs = if ($Phase -eq 'fresh') { $State.MountMs } else { 0 }
         [pscustomobject]@{ arm = $Arm; phase = $Phase; round = $Round; mount_ms = $mountMs

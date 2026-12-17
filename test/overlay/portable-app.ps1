@@ -27,9 +27,12 @@ function Invoke-PortableCheck([string] $Mode, [string] $Phase, [scriptblock] $Ac
 . (Join-Path $PSScriptRoot '../mount-process.ps1')
 $null = [IO.Directory]::CreateDirectory($WorkDir)
 $relative = 'portable\editor\amd64'
-$document = 'overlay-startup.txt'
+$document = 'Overlay 保存 Étage.txt'
+$alternateDocument = 'OVERLAY 保存 Étage.TXT'
+$benchmarkDocument = 'overlay-startup.txt'
+$initialText = 'OverlayFS portable editor startup check'
 # An ASCII document lets SCI_GETLENGTH confirm that the editor loaded the data, not just a window.
-$fixtureLength = 39
+$fixtureLength = $initialText.Length
 $savedDocument = 'x'
 
 $root = $WorkDir
@@ -45,7 +48,9 @@ Invoke-PortableCheck 'Both' 'Prepare pinned fixture' {
     if (!(Test-Path -LiteralPath (Join-Path $portableDir 'notepad++.exe') -PathType Leaf)) { throw 'Unexpected Notepad++ portable archive layout' }
     [IO.File]::WriteAllText((Join-Path $portableDir 'doLocalConf.xml'), '')
     [IO.File]::WriteAllText((Join-Path $portableDir 'config.xml'), '<NotepadPlus><GUIConfigs><GUIConfig name="noUpdate">yes</GUIConfig><GUIConfig name="ScintillaPrimaryView" Wrap="no"/></GUIConfigs></NotepadPlus>')
-    [IO.File]::WriteAllText((Join-Path $portableDir 'overlay-startup.txt'), 'OverlayFS portable editor startup check')
+    foreach ($name in @($document, $benchmarkDocument)) {
+        [IO.File]::WriteAllText((Join-Path $portableDir $name), $initialText)
+    }
 
     [IO.File]::WriteAllText((Join-Path $fixture 'portable-ready.txt'), 'ready')
     & $MkDwarfs -i $fixture -o $image '--chmod=u+wx' "--set-owner=$FixtureOwner" "--set-group=$FixtureGroup"
@@ -96,11 +101,11 @@ function Wait-PortableMount([string] $Mount, $Process) {
     }
 }
 
-function Open-PortableEditor([string] $Mount, [string] $Settings = '', [int] $Length = $fixtureLength) {
+function Open-PortableEditor([string] $Mount, [string] $Settings = '', [int] $Length = $fixtureLength, [string] $Name = $document) {
     $folder = Join-Path $Mount $relative
     $arguments = @('-multiInst', '-nosession')
     if ($Settings) { $arguments += "-settingsDir=$Settings" }
-    $arguments += (Join-Path $folder $document)
+    $arguments += (Join-Path $folder $Name)
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $child = Start-Filesystem (Join-Path $folder 'notepad++.exe') $arguments
     try {
@@ -109,7 +114,7 @@ function Open-PortableEditor([string] $Mount, [string] $Settings = '', [int] $Le
             $child.Refresh()
             if ($child.HasExited) { throw "Notepad++ exited before opening the document: $($child.ExitCode)" }
             $main = $child.MainWindowHandle
-            if ($main -ne [IntPtr]::Zero -and $child.MainWindowTitle.Contains($document)) {
+            if ($main -ne [IntPtr]::Zero -and $child.MainWindowTitle.Contains($Name, [StringComparison]::OrdinalIgnoreCase)) {
                 $editor = [OvlPortableEditor]::ReadyEditor($main, $Length)
                 if ($editor -ne [IntPtr]::Zero) {
                     return @{ Process = $child; Main = $main; Editor = $editor; ReadyMs = $watch.Elapsed.TotalMilliseconds }
@@ -117,7 +122,7 @@ function Open-PortableEditor([string] $Mount, [string] $Settings = '', [int] $Le
             }
             Start-Sleep -Milliseconds 5
         } while ([DateTime]::UtcNow -lt $deadline)
-        throw "Notepad++ did not open an interactive editor for $document on $Mount (window: $($child.MainWindowTitle))"
+        throw "Notepad++ did not open an interactive editor for $Name on $Mount (window: $($child.MainWindowTitle))"
     } catch {
         Stop-Filesystem $child
         throw
@@ -171,7 +176,7 @@ function Save-PortableDocument([string] $Arm, $State) {
     if (Test-Path -LiteralPath $upper) { throw "$Arm already has an upper copy of the document" }
     $before = [IO.File]::ReadAllText($lower)
     $lowerHash = (Get-FileHash -LiteralPath $lower).Hash
-    $app = Open-PortableEditor $State.Mount
+    $app = Open-PortableEditor $State.Mount -Name $alternateDocument
     $saved = $false
     try {
         Invoke-PortableCheck $Arm 'First document save copies up' {
@@ -212,6 +217,17 @@ function Test-PortableEditorState([string] $Arm, $State, [switch] $Saved) {
     }
     if ([IO.File]::ReadAllText((Join-Path $State.Mount $path)) -cne $expected) {
         throw "$Arm reopened unexpected document contents (saved state expected: $Saved)"
+    }
+    if ($Saved) {
+        foreach ($dir in @((Join-Path $State.Upper $relative), (Join-Path $State.Mount $relative))) {
+            $entries = @(Get-ChildItem -LiteralPath $dir -File -Force | Where-Object {
+                $_.Name.Equals($document, [StringComparison]::OrdinalIgnoreCase)
+            })
+            if ($entries.Count -ne 1) { throw "$Arm expected one spelling of $document under $dir, found $($entries.Count)" }
+        }
+        if ([IO.File]::ReadAllText((Join-Path (Join-Path $State.Mount $relative) $alternateDocument)) -cne $expected) {
+            throw "$Arm did not resolve the case alias to the saved document"
+        }
     }
     $app = Open-PortableEditor $State.Mount -Length $expected.Length
     try {
@@ -279,7 +295,7 @@ function Test-PortableUpper([string] $Arm, [string] $Tag, [string] $UpperPath = 
     }
     $state = Invoke-PortableCheck $arm 'Remount with saved upper' { New-PortableMount $arm "reopen-$Tag" $persistentUpper }
     try {
-        Invoke-PortableCheck $arm 'Reopen document and settings' { Test-PortableEditorState $arm $state -Saved }
+        Invoke-PortableCheck $arm 'Reopen Unicode document, case alias and settings' { Test-PortableEditorState $arm $state -Saved }
     } finally {
         Invoke-PortableCheck $arm 'Final unmount' { Remove-PortableMount $state }
     }

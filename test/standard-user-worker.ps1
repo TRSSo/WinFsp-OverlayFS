@@ -87,6 +87,66 @@ function Test-UserOverlay($Lower, $Mode, $Label) {
     if (Test-Path -LiteralPath (Join-Path $upper $leaf)) { throw 'App launch copied up the executable' }
 }
 
+function Test-ForeignOwnerRename {
+    $lower = Join-Path $root 'foreign-owner-lower'
+    $upper = [IO.Directory]::CreateDirectory((Join-Path $root 'foreign-owner-upper')).FullName
+    $source = 'foreign-owner.txt'
+    $target = 'foreign-renamed.txt'
+    $original = Join-Path $lower $source
+    $security = Get-Acl -LiteralPath $original
+    $owner = $security.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        if ($owner -eq $ExpectedSid -or $owner -in $identity.Groups.Value) {
+            throw "The foreign-owner fixture must be outside the worker token: $owner"
+        }
+    } finally { $identity.Dispose() }
+    $hash = (Get-FileHash -LiteralPath $original).Hash
+
+    Add-Type -Namespace OverlayStandardUser -Name RenameNative -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+public static extern bool MoveFileEx(string source, string target, uint flags);
+'@
+    $control = 'owned-control.txt'
+    [IO.File]::WriteAllText((Join-Path $lower $control), 'worker-owned')
+    $view = "$testDrive\"
+    $ready = [IO.Path]::Combine($view, $source)
+    $newPath = [IO.Path]::Combine($view, $target)
+    $process = Start-Filesystem $overlay @('-l', $lower, '-u', $upper, '-m', $testDrive)
+    try {
+        Wait-Path $ready $process
+        $moved = [OverlayStandardUser.RenameNative]::MoveFileEx($ready, $newPath, 0)
+        $errorCode = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        if ($moved -or $errorCode -ne 1307) {
+            throw "Expected ERROR_INVALID_OWNER (1307), got $errorCode, moved=$moved"
+        }
+        if ((Get-FileHash -LiteralPath $ready).Hash -ne $hash -or (Test-Path -LiteralPath $newPath)) {
+            throw 'The failed rename changed the merged namespace'
+        }
+        $whiteout = "$([char]0xF03A)whiteout$([char]0xF02E)"
+        $stage = Join-Path $upper "$([char]0xF03A)copy-up$([char]0xF02E)"
+        foreach ($path in @($source, $target, (Join-Path $whiteout $source), (Join-Path $whiteout $target))) {
+            if (Test-Path -LiteralPath (Join-Path $upper $path)) {
+                throw "The failed rename left upper data or a whiteout: $path"
+            }
+        }
+        if ([IO.Directory]::Exists($stage) -and [IO.Directory]::GetFileSystemEntries($stage).Length) {
+            throw 'The failed rename left a staging entry'
+        }
+        if ((Get-FileHash -LiteralPath $original).Hash -ne $hash -or
+            (Get-Acl -LiteralPath $original).Sddl -ne $security.Sddl) {
+            throw 'The failed rename changed lower data or security'
+        }
+
+        $controlTarget = [IO.Path]::Combine($view, 'owned-renamed.txt')
+        if (![OverlayStandardUser.RenameNative]::MoveFileEx([IO.Path]::Combine($view, $control), $controlTarget, 0) -or
+            [IO.File]::ReadAllText($controlTarget) -cne 'worker-owned') {
+            throw 'Renaming a worker-owned lower file on the same mount failed'
+        }
+    } finally { Stop-Filesystem $process }
+    Wait-Path $ready $null -Unmounted
+}
+
 function Test-UserWinFspControl($Mode) {
     $point = if ($Mode -eq 'Drive') { $testDrive } else { Join-Path $root 'user-control-view' }
     $view = if ($Mode -eq 'Drive') { "$point\" } else { $point }
@@ -133,6 +193,8 @@ try {
         Invoke-UserCase $control $mode { Test-UserWinFspControl $mode }
         Invoke-UserCase 'NTFS to NTFS' $mode { Test-UserOverlay $factory $mode 'ntfs' }
     }
+
+    Invoke-UserCase 'NTFS to NTFS' 'foreign owner rename rollback' { Test-ForeignOwnerRename }
 
     $lower = "$imageDrive\"
     $lowerReady = [IO.Path]::Combine($lower, $leaf)

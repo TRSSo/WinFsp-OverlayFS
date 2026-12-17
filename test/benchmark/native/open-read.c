@@ -8,13 +8,21 @@ enum { FILE_COUNT = 2048, DEEP_COUNT = 512, COPY_COUNT = 64, STREAM_BLOCKS = 16,
 static BYTE StreamBuffer[STREAM_BLOCK_BYTES];
 static const DWORD Share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
+static PCWSTR DepthRoot(PCWSTR Mode) {
+  if (!wcscmp(Mode, L"depth2")) return L"files";
+  if (!wcscmp(Mode, L"depth3")) return L"depth3\\a";
+  if (!wcscmp(Mode, L"depth4")) return L"depth4\\a\\b";
+  return NULL;
+}
+
 static BOOL ReadSmallFiles(PCWSTR Mode, unsigned Round) {
   BOOL Startup = !wcscmp(Mode, L"startup");
   BOOL Missing = !wcscmp(Mode, L"missing");
   BOOL Deep = Missing || !wcscmp(Mode, L"deep");
   BOOL Copy = !wcscmp(Mode, L"copy-up");
   BOOL Upper = !wcscmp(Mode, L"upper-only") || !wcscmp(Mode, L"upper-shadow");
-  unsigned Count = Startup ? 32 : (Deep || Upper) ? DEEP_COUNT : Copy ? COPY_COUNT : FILE_COUNT;
+  PCWSTR Depth = DepthRoot(Mode);
+  unsigned Count = Startup ? 32 : (Deep || Upper || Depth) ? DEEP_COUNT : Copy ? COPY_COUNT : FILE_COUNT;
   for (unsigned i = 0; i < Count; ++i) {
     unsigned Index = Startup ? i * (FILE_COUNT / Count) : i;
     WCHAR Path[96];
@@ -23,6 +31,8 @@ static BOOL ReadSmallFiles(PCWSTR Mode, unsigned Round) {
                  Index / 64, Missing ? L'm' : L'f', Index);
     else if (Copy)
       swprintf_s(Path, ARRAYSIZE(Path), L"copy\\r%02u\\f%04u.txt", Round, Index);
+    else if (Depth)
+      swprintf_s(Path, ARRAYSIZE(Path), L"%ls\\d%02u\\f%04u.txt", Depth, Index / 64, Index);
     else if (Upper)
       swprintf_s(Path, ARRAYSIZE(Path), L"%ls\\d%02u\\f%04u.txt", Mode, Index / 64, Index);
     else
@@ -204,7 +214,7 @@ int wmain(int argc, WCHAR **argv) {
   BOOL DirMerged = !wcscmp(Mode, L"enum-merged");
   BOOL Startup = !wcscmp(Mode, L"startup");
   if (!(Stream || Enum || DirUpper || DirMerged || Startup || Copy || !wcscmp(Mode, L"batch") ||
-        !wcscmp(Mode, L"deep") || !wcscmp(Mode, L"missing") ||
+        DepthRoot(Mode) || !wcscmp(Mode, L"deep") || !wcscmp(Mode, L"missing") ||
         !wcscmp(Mode, L"upper-only") || !wcscmp(Mode, L"upper-shadow")))
     return 2;
   LARGE_INTEGER Frequency, Start, End;

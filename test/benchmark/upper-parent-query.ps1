@@ -21,25 +21,33 @@ function Measure-UpperParentApis([string] $Backend, [string] $Backing) {
 
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent().User
     $savedAcl = @{}
+    $access = [Security.AccessControl.AccessControlSections]::Access
     try {
         foreach ($mode in @('ReadAttributes', 'Traverse')) {
             $restricted = Join-Path $fixtureRoot $(if ($mode -eq 'ReadAttributes') { 'restricted' } else { 'restricted-traverse' })
             $null = [IO.Directory]::CreateDirectory((Join-Path $restricted 'child'))
-            $savedAcl[$restricted] = Get-Acl -LiteralPath $restricted
             $deniedAcl = Get-Acl -LiteralPath $restricted
+            $savedAcl[$restricted] = $deniedAcl.GetSecurityDescriptorSddlForm($access)
             $deny = [Security.AccessControl.FileSystemAccessRule]::new(
                 $identity, [Security.AccessControl.FileSystemRights]$mode,
                 [Security.AccessControl.InheritanceFlags]::None,
                 [Security.AccessControl.PropagationFlags]::None,
                 [Security.AccessControl.AccessControlType]::Deny)
             $deniedAcl.AddAccessRule($deny)
-            Set-Acl -LiteralPath $restricted -AclObject $deniedAcl
+            & $Probe '--set-dacl' $restricted ($deniedAcl.GetSecurityDescriptorSddlForm($access))
+            if ($LASTEXITCODE -ne 0) { throw "Could not set the $mode DACL on $Backend" }
+            $rules = (Get-Acl -LiteralPath $restricted).GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier])
+            if (!($rules | Where-Object {
+                $_.IdentityReference -eq $identity -and $_.AccessControlType -eq 'Deny' -and
+                ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]$mode)
+            })) { throw "The $mode deny ACE was not applied on $Backend" }
         }
         $output = & $exe $fixtureRoot
         if ($LASTEXITCODE -ne 0) { throw "Upper-parent probe failed on $Backend ($LASTEXITCODE)" }
     } finally {
         foreach ($restricted in $savedAcl.Keys) {
-            Set-Acl -LiteralPath $restricted -AclObject $savedAcl[$restricted]
+            & $Probe '--set-dacl' $restricted ($savedAcl[$restricted])
+            if ($LASTEXITCODE -ne 0) { throw "Could not restore the fixture DACL on $Backend" }
         }
     }
     foreach ($row in ($output | ConvertFrom-Csv)) {

@@ -3,7 +3,6 @@
 #include <windows.h>
 #include <winternl.h>
 #include <stdio.h>
-#include <string.h>
 #include <wchar.h>
 
 typedef struct {
@@ -116,30 +115,28 @@ int wmain(int argc, WCHAR **argv) {
   if (Held == INVALID_HANDLE_VALUE)
     return 4;
 
-  const struct { const char *Name; PCWSTR Path; BOOL Ordinary; } Cases[] = {
+  puts("kind,scenario,method,round,accepted,status,attributes,mean_us");
+  const struct { const char *Name; PCWSTR Path; int Ordinary; } Cases[] = {
     {"ordinary-1", L"a", TRUE}, {"ordinary-3", L"a\\b\\c", TRUE},
     {"ordinary-5", L"a\\b\\c\\d\\e", TRUE},
     {"missing", L"a\\missing\\child", FALSE}, {"file-in-path", L"a\\file\\child", FALSE},
     {"junction-final", L"junction", FALSE}, {"junction-middle", L"junction\\child", FALSE},
     {"symlink-final", L"link", FALSE}, {"symlink-middle", L"link\\child", FALSE},
     {"dangling", L"dangling\\child", FALSE},
-    {"acl-denied-final", L"restricted", FALSE},
-    {"acl-denied-ancestor", L"restricted\\child", FALSE}
+    {"acl-readattrs-final", L"restricted", -1},
+    {"acl-readattrs-ancestor", L"restricted\\child", -1},
+    {"acl-traverse-final", L"restricted-traverse", -1},
+    {"acl-traverse-ancestor", L"restricted-traverse\\child", -1}
   };
   CHAIN Chain[ARRAYSIZE(Cases)];
   BOOL Safe[MethodCount] = {TRUE, TRUE, TRUE, TRUE, TRUE};
-  puts("kind,scenario,method,round,accepted,status,attributes,mean_us");
   for (unsigned I = 0; I < ARRAYSIZE(Cases); ++I) {
     if (!BuildChain(argv[1], Cases[I].Path, &Chain[I]))
       return 5;
     RESULT Expected = QueryChain(&Chain[I], Walk, Held);
-    if (Expected.Accept != Cases[I].Ordinary) {
+    if (Cases[I].Ordinary >= 0 && Expected.Accept != Cases[I].Ordinary) {
       fprintf(stderr, "Unexpected reference result for %s: accepted=%d code=0x%08lX\n",
               Cases[I].Name, Expected.Accept, Expected.Code);
-      return 6;
-    }
-    if (!strncmp(Cases[I].Name, "acl-", 4) && Expected.Code != ERROR_ACCESS_DENIED) {
-      fprintf(stderr, "The test ACL did not deny %s: 0x%08lX\n", Cases[I].Name, Expected.Code);
       return 6;
     }
     /* Make a positive control which would succeed if the API followed links. */
@@ -156,6 +153,49 @@ int wmain(int argc, WCHAR **argv) {
              Cases[I].Name, Methods[M], R.Accept, R.Code, R.Attr);
     }
   }
+  /* A normal attribute-by-name API is not the same as an explicit handle
+     access check. Verify the deny ACE separately rather than assuming the
+     current walker must fail. */
+  HANDLE Restricted = CreateFileW(Chain[10].Partial[0], FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  DWORD VerifyError = Restricted == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+  if (Restricted != INVALID_HANDLE_VALUE)
+    CloseHandle(Restricted);
+  printf("guard,acl-explicit-readattrs,handle,0,%d,0x%08lX,0,0\n",
+         VerifyError == ERROR_SUCCESS, VerifyError);
+  if (VerifyError != ERROR_ACCESS_DENIED) {
+    fprintf(stderr, "The explicit deny fixture was not effective: 0x%08lX\n", VerifyError);
+    return 9;
+  }
+
+  HANDLE Token;
+  TOKEN_PRIVILEGES Disabled = {0}, Previous = {0};
+  DWORD Length = sizeof Previous;
+  Disabled.PrivilegeCount = 1;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &Token))
+    return 10;
+  if (!LookupPrivilegeValueW(NULL, L"SeChangeNotifyPrivilege", &Disabled.Privileges[0].Luid) ||
+      !AdjustTokenPrivileges(Token, FALSE, &Disabled, sizeof Previous, &Previous, &Length)) {
+    CloseHandle(Token);
+    return 10;
+  }
+  for (unsigned I = 10; I < ARRAYSIZE(Cases); ++I) {
+    RESULT Expected = QueryChain(&Chain[I], Walk, Held);
+    for (METHOD M = Walk; M < MethodCount; ++M) {
+      RESULT R = QueryChain(&Chain[I], M, Held);
+      if (R.Accept != Expected.Accept)
+        Safe[M] = FALSE;
+      printf("guard,no-traverse-%s,%s,0,%d,0x%08lX,0x%08lX,0\n",
+             Cases[I].Name, Methods[M], R.Accept, R.Code, R.Attr);
+    }
+  }
+  if (!AdjustTokenPrivileges(Token, FALSE, &Previous, 0, NULL, NULL)) {
+    CloseHandle(Token);
+    return 10;
+  }
+  CloseHandle(Token);
+
   for (unsigned I = 0; I < 3; ++I) {
     for (unsigned Round = 0; Round <= Samples; ++Round) {
       for (unsigned Slot = 0; Slot < MethodCount; ++Slot) {

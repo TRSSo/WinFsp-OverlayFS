@@ -14,6 +14,27 @@ function Write-WindowsTestSummary([string] $Path, [hashtable] $Report, [string] 
     }
     $lines.Add('')
 
+    $lines.Add(('- Run time before summary: {0:F1}s. WinFsp {1}; DwarFS {2}.' -f $Report.ElapsedSeconds, $env:WINFSP_VER, $env:DWARFS_VER))
+    if ($Report.Matrix.Count -or $Report.WinFsp.Count -or $Report.Portable.Count) {
+        $lines.Add('| Coverage | Result |')
+        $lines.Add('| --- | --- |')
+        if ($Report.Matrix.Count) {
+            $count = @($Report.Matrix | Where-Object Status -eq 'Passed').Count
+            $lines.Add("| Filesystem matrix and standard-user cases | $count/$($Report.Matrix.Count) phases passed |")
+        }
+        if ($Report.WinFsp.Count) {
+            $known = @($Report.WinFsp | ForEach-Object { $_.Warnings }).Count
+            $cases = ($Report.WinFsp | Measure-Object Cases -Sum).Sum
+            $ok = ($Report.WinFsp | Measure-Object Passed -Sum).Sum
+            $lines.Add("| WinFsp external mount suites | $ok/$cases passed; $known matched known warnings |")
+        }
+        if ($Report.Portable.Count) {
+            $count = @($Report.Portable | Where-Object Status -eq 'Passed').Count
+            $lines.Add("| Portable Notepad++ | $count/$($Report.Portable.Count) recorded stages passed |")
+        }
+        $lines.Add('')
+    }
+
     if ($Report.Matrix.Count) {
         $lines.Add('### Filesystem matrix')
         $lines.Add('')
@@ -79,6 +100,13 @@ function Write-WindowsTestSummary([string] $Path, [hashtable] $Report, [string] 
         $overview = "Windows CI summary written: $($Report.Matrix.Count) matrix phases, $($Report.WinFsp.Count) external mount suites, $passed passes and $($warnings.Count) matched warnings (excludes POSIX and native controls)"
     }
 
-    Add-Content -LiteralPath $Path -Value ($lines -join [Environment]::NewLine) -Encoding utf8NoBOM
+    try {
+        Add-WindowsBenchmarkSummary $lines (Split-Path -Parent $Path) $Report.Benchmark
+    } catch {
+        $problem = $_.Exception.GetBaseException().Message
+        $lines.Add("Could not render the benchmark tables: $(ConvertTo-SummaryCell $problem). Check the raw CSV artifact.")
+        Write-Warning "Windows benchmark summary failed: $problem"
+    }
+    Set-Content -LiteralPath $Path -Value ($lines -join [Environment]::NewLine) -Encoding utf8NoBOM
     if ($overview) { Write-Host $overview }
 }

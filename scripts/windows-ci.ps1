@@ -4,15 +4,18 @@ param()
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'windows-test-summary.ps1')
+. (Join-Path $PSScriptRoot 'windows-benchmark-summary.ps1')
 . (Join-Path $PSScriptRoot 'download.ps1')
 $report = @{
     Matrix = [Collections.Generic.List[object]]::new()
     WinFsp = [Collections.Generic.List[object]]::new()
     Inventory = $null
     Portable = [Collections.Generic.List[object]]::new()
+    Benchmark = @{ Enabled = ($env:RUN_MOUNT_BENCHMARK -eq 'true') }
 }
 $stage = 'CI download checks'
 $failure = $null
+$watch = [Diagnostics.Stopwatch]::StartNew()
 Push-Location $repo
 try {
     & (Join-Path $repo 'test/download.ps1')
@@ -46,7 +49,7 @@ try {
         CopyProbePath = $probe
         Posix = $true
         StandardUser = ($env:RUNNER_ENVIRONMENT -eq 'github-hosted')
-        Benchmark = ($env:RUN_MOUNT_BENCHMARK -eq 'true')
+        Benchmark = $report.Benchmark.Enabled
     }
     & (Join-Path $repo 'test/mount-matrix.ps1') @matrix
 } catch {
@@ -55,7 +58,11 @@ try {
 } finally {
     if ($env:GITHUB_STEP_SUMMARY) {
         try {
-            Write-WindowsTestSummary $env:GITHUB_STEP_SUMMARY $report $stage $failure
+            $report.ElapsedSeconds = $watch.Elapsed.TotalSeconds
+            $summaryFile = Join-Path $repo 'windows-ci-summary.md'
+            Write-WindowsTestSummary $summaryFile $report $stage $failure
+            Get-Content -LiteralPath $summaryFile -Raw |
+                Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8NoBOM
         } catch {
             Write-Warning "Could not write the Windows test summary: $($_.Exception.Message)"
         }

@@ -888,6 +888,7 @@ public static class MatrixWinFsp {
         }
         Write-Host 'PASS DwarFS native ancestor-chain query on lower-only and mixed paths'
         Assert-Pristine $dwarfsMount
+        Test-DeepAncestorModePair $overlayExe $root $dwarfsMount
         try { Invoke-LayerCase $dwarfsMount $dwarfsUpper 'dwarfs-ntfs' -BatchLowerParents }
         catch { $failures.Add("DwarFS / NTFS: $($_.Exception.GetBaseException().Message)") }
 

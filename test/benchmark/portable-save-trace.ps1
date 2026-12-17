@@ -13,6 +13,22 @@ Copy-Item -LiteralPath (Join-Path $fixture "$relative\config.xml") -Destination 
 $payload = $saveBenchPayloads['1 MiB']
 $traceDocument = Get-SaveBenchDocument $payload.Length 1
 $rows = [Collections.Generic.List[object]]::new()
+$named = [Collections.Generic.List[object]]::new()
+$byRole = [Collections.Generic.List[object]]::new()
+$documentPath = "\$relative\$traceDocument"
+$editorDirectory = "\$relative\"
+$caseMode = [StringComparison]::OrdinalIgnoreCase
+$roles = @('document', 'ancestors', 'volume root', 'other editor paths', 'outside editor directory')
+$namedCallbacks = @('Callback.open_inclusive', 'Callback.security_by_name_inclusive')
+
+function Get-SavePathRole([string] $Path) {
+    if ($Path.Equals($documentPath, $caseMode) -or $Path.StartsWith($documentPath + ':', $caseMode)) { return 'document' }
+    if ($Path -eq '\') { return 'volume root' }
+    if ($documentPath.StartsWith($Path.TrimEnd('\') + '\', $caseMode)) { return 'ancestors' }
+    if ($Path.StartsWith($editorDirectory, $caseMode)) { return 'other editor paths' }
+    return 'outside editor directory'
+}
+
 
 function Set-SaveTraceMark($App, [char] $Mark) {
     # Exactly one edit; do not resend a character when its acknowledgment is lost.
@@ -28,11 +44,12 @@ function Trace-Save([string] $Arm, [string] $Phase, [int] $Round, [string] $Uppe
     $cmd = "overlay-save-trace-command-$token"
     $ackName = "overlay-save-trace-ack-$token"
     $capture = Join-Path $traceRoot "$tag.csv"
+    $nameCapture = Join-Path $traceRoot "$tag-paths.csv"
     $signal = [Threading.EventWaitHandle]::new($false, 'AutoReset', $cmd)
     $ack = [Threading.EventWaitHandle]::new($false, 'AutoReset', $ackName)
     $state = $app = $null
     try {
-        $state = New-PortableMount 'default' $tag -UpperPath $Upper -ProfileExe $profile -ProfileArgs @($cmd, $ackName, $capture)
+        $state = New-PortableMount 'default' $tag -UpperPath $Upper -ProfileExe $profile -ProfileArgs @("--profile-names=$nameCapture", $cmd, $ackName, $capture)
         $file = Join-Path $relative $traceDocument
         $backing = Join-Path $state.Upper $file
         $app = Open-PortableEditor $state.Mount $settings -Name $traceDocument -Length $payload.Length
@@ -76,6 +93,49 @@ function Trace-Save([string] $Arm, [string] $Phase, [int] $Round, [string] $Uppe
                 save_ms = $elapsed
             })
         }
+        $paths = @(Import-Csv -LiteralPath $nameCapture)
+        if (!$paths.Count -or ($paths | Where-Object { [int]$_.overflow -ne 0 })) {
+            throw "$tag did not capture a complete named callback trace"
+        }
+        $sampleNames = @(foreach ($entry in $paths) {
+            [pscustomobject]@{
+                arm = $Arm
+                phase = $Phase
+                round = $Round
+                path = $entry.path
+                role = Get-SavePathRole $entry.path
+                callback = $entry.callback
+                status = $entry.status
+                calls = [long]$entry.calls
+                callback_ms = 1000.0 * [long]$entry.ticks / [long]$entry.frequency
+            }
+        })
+        foreach ($callback in $namedCallbacks) {
+            $subset = @($sampleNames | Where-Object callback -eq $callback)
+            if (($subset | Measure-Object -Property calls -Sum).Sum -ne
+                [long]($buckets | Where-Object category -eq $callback).calls) {
+                throw "$tag $callback path counts differ from the callback total"
+            }
+            foreach ($role in $roles) {
+                $group = @($subset | Where-Object role -eq $role)
+                $byRole.Add([pscustomobject]@{
+                    arm = $Arm
+                    phase = $Phase
+                    round = $Round
+                    role = $role
+                    callback = $callback
+                    calls = [long]($group | Measure-Object -Property calls -Sum).Sum
+                    callback_ms = [double]($group | Measure-Object -Property callback_ms -Sum).Sum
+                })
+            }
+        }
+        foreach ($entry in $sampleNames) {
+            $named.Add($entry)
+            if ($Round -eq 1) {
+                Write-Host ('PORTABLE-SAVE-NAME {0} {1} {2} {3} calls={4} ms={5:F3} {6}' -f
+                    $Arm, $Phase, $entry.callback, $entry.status, $entry.calls, $entry.callback_ms, $entry.path)
+            }
+        }
         Write-Host ('PORTABLE-SAVE-TRACE {0} {1} round={2} save_ms={3:F3}' -f $Arm, $Phase, $Round, $elapsed)
         Close-PortableEditor $app
         $app = $null
@@ -111,4 +171,16 @@ $reported | Export-Csv -LiteralPath $ResultPath -NoTypeInformation
 foreach ($row in $reported) {
     Write-Host ('PORTABLE-SAVE-CALLBACK {0} {1} round={2} {3} calls={4} ms={5:F3}' -f
         $row.arm, $row.phase, $row.round, $row.callback, $row.calls, $row.callback_ms)
+}
+
+$exportDir = Split-Path -Parent $ResultPath
+$stem = [IO.Path]::GetFileNameWithoutExtension($ResultPath)
+$named | Export-Csv -LiteralPath (Join-Path $exportDir "$stem-paths.csv") -NoTypeInformation
+$roleRows = @(foreach ($roleGroup in ($byRole | Group-Object -Property arm, phase, role, callback)) {
+    if ($roleGroup.Group | Where-Object { $_.calls -gt 0 }) { $roleGroup.Group }
+})
+$roleRows | Export-Csv -LiteralPath (Join-Path $exportDir "$stem-roles.csv") -NoTypeInformation
+foreach ($row in $roleRows) {
+    Write-Host ('PORTABLE-SAVE-ROLE {0} {1} round={2} {3} calls={4} ms={5:F3} {6}' -f
+        $row.arm, $row.phase, $row.round, $row.callback, $row.calls, $row.callback_ms, $row.role)
 }

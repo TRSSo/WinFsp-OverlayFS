@@ -125,15 +125,19 @@ static NTSTATUS EnsureStageDirectory(PWSTR *PDir) {
   if (!Dir)
     return STATUS_NO_MEMORY;
 
-  if (!CreateDirectoryW(Dir, NULL)) {
-    DWORD Error = GetLastError();
-    /* Backing filesystems can report either spelling of a name collision. */
-    if (Error != ERROR_ALREADY_EXISTS && Error != ERROR_FILE_EXISTS) {
-      free(Dir);
-      return W32Err(Error);
-    }
-  }
+  /* Revalidate on every copy, but do not try to create an existing stage. */
   DWORD Attr = GetFileAttributesW(Dir);
+  if (Attr == INVALID_FILE_ATTRIBUTES) {
+    if (!CreateDirectoryW(Dir, NULL)) {
+      DWORD Error = GetLastError();
+      /* Another copy may have created it after our lookup. */
+      if (Error != ERROR_ALREADY_EXISTS && Error != ERROR_FILE_EXISTS) {
+        free(Dir);
+        return W32Err(Error);
+      }
+    }
+    Attr = GetFileAttributesW(Dir);
+  }
   if (Attr == INVALID_FILE_ATTRIBUTES) {
     NTSTATUS R = W32Err(GetLastError());
     free(Dir);

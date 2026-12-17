@@ -177,6 +177,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
             }
             Write-Host "PASS $Label / $phase (lower preserved)"
             if ($phase -eq 'write') {
+                Test-StageDirectoryLookup $Upper $copyProbe ($Label -in @('ntfs-ntfs', 'dwarfs-ntfs'))
                 # Run inline recovery probes before creating residues for the next mount.
                 & $copyProbe $Lower $Upper 'lower-link-rollback'
                 if ($LASTEXITCODE -ne 0) { throw "Lower link recovery and rollback failed: $LASTEXITCODE" }

@@ -5,6 +5,73 @@ function Assert-InternalDirectoryAttributes([string] $Path) {
     }
 }
 
+function Test-PrivateDirectoryAttributeDenied([string] $Mount, [string] $Upper, [string] $Lower) {
+    $folder = 'private-attrs-denied'
+    $privateName = "$([char]0xF03A)whiteout$([char]0xF02E)"
+    $stage = Join-Path $Upper (Get-CopyStageName)
+    $markers = Join-Path (Join-Path $Upper $folder) $privateName
+    $lowerDir = [IO.Directory]::CreateDirectory((Join-Path $Lower $folder)).FullName
+    $null = [IO.Directory]::CreateDirectory($markers)
+    foreach ($name in @('copy.txt', 'copy-retry.txt', 'delete.txt', 'delete-retry.txt')) {
+        [IO.File]::WriteAllText((Join-Path $lowerDir $name), 'lower')
+    }
+
+    $bits = [IO.FileAttributes]'Hidden, System'
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $deny = [Security.AccessControl.FileSystemAccessRule]::new(
+        $sid, [Security.AccessControl.FileSystemRights]::WriteAttributes, 'Deny')
+    $original = @{}
+    try {
+        foreach ($dir in @($stage, $markers)) {
+            $item = [IO.DirectoryInfo]::new($dir)
+            $attrs = [IO.File]::GetAttributes($dir)
+            [IO.File]::SetAttributes($dir, ($attrs -band (-bnot [int]$bits)))
+            $modified = [IO.FileSystemAclExtensions]::GetAccessControl($item, 'Access')
+            $original[$dir] = $modified.GetSecurityDescriptorSddlForm('Access')
+            $modified.AddAccessRule($deny)
+            [IO.FileSystemAclExtensions]::SetAccessControl($item, $modified)
+            $rejected = $false
+            try {
+                [IO.File]::SetAttributes($dir, ($attrs -bor $bits))
+            } catch {
+                if (($_.Exception.GetBaseException().HResult -band 0xffff) -ne 5) { throw }
+                $rejected = $true
+            }
+            if (!$rejected) { throw "Backing NTFS did not deny writing attributes: $dir" }
+        }
+
+        [IO.File]::AppendAllText((Join-Path $Mount "$folder\copy.txt"), '+edited')
+        Assert-Content $Upper "$folder\copy.txt" 'lower+edited'
+        Assert-Content $Lower "$folder\copy.txt" 'lower'
+        [IO.File]::Delete((Join-Path $Mount "$folder\delete.txt"))
+        if (![IO.File]::Exists((Join-Path $markers 'delete.txt')) -or
+            [IO.File]::Exists((Join-Path $Mount "$folder\delete.txt"))) {
+            throw 'WriteAttributes denial blocked publishing a whiteout'
+        }
+        Assert-Content $Lower "$folder\delete.txt" 'lower'
+        foreach ($dir in @($stage, $markers)) {
+            if ([IO.File]::GetAttributes($dir) -band $bits) {
+                throw "Private attributes unexpectedly changed despite denial: $dir"
+            }
+        }
+    } finally {
+        foreach ($dir in $original.Keys) {
+            $item = [IO.DirectoryInfo]::new($dir)
+            $restored = [IO.FileSystemAclExtensions]::GetAccessControl($item, 'Access')
+            $restored.SetSecurityDescriptorSddlForm($original[$dir], 'Access')
+            [IO.FileSystemAclExtensions]::SetAccessControl($item, $restored)
+        }
+    }
+
+    [IO.File]::AppendAllText((Join-Path $Mount "$folder\copy-retry.txt"), '+edited')
+    [IO.File]::Delete((Join-Path $Mount "$folder\delete-retry.txt"))
+    Assert-Content $Upper "$folder\copy-retry.txt" 'lower+edited'
+    if (![IO.File]::Exists((Join-Path $markers 'delete-retry.txt'))) { throw 'Whiteout retry did not publish the marker' }
+    Assert-InternalDirectoryAttributes $stage
+    Assert-InternalDirectoryAttributes $markers
+    Write-Host 'PASS NTFS WriteAttributes denial does not block copy-up or whiteouts; attributes recover after ACL restore'
+}
+
 function Test-NtfsFixtures([string] $Mount, [string] $Upper, [string] $Lower) {
     # The merged parent may exist in only one layer.
     $upperParent = Join-Path $Upper 'lookup-upper-only'
@@ -188,6 +255,8 @@ function Test-NtfsFixtures([string] $Mount, [string] $Upper, [string] $Lower) {
         ![IO.Directory]::Exists($lowerMarker)) {
       throw 'Directory with only whiteout markers did not delete cleanly'
     }
+
+    Test-PrivateDirectoryAttributeDenied $Mount $Upper $Lower
 
     $lowerMixed = Join-Path $lower 'mixed-lower'
     $mergedMixed = Join-Path $mount 'mixed-lower'

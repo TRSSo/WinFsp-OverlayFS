@@ -91,18 +91,46 @@ public static class OvlPortableEditor {
         return error == 0 ? -1 : error;
     }
 
+    // Only idempotent reads retry. Keep a shared budget for the whole check,
+    // not a new timeout budget for each byte of a busy editor.
+    private static string QueryText(IntPtr editor, uint message, int offset,
+        System.Diagnostics.Stopwatch watch, out long result) {
+        result = 0;
+        for (;;) {
+            long remaining = 3000 - watch.ElapsedMilliseconds;
+            if (remaining <= 0)
+                return "editor did not answer the text query within 3 seconds";
+            IntPtr value;
+            if (SendMessageTimeout(editor, message, new IntPtr(offset), IntPtr.Zero, 2,
+                    (uint)Math.Min(200L, remaining), out value) != IntPtr.Zero) {
+                result = value.ToInt64();
+                return null;
+            }
+            int error = Marshal.GetLastWin32Error();
+            // An unresponsive recipient can yield ERROR_TIMEOUT or no error.
+            if (error != 0 && error != 1460)
+                return "editor text query failed with Win32 " + error;
+            System.Threading.Thread.Sleep(25);
+        }
+    }
+
     // SCI_GETCHARAT returns one byte by value; no cross-process buffer pointers.
     public static string CheckText(IntPtr editor, byte[] expected) {
-        long length = Send(editor, 2006, 0);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        long length;
+        string error = QueryText(editor, 2006, 0, watch, out length);
+        if (error != null)
+            return "length: " + error;
         if (length != expected.Length)
             return "expected " + expected.Length + " bytes, editor reported " + length;
         for (int i = 0; i < expected.Length; ++i) {
-            IntPtr result;
-            if (SendMessageTimeout(editor, 2007, new IntPtr(i), IntPtr.Zero, 2, 200, out result) == IntPtr.Zero)
-                return "editor did not answer the byte query at offset " + i;
+            long result;
+            error = QueryText(editor, 2007, i, watch, out result);
+            if (error != null)
+                return "byte offset " + i + ": " + error;
             // SCI_GETCHARAT may sign-extend bytes above 0x7f. Transport
             // success must not be inferred from that signed payload.
-            long actual = result.ToInt64() & 255;
+            long actual = result & 255;
             if (actual != expected[i])
                 return "byte mismatch at offset " + i + ": expected " + expected[i] + ", got " + actual;
         }

@@ -14,27 +14,36 @@ $variant = [IO.Directory]::CreateDirectory((Join-Path $WorkDir 'src')).FullName
 Copy-Item -LiteralPath (Join-Path $sourceDir 'ovlfs.c') -Destination $variant
 $implementation = Get-Content -LiteralPath (Join-Path $sourceDir 'reparse-read.inc') -Raw
 $needle = '    Attr = GetFileAttributesW(Path);'
-if ([regex]::Matches($implementation, [regex]::Escape($needle)).Count -ne 1) {
+$walkExit = [regex]'(?m)^  free\(Copy\);(?=\r?$)'
+if ([regex]::Matches($implementation, [regex]::Escape($needle)).Count -ne 1 -or
+    $walkExit.Matches($implementation).Count -ne 1) {
     throw 'Update parent-query benchmark to match its production lookup site'
 }
 $helper = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'native/parent-query.inc') -Raw
+$implementation = $implementation.Replace(
+    $needle, '    Attr = Checked ? BenchParentAttributes(Name, Path) : GetFileAttributesW(Path);')
+$implementation = $walkExit.Replace($implementation, "  BenchEndParentWalk();`n  free(Copy);")
 Set-Content -LiteralPath (Join-Path $variant 'reparse-read.inc') -Encoding utf8NoBOM -NoNewline -Value (
-    $helper + [Environment]::NewLine + $implementation.Replace(
-        $needle, '    Attr = Checked ? BenchParentAttributes(Name, Path) : GetFileAttributesW(Path);'))
-$exe = Join-Path $WorkDir 'parent-query.exe'
+    $helper + [Environment]::NewLine + $implementation)
 $entry = Join-Path $variant 'ovlfs.c'
-$object = Join-Path $WorkDir 'parent-query.obj'
-& cl.exe /nologo /utf-8 /O2 /W3 /I (Join-Path $Sdk 'inc') /I $sourceDir $entry "/Fo:$object" /link "/LIBPATH:$(Join-Path $Sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$exe"
-if ($LASTEXITCODE -ne 0) { throw 'Parent query benchmark build failed' }
-
-$upper = [IO.Directory]::CreateDirectory((Join-Path $WorkDir 'relative-upper')).FullName
-$mount = Join-Path $WorkDir 'relative-mount'
-$process = Start-BenchProcess $exe @('-l', $Lower, '-u', $upper, '-m', $mount) $WorkDir -Capture
+$arms = @('control', 'pinned', 'scoped')
+$mounts = @{ control = $ControlMount }
+$uppers = @{ control = $ControlUpper }
+$servers = @{}
 try {
-    Wait-BenchMount $process $mount
-    $mounts = @{ control = $ControlMount; relative = $mount }
-    $uppers = @{ control = $ControlUpper; relative = $upper }
-    foreach ($arm in @('control', 'relative')) {
+    foreach ($arm in $arms | Where-Object { $_ -ne 'control' }) {
+        $exe = Join-Path $WorkDir "parent-$arm.exe"
+        $object = Join-Path $WorkDir "parent-$arm.obj"
+        $defines = @(if ($arm -eq 'scoped') { '/DBENCH_PARENT_SCOPED' })
+        & cl.exe /nologo /utf-8 /O2 /W3 @defines /I (Join-Path $Sdk 'inc') /I $sourceDir $entry "/Fo:$object" /link "/LIBPATH:$(Join-Path $Sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$exe"
+        if ($LASTEXITCODE -ne 0) { throw "Parent query benchmark build failed: $arm" }
+        $uppers[$arm] = [IO.Directory]::CreateDirectory((Join-Path $WorkDir "$arm-upper")).FullName
+        $mounts[$arm] = Join-Path $WorkDir "$arm-mount"
+        $process = Start-BenchProcess $exe @('-l', $Lower, '-u', $uppers[$arm], '-m', $mounts[$arm]) $WorkDir -Capture
+        $servers[$arm] = $process
+        Wait-BenchMount $process $mounts[$arm]
+    }
+    foreach ($arm in $arms) {
         $target = [IO.Directory]::CreateDirectory((Join-Path $uppers[$arm] 'attribute-probe\target')).FullName
         [IO.File]::WriteAllText((Join-Path $target 'parent-query.txt'), 'overlay upper target')
         $reached = Join-Path $mounts[$arm] 'attribute-probe\links\a00\parent-query.txt'
@@ -58,15 +67,15 @@ try {
 
     $results = [Collections.Generic.List[object]]::new()
     foreach ($workload in @('batch', 'deep', 'missing')) {
-        foreach ($arm in @('control', 'relative')) { $null = Get-Sample $workload $mounts[$arm] }
-        foreach ($round in 0..4) {
-            $order = if ($round % 2) { @('relative', 'control') } else { @('control', 'relative') }
-            foreach ($arm in $order) {
+        foreach ($arm in $arms) { $null = Get-Sample $workload $mounts[$arm] }
+        foreach ($round in 0..5) {
+            for ($slot = 0; $slot -lt $arms.Count; $slot++) {
+                $arm = $arms[($round + $slot) % $arms.Count]
                 $elapsed = Get-Sample $workload $mounts[$arm]
                 $results.Add([pscustomobject]@{ workload = $workload; round = $round; arm = $arm; milliseconds = $elapsed })
             }
         }
-        foreach ($arm in @('control', 'relative')) {
+        foreach ($arm in $arms) {
             $values = @($results | Where-Object { $_.workload -eq $workload -and $_.arm -eq $arm } | ForEach-Object milliseconds)
             Write-Host ('PARENT {0} {1} n={2} median_ms={3:F3} min_ms={4:F3} max_ms={5:F3}' -f $workload, $arm, $values.Count,
                 (Get-Median $values), ($values | Measure-Object -Minimum).Minimum, ($values | Measure-Object -Maximum).Maximum)
@@ -74,15 +83,19 @@ try {
     }
     $results | Export-Csv -LiteralPath $ResultPath -NoTypeInformation
 } finally {
-    if (!$process.HasExited) {
-        $process.Kill($true)
-        $null = $process.WaitForExit(5000)
-    }
-    $log = $process.StandardOutput.ReadToEnd()
-    $process.Dispose()
-    if ($log -match 'PARENT native relative directory query exercised') {
-        Write-Host 'PASS native root-relative parent query exercised'
-    } else {
-        Write-Warning 'Native root-relative parent query was not exercised; timings only measure fallback'
+    foreach ($arm in $servers.Keys) {
+        $process = $servers[$arm]
+        try {
+            if (!$process.HasExited) {
+                $process.Kill($true)
+                if (!$process.WaitForExit(5000)) { throw "Parent benchmark process did not stop: $arm" }
+            }
+            $log = $process.StandardOutput.ReadToEnd()
+            if ($log -match 'PARENT native relative directory query exercised') {
+                Write-Host "PASS native root-relative parent query exercised: $arm"
+            } else {
+                Write-Warning "Native root-relative parent query was not exercised; timings only measure fallback: $arm"
+            }
+        } finally { $process.Dispose() }
     }
 }

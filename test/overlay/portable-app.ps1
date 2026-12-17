@@ -97,11 +97,14 @@ public static class OvlPortableEditor {
         if (length != expected.Length)
             return "expected " + expected.Length + " bytes, editor reported " + length;
         for (int i = 0; i < expected.Length; ++i) {
-            long actual = Send(editor, 2007, i);
-            if (actual < 0)
+            IntPtr result;
+            if (SendMessageTimeout(editor, 2007, new IntPtr(i), IntPtr.Zero, 2, 200, out result) == IntPtr.Zero)
                 return "editor did not answer the byte query at offset " + i;
-            if ((actual & 255) != expected[i])
-                return "byte mismatch at offset " + i + ": expected " + expected[i] + ", got " + (actual & 255);
+            // SCI_GETCHARAT may sign-extend bytes above 0x7f. Transport
+            // success must not be inferred from that signed payload.
+            long actual = result.ToInt64() & 255;
+            if (actual != expected[i])
+                return "byte mismatch at offset " + i + ": expected " + expected[i] + ", got " + actual;
         }
         return null;
     }

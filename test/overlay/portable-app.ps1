@@ -90,6 +90,21 @@ public static class OvlPortableEditor {
         return error == 0 ? -1 : error;
     }
 
+    // SCI_GETCHARAT returns one byte by value; no cross-process buffer pointers.
+    public static string CheckText(IntPtr editor, byte[] expected) {
+        long length = Send(editor, 2006, 0);
+        if (length != expected.Length)
+            return "expected " + expected.Length + " bytes, editor reported " + length;
+        for (int i = 0; i < expected.Length; ++i) {
+            long actual = Send(editor, 2007, i);
+            if (actual < 0)
+                return "editor did not answer the byte query at offset " + i;
+            if ((actual & 255) != expected[i])
+                return "byte mismatch at offset " + i + ": expected " + expected[i] + ", got " + (actual & 255);
+        }
+        return null;
+    }
+
     public static IntPtr ReadyEditor(IntPtr main, int length) {
         IntPtr found = IntPtr.Zero;
         EnumChildWindows(main, (hwnd, data) => {
@@ -153,6 +168,11 @@ function Close-PortableEditor($App) {
     } finally { Stop-Filesystem $App.Process }
 }
 
+function Assert-PortableEditorText($App, [string] $Expected, [string] $Label) {
+    $errorDetail = [OvlPortableEditor]::CheckText($App.Editor, [Text.Encoding]::UTF8.GetBytes($Expected))
+    if ($errorDetail) { throw "${Label}: $errorDetail" }
+}
+
 function Wait-PortableWrapMode($App, [int] $Expected, [string] $Label) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $lastMode = $null
@@ -213,6 +233,7 @@ function Save-PortableDocument([string] $Arm, $State) {
     $app = Open-PortableEditor $State.Mount -Name $alternateDocument
     $saved = $false
     try {
+        Assert-PortableEditorText $app $before "$Arm opened the original document through its case alias"
         Invoke-PortableCheck $Arm 'First document save copies up' {
             # SCI_DOCUMENTEND and WM_CHAR (!).
             if ([OvlPortableEditor]::Send($app.Editor, 2318, 0) -eq -1 -or
@@ -265,6 +286,7 @@ function Test-PortableEditorState([string] $Arm, $State, [switch] $Saved) {
     }
     $app = Open-PortableEditor $State.Mount -Length $expected.Length
     try {
+        Assert-PortableEditorText $app $expected "$Arm reopened document"
         Wait-PortableWrapMode $app ([int]$Saved.IsPresent) "$Arm reopened editor"
     } finally { Close-PortableEditor $app }
     if ($Saved) {
@@ -282,10 +304,10 @@ function Test-PortableSibling([string] $Arm, $State) {
             throw "$Arm read unexpected contents for the archived document in $view"
         }
     }
-    # Open the archived file in the real editor too; its distinct length
-    # distinguishes it from both versions of the other same-named document.
+    # Read the actual editor buffer, not just the identically named tab.
     $app = Open-PortableEditor $State.Mount -Name $name -Length $siblingText.Length
-    Close-PortableEditor $app
+    try { Assert-PortableEditorText $app $siblingText "$Arm archived document" }
+    finally { Close-PortableEditor $app }
     if (Test-Path -LiteralPath (Join-Path $State.Upper $path)) {
         throw "$Arm unexpectedly copied the untouched archived document to the upper layer"
     }

@@ -27,13 +27,13 @@ function Write-WindowsTestSummary([string] $Path, [hashtable] $Report, [string] 
     }
 
     if ($Report.Portable.Count) {
-        $lines.Add('### Portable Notepad++ (DwarFS → NTFS)')
+        $lines.Add('### Portable Notepad++ (DwarFS lower)')
         $lines.Add('')
-        $lines.Add('| Parent lookup | Check | Result | Failure detail |')
-        $lines.Add('| --- | --- | --- | --- |')
+        $lines.Add('| Upper | Parent lookup | Check | Result | Failure detail |')
+        $lines.Add('| --- | --- | --- | --- | --- |')
         foreach ($row in $Report.Portable) {
             $detail = if ($row.Detail) { ConvertTo-SummaryCell $row.Detail } else { '—' }
-            $lines.Add("| $($row.Mode) | $($row.Phase) | $($row.Status) | $detail |")
+            $lines.Add("| $($row.Upper) | $($row.Mode) | $($row.Phase) | $($row.Status) | $detail |")
         }
         $lines.Add('')
         $portablePassed = @($Report.Portable | Where-Object Status -eq 'Passed').Count

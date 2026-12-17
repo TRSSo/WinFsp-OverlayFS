@@ -10,8 +10,9 @@ param(
     [System.Collections.Generic.List[object]] $CheckReport
 )
 $ErrorActionPreference = 'Stop'
+$upperBackend = 'Shared'
 function Invoke-PortableCheck([string] $Mode, [string] $Phase, [scriptblock] $Action) {
-    $row = [pscustomobject]@{ Mode = $Mode; Phase = $Phase; Status = 'Incomplete'; Detail = '' }
+    $row = [pscustomobject]@{ Upper = $upperBackend; Mode = $Mode; Phase = $Phase; Status = 'Incomplete'; Detail = '' }
     if ($null -ne $CheckReport) { $CheckReport.Add($row) }
     try {
         & $Action
@@ -190,7 +191,7 @@ function Test-RestartedPortableEditor([string] $Arm, $State) {
             throw "$Arm did not load the saved setting after remount"
         }
     } finally { Close-PortableEditor $app }
-    Write-Host "PASS portable Notepad++ ${Arm}: reopened saved document and word wrap after remount; lower unchanged"
+    Write-Host "PASS portable Notepad++ $upperBackend/${Arm}: reopened saved document and word wrap after remount; lower unchanged"
 }
 
 function New-PortableMount([string] $Arm, [string] $Tag, [string] $UpperPath = '') {
@@ -233,28 +234,45 @@ if ($ResultPath) {
         }
     } catch { $failures.Add($_.Exception.GetBaseException().Message) }
 }
-foreach ($arm in @('default', 'batch')) {
+function Test-PortableUpper([string] $Arm, [string] $Tag, [string] $UpperPath = '') {
+    $state = Invoke-PortableCheck $arm 'Initial mount' { New-PortableMount $arm "save-$Tag" $UpperPath }
     try {
-        $state = Invoke-PortableCheck $arm 'Initial mount' { New-PortableMount $arm "save-$arm" }
-        try {
-            Invoke-PortableCheck $arm 'Start editor and save word wrap' {
-                Test-PortableSettings $arm $state.Mount $state.Lower $state.Upper
-            }
-            Invoke-PortableCheck $arm 'Save document and verify backing files' { Save-PortableDocument $arm $state }
-            $persistentUpper = $state.Upper
-        } finally {
-            Invoke-PortableCheck $arm 'Unmount after saving' { Remove-PortableMount $state }
+        Invoke-PortableCheck $arm 'Start editor and save word wrap' {
+            Test-PortableSettings $arm $state.Mount $state.Lower $state.Upper
         }
-        $state = Invoke-PortableCheck $arm 'Remount with saved upper' { New-PortableMount $arm "reopen-$arm" $persistentUpper }
-        try {
-            Invoke-PortableCheck $arm 'Reopen document and settings' { Test-RestartedPortableEditor $arm $state }
-        } finally {
-            Invoke-PortableCheck $arm 'Final unmount' { Remove-PortableMount $state }
-        }
-    } catch {
-        $failures.Add(('{0}: {1}' -f $arm, $_.Exception.GetBaseException().Message))
+        Invoke-PortableCheck $arm 'Save document and verify backing files' { Save-PortableDocument $arm $state }
+        $persistentUpper = $state.Upper
+    } finally {
+        Invoke-PortableCheck $arm 'Unmount after saving' { Remove-PortableMount $state }
+    }
+    $state = Invoke-PortableCheck $arm 'Remount with saved upper' { New-PortableMount $arm "reopen-$Tag" $persistentUpper }
+    try {
+        Invoke-PortableCheck $arm 'Reopen document and settings' { Test-RestartedPortableEditor $arm $state }
+    } finally {
+        Invoke-PortableCheck $arm 'Final unmount' { Remove-PortableMount $state }
     }
 }
+
+foreach ($upperBackend in @('NTFS', 'MemFS')) {
+    foreach ($arm in @('default', 'batch')) {
+        try {
+            if ($upperBackend -eq 'MemFS') {
+                # Keep one MemFS instance alive across both OverlayFS mounts.
+                Invoke-PortableCheck $arm 'MemFS upper lifetime' {
+                    Invoke-Memfs "memfs-$arm" -Body {
+                        param($Upper)
+                        Test-PortableUpper $arm "memfs-$arm" $Upper
+                    }
+                }
+            } else {
+                Test-PortableUpper $arm "ntfs-$arm"
+            }
+        } catch {
+            $failures.Add(('{0}/{1}: {2}' -f $upperBackend, $arm, $_.Exception.GetBaseException().Message))
+        }
+    }
+}
+$upperBackend = 'Shared'
 try {
     Invoke-PortableCheck 'Both' 'Verify image hash' {
         if ((Get-FileHash -LiteralPath $image).Hash -ne $originalHash) { throw 'Portable Notepad++ image changed' }

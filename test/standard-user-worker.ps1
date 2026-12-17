@@ -58,24 +58,57 @@ function Copy-UserOwnedFixture($Destination) {
     if ($owner.Value -ne $ExpectedSid) { throw 'The standard-user data fixture is not owned by the worker account' }
 }
 
+Add-Type -Namespace OverlayStandardUser -Name RenameNative -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+public static extern bool MoveFileEx(string source, string target, uint flags);
+'@
+
 function Test-UserOverlay($Lower, $Mode, $Label) {
     $upper = [IO.Directory]::CreateDirectory((Join-Path $root "$Label-$Mode-upper")).FullName
     $point = if ($Mode -eq 'Drive') { $testDrive } else { Join-Path $root "$Label-user-view" }
     $view = if ($Mode -eq 'Drive') { "$point\" } else { $point }
     $ready = [IO.Path]::Combine($view, $leaf)
+    $source = 'packaged-app\owner-rename.txt'
+    $target = 'packaged-app\owner-renamed.txt'
+    if ($Label -eq 'dwarfs') {
+        $owner = (Get-Acl -LiteralPath ([IO.Path]::Combine($Lower, $source))).GetOwner([Security.Principal.SecurityIdentifier])
+        if ($owner.Value -ne $ExpectedSid) { throw "DwarFS did not expose the mounting user's owner SID: $($owner.Value)" }
+    }
     foreach ($pass in @('save', 'remount')) {
         $process = Start-Filesystem $overlay @('-l', $Lower, '-u', $upper, '-m', $point)
         try {
             Wait-Path $ready $process
             if ($pass -eq 'save') {
                 Invoke-PackagedApp $view @('factory', 'standard-user-saved') "$Label / $Mode / $pass" -CaptureError
+                if ($Label -eq 'dwarfs' -and
+                    ![OverlayStandardUser.RenameNative]::MoveFileEx(
+                        [IO.Path]::Combine($view, $source), [IO.Path]::Combine($view, $target), 0)) {
+                    $errorCode = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+                    throw "DwarFS mapped-owner lower rename failed: $errorCode"
+                }
             } else {
                 Invoke-PackagedApp $view @('standard-user-saved', '-') "$Label / $Mode / $pass" -CaptureError
+            }
+            if ($Label -eq 'dwarfs') {
+                if ((Test-Path -LiteralPath ([IO.Path]::Combine($view, $source))) -or
+                    [IO.File]::ReadAllText([IO.Path]::Combine($view, $target)) -cne 'mapped-owner fixture') {
+                    throw "DwarFS mapped-owner rename was not visible during $pass"
+                }
             }
         } finally {
             Stop-Filesystem $process
         }
         Wait-Path $ready $null -Unmounted
+    }
+    if ($Label -eq 'dwarfs') {
+        $published = Join-Path $upper $target
+        $owner = (Get-Acl -LiteralPath $published).GetOwner([Security.Principal.SecurityIdentifier])
+        if ($owner.Value -ne $ExpectedSid -or
+            [IO.File]::ReadAllText([IO.Path]::Combine($Lower, $source)) -cne 'mapped-owner fixture' -or
+            (Test-Path -LiteralPath ([IO.Path]::Combine($Lower, $target)))) {
+            throw 'DwarFS rename did not preserve the lower name and mapped owner'
+        }
+        Write-Host "PASS mapped-owner DwarFS lower rename and remount / $Mode"
     }
     foreach ($name in @('settings.ini', 'settings-atomic.ini', 'settings-replaced.ini')) {
         $file = "packaged-app\$name"
@@ -103,10 +136,6 @@ function Test-ForeignOwnerRename {
     } finally { $identity.Dispose() }
     $hash = (Get-FileHash -LiteralPath $original).Hash
 
-    Add-Type -Namespace OverlayStandardUser -Name RenameNative -MemberDefinition @'
-[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
-public static extern bool MoveFileEx(string source, string target, uint flags);
-'@
     $control = 'owned-control.txt'
     [IO.File]::WriteAllText((Join-Path $lower $control), 'worker-owned')
     $view = "$testDrive\"

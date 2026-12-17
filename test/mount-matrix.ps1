@@ -946,6 +946,9 @@ public static class MatrixWinFsp {
             -Dwarfs $dwarfsExe[0].FullName -MkDwarfs $mkdwarfsExe[0].FullName -Sdk $sdk -FixtureOwner $owner `
             -WorkDir (Join-Path $root 'buffer-benchmark') `
             -ResultPath (Join-Path $env:GITHUB_WORKSPACE 'windows-mount-bench.profile-buffer-sweep.csv')
+        & (Join-Path $PSScriptRoot 'benchmark/upper-parent-query.ps1') -Probe $copyProbe `
+            -WorkDir (Join-Path $root 'upper-parent-benchmark') `
+            -ResultPath (Join-Path $env:GITHUB_WORKSPACE 'windows-mount-bench.profile-upper-parent-query.csv')
     }
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue

@@ -1,0 +1,47 @@
+# Optional diagnostic only; the production parent walker is unchanged.
+param([string] $WorkDir, [string] $Probe, [string] $ResultPath)
+
+$null = [IO.Directory]::CreateDirectory($WorkDir)
+$exe = Join-Path $WorkDir 'upper-parent-query.exe'
+& cl.exe /nologo /std:c17 /O2 /W3 (Join-Path $PSScriptRoot 'native/upper-parent-query.c') "/Fo:$(Join-Path $WorkDir 'upper-parent-query.obj')" "/Fe:$exe"
+if ($LASTEXITCODE -ne 0) { throw 'Upper-parent comparison build failed' }
+
+$samples = [Collections.Generic.List[object]]::new()
+function Measure-UpperParentApis([string] $Backend, [string] $Backing) {
+    $fixtureRoot = [IO.Directory]::CreateDirectory((Join-Path $Backing 'parent-query-fixture')).FullName
+    $null = [IO.Directory]::CreateDirectory((Join-Path $fixtureRoot 'a\b\c\d\e'))
+    [IO.File]::WriteAllText((Join-Path $fixtureRoot 'a\file'), 'not a directory')
+    $target = [IO.Directory]::CreateDirectory((Join-Path $fixtureRoot 'target')).FullName
+    $null = [IO.Directory]::CreateDirectory((Join-Path $target 'child'))
+    $junction = [IO.Directory]::CreateDirectory((Join-Path $fixtureRoot 'junction')).FullName
+    & $Probe '--link-control' 'raw-set' $junction $target 'dir'
+    if ($LASTEXITCODE -ne 0) { throw "Could not create the $Backend junction control" }
+    $null = [IO.Directory]::CreateSymbolicLink((Join-Path $fixtureRoot 'link'), 'target')
+    $null = [IO.Directory]::CreateSymbolicLink((Join-Path $fixtureRoot 'dangling'), 'absent')
+
+    $output = & $exe $fixtureRoot
+    if ($LASTEXITCODE -ne 0) { throw "Upper-parent probe failed on $Backend ($LASTEXITCODE)" }
+    foreach ($row in ($output | ConvertFrom-Csv)) {
+        $row | Add-Member -NotePropertyName backend -NotePropertyValue $Backend
+        $samples.Add($row)
+        if ($row.kind -eq 'guard') {
+            Write-Host ('UPPER-PARENT-GUARD {0} {1} {2} accepted={3} status={4} attr={5}' -f
+                $Backend, $row.scenario, $row.method, $row.accepted, $row.status, $row.attributes)
+        } else {
+            Write-Host ('UPPER-PARENT {0} {1} {2} round={3} mean_us={4}' -f
+                $Backend, $row.scenario, $row.method, $row.round, $row.mean_us)
+        }
+    }
+}
+
+Measure-UpperParentApis 'NTFS' $WorkDir
+Invoke-Memfs 'upper-parent-query-memory' -Body {
+    param($Upper)
+    Measure-UpperParentApis 'MemFS' $Upper
+}
+$dir = Split-Path -Parent $ResultPath
+$stem = [IO.Path]::GetFileNameWithoutExtension($ResultPath)
+$samples | Where-Object kind -eq 'guard' |
+    Export-Csv -LiteralPath (Join-Path $dir "$stem-guards.csv") -NoTypeInformation
+$samples | Where-Object kind -eq 'timing' |
+    Export-Csv -LiteralPath $ResultPath -NoTypeInformation

@@ -128,6 +128,20 @@ $baselineSupportsBatch = Select-String -LiteralPath $source -Pattern '--batch-lo
 if ($BenchmarkSummary) { $BenchmarkSummary.BaselineBatch = $baselineSupportsBatch }
 & cl.exe /nologo /utf-8 /O2 /W3 /I (Join-Path $Sdk 'inc') $source "/Fo:$(Join-Path $WorkDir 'baseline.obj')" /link "/LIBPATH:$(Join-Path $Sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$baseline"
 if ($LASTEXITCODE -ne 0) { throw 'Baseline build failed' }
+# Same current sources and optimization flags; only the copy buffer changes.
+$sourceDir = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../../src')).Path
+$entry = Get-Content -LiteralPath (Join-Path $sourceDir 'ovlfs.c') -Raw
+$define = [regex]'(?m)^#define COPY_BUF_SIZE [^\r\n]+'
+if ($define.Matches($entry).Count -ne 1 -or
+    $define.Match($entry).Value -ne '#define COPY_BUF_SIZE (1024 * 1024)' -or
+    $entry -notmatch '(?m)^#define OVL_EA_CAPACITY \(64 \* 1024\)\r?$') {
+    throw 'Review the 64 KiB copy buffer comparison for the current buffer and EA limits'
+}
+$copy64Source = Join-Path $WorkDir 'copy64.c'
+$copy64 = Join-Path $WorkDir 'copy64.exe'
+Set-Content -LiteralPath $copy64Source -Value ($define.Replace($entry, '#define COPY_BUF_SIZE (64 * 1024)')) -NoNewline -Encoding utf8NoBOM
+& cl.exe /nologo /utf-8 /O2 /W3 /I (Join-Path $Sdk 'inc') /I $sourceDir $copy64Source "/Fo:$(Join-Path $WorkDir 'copy64.obj')" /link "/LIBPATH:$(Join-Path $Sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$copy64"
+if ($LASTEXITCODE -ne 0) { throw '64 KiB copy buffer comparison build failed' }
 & cl.exe /nologo /O2 /W3 (Join-Path $PSScriptRoot 'native/open-read.c') "/Fo:$(Join-Path $WorkDir 'open-read.obj')" "/Fe:$probe"
 if ($LASTEXITCODE -ne 0) { throw 'Fixture build failed' }
 
@@ -230,6 +244,7 @@ try {
         direct = Join-Path $WorkDir 'lower'
         baseline = Join-Path $WorkDir 'baseline-mount'
         current = Join-Path $WorkDir 'current-mount'
+        copy64 = Join-Path $WorkDir 'copy64-mount'
     }
     $child = Start-BenchProcess $Dwarfs @($image, 'lower', '-o', 'case_insensitive') $WorkDir
     $processes.Add($child)
@@ -259,6 +274,11 @@ try {
         Wait-BenchMount $child $mounts[$name]
     }
 
+    $upper64 = [IO.Directory]::CreateDirectory((Join-Path $WorkDir 'copy64-upper')).FullName
+    $child = Start-BenchProcess $copy64 @('-l', $mounts.direct, '-u', $upper64, '-m', 'copy64-mount', '--batch-lower-parents') $WorkDir
+    $processes.Add($child)
+    Wait-BenchMount $child $mounts.copy64
+
     $workloads = [ordered]@{
         batch      = @{ Rounds = 9;  Units = 2048; Unit = 'files' }
         startup    = @{ Rounds = 15; Units = 1;    Unit = 'launch' }
@@ -278,7 +298,9 @@ try {
     }
     Write-Host "BENCH baseline=$baselineRef current=$env:GITHUB_SHA startup_reads=32 read_cache=warm copy_up=fresh-paths-no-flush"
     foreach ($workload in $workloads.Keys) {
-        $order = if ($workload -in @('copy-up', 'copy-boundary', 'upper-only', 'upper-shadow', 'enum-upper', 'enum-merged')) { @('baseline', 'current') } else { @($mounts.Keys) }
+        $order = if ($workload -in @('copy-up', 'copy-boundary')) { @('baseline', 'current', 'copy64') }
+                 elseif ($workload -in @('upper-only', 'upper-shadow', 'enum-upper', 'enum-merged')) { @('baseline', 'current') }
+                 else { @('direct', 'baseline', 'current') }
         $spec = $workloads[$workload]
         foreach ($arm in $order) { $null = Get-Sample $workload $mounts[$arm] }
         $rounds = $spec.Rounds
@@ -300,7 +322,7 @@ try {
     for ($round = 0; $round -le 5; $round++) {
         for ($i = 0; $i -lt 64; $i++) {
             $relative = 'copy\r{0:D2}\f{1:D4}.txt' -f $round, $i
-            foreach ($arm in @('direct', 'baseline', 'current')) {
+            foreach ($arm in @('direct', 'baseline', 'current', 'copy64')) {
                 $root = if ($arm -eq 'direct') { $mounts.direct } else { Join-Path $WorkDir "$arm-upper" }
                 $data = [IO.File]::ReadAllBytes((Join-Path $root $relative))
                 $marker = if ($arm -eq 'direct') { 0 } else { 0xA5 }
@@ -324,7 +346,7 @@ try {
             for ($round = 0; $round -le 5; $round++) {
                 for ($i = 0; $i -lt 4; $i++) {
                     $relative = 'copy-boundary\r{0:D2}\s{1}-{2}.bin' -f $round, $group, $i
-                    foreach ($arm in @('direct', 'baseline', 'current')) {
+                    foreach ($arm in @('direct', 'baseline', 'current', 'copy64')) {
                         $root = if ($arm -eq 'direct') { $mounts.direct } else { Join-Path $WorkDir "$arm-upper" }
                         $expected = if ($arm -eq 'direct') { $original } else { $updated }
                         if ((Get-FileHash -LiteralPath (Join-Path $root $relative)).Hash -cne $expected) {

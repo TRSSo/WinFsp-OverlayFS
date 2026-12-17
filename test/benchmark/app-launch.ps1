@@ -41,10 +41,11 @@ function Get-AppLaunchSample([string] $Arm, [string] $Mode, [int] $Round) {
         $watch.Stop()
         if ($child.ExitCode -ne 0) { throw "Packaged startup failed: $Arm $Mode ($($child.ExitCode))" }
         $output = $child.StandardOutput.ReadToEnd().Trim()
-        if ($output -notmatch '^\d+,\d+$') { throw "Unexpected packaged-startup measurements: $output" }
-        $dll, $resources = $output.Split(',')
+        if ($output -notmatch '^\d+(,\d+){4}$') { throw "Unexpected packaged-startup measurements: $output" }
+        $dll, $resources, $open, $read, $close = $output.Split(',')
         [pscustomobject]@{ arm = $Arm; mode = $Mode; round = $Round; wall_ms = $watch.Elapsed.TotalMilliseconds
-            dll_ms = [double]$dll / 1000; resources_ms = [double]$resources / 1000 }
+            dll_ms = [double]$dll / 1000; resources_ms = [double]$resources / 1000
+            open_sum_ms = [double]$open / 1000; read_sum_ms = [double]$read / 1000; close_sum_ms = [double]$close / 1000 }
     } finally {
         if (!$child.HasExited) { $child.Kill($true) }
         $child.Dispose()
@@ -53,21 +54,28 @@ function Get-AppLaunchSample([string] $Arm, [string] $Mode, [int] $Round) {
 
 $arms = @($Mounts.Keys)
 $samples = [Collections.Generic.List[object]]::new()
-foreach ($mode in @('dll-only', 'full')) {
+$modes = @('dll-only', 'full', 'parallel')
+foreach ($mode in $modes) {
     foreach ($arm in $arms) { $null = Get-AppLaunchSample $arm $mode 0 }
-    foreach ($round in 0..8) {
+}
+foreach ($round in 0..8) {
+    for ($slot = 0; $slot -lt $modes.Count; $slot++) {
+        $mode = $modes[($round + $slot) % $modes.Count]
         for ($i = 0; $i -lt $arms.Count; $i++) {
             $arm = $arms[($round + $i) % $arms.Count]
             $samples.Add((Get-AppLaunchSample $arm $mode ($round + 1)))
         }
     }
+}
+foreach ($mode in $modes) {
     foreach ($arm in $arms) {
         $set = @($samples | Where-Object { $_.arm -eq $arm -and $_.mode -eq $mode })
         $wall = @($set | ForEach-Object wall_ms)
-        Write-Host ('APP-LAUNCH {0} {1} n={2} wall_ms={3:F3} min_ms={4:F3} max_ms={5:F3} dll_ms={6:F3} resources_ms={7:F3}' -f
+        Write-Host ('APP-LAUNCH {0} {1} n={2} wall_ms={3:F3} min_ms={4:F3} max_ms={5:F3} dll_ms={6:F3} resources_ms={7:F3} open_sum_ms={8:F3} read_sum_ms={9:F3} close_sum_ms={10:F3}' -f
             $mode, $arm, $set.Count, (Get-Median $wall), ($wall | Measure-Object -Minimum).Minimum,
             ($wall | Measure-Object -Maximum).Maximum, (Get-Median @($set | ForEach-Object dll_ms)),
-            (Get-Median @($set | ForEach-Object resources_ms)))
+            (Get-Median @($set | ForEach-Object resources_ms)), (Get-Median @($set | ForEach-Object open_sum_ms)),
+            (Get-Median @($set | ForEach-Object read_sum_ms)), (Get-Median @($set | ForEach-Object close_sum_ms)))
     }
 }
 $samples | Export-Csv -LiteralPath $ResultPath -NoTypeInformation

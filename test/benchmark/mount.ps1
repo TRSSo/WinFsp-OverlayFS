@@ -41,15 +41,24 @@ function Wait-BenchMount($Process, [string] $RootDir) {
 }
 
 function Get-Sample([string] $Workload, [string] $MountPath, [int] $Round = 0) {
-    $exe = if ($Workload -eq 'startup') { Join-Path $MountPath 'open-read.exe' } else { $probe }
+    $isApp = $Workload -eq 'app-full'
+    $exe = if ($isApp) { Join-Path $MountPath 'packaged\bin\x64\fixture-app.exe' }
+        elseif ($Workload -eq 'startup') { Join-Path $MountPath 'open-read.exe' } else { $probe }
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    $arguments = @($Workload)
+    $arguments = if ($isApp) { @('full') } else { @($Workload) }
     if ($Workload -in @('copy-up', 'copy-boundary')) { $arguments += [string]$Round }
-    $process = Start-BenchProcess $exe $arguments $MountPath -Capture:($Workload -ne 'startup')
+    $sampleDir = if ($isApp) { $WorkDir } else { $MountPath }
+    $process = Start-BenchProcess $exe $arguments $sampleDir -Capture:($Workload -ne 'startup')
     try {
         if (!$process.WaitForExit(45000)) { throw "Benchmark timed out: $Workload on $MountPath" }
         $watch.Stop()
         if ($process.ExitCode -ne 0) { throw "Benchmark failed ($($process.ExitCode)): $Workload on $MountPath" }
+        if ($isApp) {
+            if ($process.StandardOutput.ReadToEnd().Trim() -notmatch '^\d+(,\d+){4}$') {
+                throw 'Packaged resource profile did not produce valid measurements'
+            }
+            return $watch.Elapsed.TotalMilliseconds
+        }
         if ($Workload -ne 'startup') {
             return ([long] $process.StandardOutput.ReadToEnd().Trim()) / 1000.0
         }
@@ -336,12 +345,17 @@ try {
     $profileBinaries = @{}
     foreach ($arm in @('baseline', 'current')) {
         $profileExe = Join-Path $WorkDir "$arm-open-profile.exe"
-        & cl.exe /nologo /utf-8 /O2 /W3 /I (Join-Path $Sdk 'inc') /I $sources[$arm] (Join-Path $PSScriptRoot 'native/profile-open.c') "/Fo:$(Join-Path $WorkDir "$arm-open-profile.obj")" /link "/LIBPATH:$(Join-Path $Sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$profileExe"
+        # Historic baseline or standalone sweep builds may not have the native query.
+        $profileFlags = @(if ($arm -eq 'current') { '/DOVL_PROFILE_NATIVE_PARENT' })
+        & cl.exe /nologo /utf-8 /O2 /W3 @profileFlags /I (Join-Path $Sdk 'inc') /I $sources[$arm] (Join-Path $PSScriptRoot 'native/profile-open.c') "/Fo:$(Join-Path $WorkDir "$arm-open-profile.obj")" /link "/LIBPATH:$(Join-Path $Sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$profileExe"
         if ($LASTEXITCODE -ne 0) { throw "Profile build failed: $arm" }
         $profileBinaries[$arm] = $profileExe
     }
 
+    $workloads['app-full'] = @{ Units = 128 }
     $profiles = [ordered]@{
+        'app-default' = @('current', 'app-full')
+        'app-batch' = @('current', 'app-full')
         batch = @('current', 'batch')
         depth0 = @('current', 'depth0')
         depth1 = @('current', 'depth1')
@@ -370,7 +384,10 @@ try {
         $command = [Threading.EventWaitHandle]::new($false, 'AutoReset', $commandName)
         $ack = [Threading.EventWaitHandle]::new($false, 'AutoReset', $ackName)
         try {
-            $child = Start-BenchProcess $profileBinaries[$arm] @('-l', $mounts.direct, '-u', $profileUpper, '-m', "profile-$label-mount", $commandName, $ackName, $profilePath) $WorkDir
+            $profileArgs = @('-l', $mounts.direct, '-u', $profileUpper, '-m', "profile-$label-mount")
+            if ($label -eq 'app-batch') { $profileArgs += '--batch-lower-parents' }
+            $profileArgs += @($commandName, $ackName, $profilePath)
+            $child = Start-BenchProcess $profileBinaries[$arm] $profileArgs $WorkDir
             $processes.Add($child)
             Wait-BenchMount $child $profileMount
             $null = Get-Sample $workload $profileMount
@@ -380,6 +397,13 @@ try {
             $null = $command.Set()
             if (!$ack.WaitOne(5000)) { throw 'Profile did not finish' }
             $profile = Import-Csv -LiteralPath $profilePath
+            if ($workload -eq 'app-full') {
+                $successful = [long]($profile | Where-Object category -eq 'ParentBatch.native_success').calls
+                if (($label -eq 'app-batch' -and $successful -lt 384) -or
+                    ($label -eq 'app-default' -and $successful -ne 0)) {
+                    throw "Unexpected native parent query coverage: $label, $successful successes"
+                }
+            }
             $category = switch ($workload) {
                 'copy-up' { 'Copy.publish_rename' }
                 'copy-boundary' { 'Copy.publish_rename' }

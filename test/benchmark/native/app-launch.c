@@ -23,9 +23,42 @@ typedef struct {
   PHASES Ticks;
 } RESOURCE_TASK;
 
+static HANDLE OpenResource(PCWSTR Path, PHASES *Ticks) {
+  LARGE_INTEGER A, B;
+  QueryPerformanceCounter(&A);
+  HANDLE File = CreateFileW(Path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  DWORD Error = File == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+  QueryPerformanceCounter(&B);
+  Ticks->Open += B.QuadPart - A.QuadPart;
+  if (File == INVALID_HANDLE_VALUE)
+    fwprintf(stderr, L"Resource open failed: %ls (%lu)\n", Path, Error);
+  return File;
+}
+
+static BOOL ReadResource(HANDLE File, unsigned Index, PHASES *Ticks) {
+  BYTE Content[AssetBytes];
+  DWORD Count = 0;
+  LARGE_INTEGER A, B;
+  QueryPerformanceCounter(&A);
+  BOOL Read = ReadFile(File, Content, sizeof Content, &Count, NULL);
+  QueryPerformanceCounter(&B);
+  Ticks->Read += B.QuadPart - A.QuadPart;
+  return Read && Count == sizeof Content && Content[0] == (BYTE)Index &&
+         Content[AssetBytes - 1] == (BYTE)(255 - Index);
+}
+
+static BOOL CloseResource(HANDLE File, PHASES *Ticks) {
+  LARGE_INTEGER A, B;
+  QueryPerformanceCounter(&A);
+  BOOL Closed = CloseHandle(File);
+  QueryPerformanceCounter(&B);
+  Ticks->Close += B.QuadPart - A.QuadPart;
+  return Closed;
+}
+
 static unsigned __stdcall ReadAssets(void *Argument) {
   RESOURCE_TASK *Task = Argument;
-  BYTE Content[AssetBytes];
   WCHAR Path[1024];
   if (Task->Start && WaitForSingleObject(Task->Start, INFINITE) != WAIT_OBJECT_0)
     return 1;
@@ -33,28 +66,37 @@ static unsigned __stdcall ReadAssets(void *Argument) {
     if (swprintf_s(Path, ARRAYSIZE(Path), L"%ls\\assets\\themes\\t%02u\\locale-en\\data%03u.bin",
                    Task->Directory, i / 16, i) < 0)
       return 2;
-    LARGE_INTEGER A, B, C, D;
-    QueryPerformanceCounter(&A);
-    HANDLE File = CreateFileW(Path, GENERIC_READ, FILE_SHARE_READ, NULL,
-                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    QueryPerformanceCounter(&B);
-    if (File == INVALID_HANDLE_VALUE) {
-      fwprintf(stderr, L"Resource open failed: %ls (%lu)\n", Path, GetLastError());
+    HANDLE File = OpenResource(Path, &Task->Ticks);
+    if (File == INVALID_HANDLE_VALUE)
       return 3;
-    }
-    DWORD Count = 0;
-    BOOL Good = ReadFile(File, Content, sizeof Content, &Count, NULL);
-    QueryPerformanceCounter(&C);
-    BOOL Closed = CloseHandle(File);
-    QueryPerformanceCounter(&D);
-    if (!Good || !Closed || Count != sizeof Content || Content[0] != (BYTE)i ||
-        Content[AssetBytes - 1] != (BYTE)(255 - i))
+    BOOL Good = ReadResource(File, i, &Task->Ticks);
+    if (!CloseResource(File, &Task->Ticks) || !Good)
       return 4;
-    Task->Ticks.Open += B.QuadPart - A.QuadPart;
-    Task->Ticks.Read += C.QuadPart - B.QuadPart;
-    Task->Ticks.Close += D.QuadPart - C.QuadPart;
   }
   return 0;
+}
+
+/* Fixed-size records have an implicit index; all three layouts serve the
+   same assets in the same order. Keep the containers equally deep. */
+static BOOL LoadBundles(PCWSTR Directory, unsigned BundleCount, PHASES *Ticks) {
+  WCHAR Path[1024];
+  const unsigned PerBundle = AssetCount / BundleCount;
+  PCWSTR Leaf = BundleCount == 1 ? L"all.pack" : L"theme.pack";
+  for (unsigned Bundle = 0; Bundle < BundleCount; ++Bundle) {
+    if (swprintf_s(Path, ARRAYSIZE(Path), L"%ls\\assets\\themes\\t%02u\\locale-en\\%ls",
+                   Directory, Bundle, Leaf) < 0)
+      return FALSE;
+    HANDLE File = OpenResource(Path, Ticks);
+    if (File == INVALID_HANDLE_VALUE)
+      return FALSE;
+    LARGE_INTEGER Size;
+    BOOL Good = GetFileSizeEx(File, &Size) && Size.QuadPart == PerBundle * AssetBytes;
+    for (unsigned i = 0; Good && i < PerBundle; ++i)
+      Good = ReadResource(File, Bundle * PerBundle + i, Ticks);
+    if (!CloseResource(File, Ticks) || !Good)
+      return FALSE;
+  }
+  return TRUE;
 }
 
 static BOOL LoadResources(PCWSTR Directory, unsigned Count, PHASES *Ticks) {
@@ -106,7 +148,9 @@ int wmain(int argc, WCHAR **argv) {
     return 1;
   unsigned Workers = !wcscmp(argv[1], L"full") ? 1 :
                      !wcscmp(argv[1], L"parallel") ? MaxWorkers : 0;
-  if (!Workers && wcscmp(argv[1], L"dll-only"))
+  unsigned Bundles = !wcscmp(argv[1], L"packed") ? 1 :
+                     !wcscmp(argv[1], L"shards") ? 8 : 0;
+  if (!Workers && !Bundles && wcscmp(argv[1], L"dll-only"))
     return 1;
   LARGE_INTEGER Frequency, Start, LibraryReady, End;
   if (!QueryPerformanceFrequency(&Frequency) || !QueryPerformanceCounter(&Start))
@@ -132,7 +176,8 @@ int wmain(int argc, WCHAR **argv) {
   PHASES Ticks = {0};
   BOOL Valid = Version && Version() == 0x4F564C31 &&
                QueryPerformanceCounter(&LibraryReady) &&
-               (!Workers || LoadResources(Directory, Workers, &Ticks)) && QueryPerformanceCounter(&End);
+               (!Workers || LoadResources(Directory, Workers, &Ticks)) &&
+               (!Bundles || LoadBundles(Directory, Bundles, &Ticks)) && QueryPerformanceCounter(&End);
   FreeLibrary(Library);
   if (!Valid)
     return 5;

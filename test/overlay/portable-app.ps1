@@ -30,11 +30,13 @@ $relative = 'portable\editor\amd64'
 $document = 'Overlay 保存 Étage.txt'
 $alternateDocument = 'OVERLAY 保存 Étage.TXT'
 $benchmarkDocument = 'overlay-startup.txt'
-$initialText = 'OverlayFS portable editor startup check'
+$benchmarkText = 'OverlayFS portable editor startup check'
+$initialText = 'OverlayFS 保存测试：你好，世界 🌍'
+$utf8Bom = [Text.UTF8Encoding]::new($true, $true)
 $siblingDir = 'documents\archive\reference'
 $siblingText = 'This separately archived document must not change.'
-# An ASCII document lets SCI_GETLENGTH confirm that the editor loaded the data, not just a window.
-$fixtureLength = $initialText.Length
+# Scintilla reports document length in UTF-8 bytes, excluding the on-disk BOM.
+$fixtureLength = $utf8Bom.GetByteCount($initialText)
 $savedDocument = 'x'
 
 $root = $WorkDir
@@ -50,9 +52,8 @@ Invoke-PortableCheck 'Both' 'Prepare pinned fixture' {
     if (!(Test-Path -LiteralPath (Join-Path $portableDir 'notepad++.exe') -PathType Leaf)) { throw 'Unexpected Notepad++ portable archive layout' }
     [IO.File]::WriteAllText((Join-Path $portableDir 'doLocalConf.xml'), '')
     [IO.File]::WriteAllText((Join-Path $portableDir 'config.xml'), '<NotepadPlus><GUIConfigs><GUIConfig name="noUpdate">yes</GUIConfig><GUIConfig name="ScintillaPrimaryView" Wrap="no"/></GUIConfigs></NotepadPlus>')
-    foreach ($name in @($document, $benchmarkDocument)) {
-        [IO.File]::WriteAllText((Join-Path $portableDir $name), $initialText)
-    }
+    [IO.File]::WriteAllText((Join-Path $portableDir $document), $initialText, $utf8Bom)
+    [IO.File]::WriteAllText((Join-Path $portableDir $benchmarkDocument), $benchmarkText)
 
     $siblingPath = [IO.Directory]::CreateDirectory((Join-Path $portableDir $siblingDir)).FullName
     [IO.File]::WriteAllText((Join-Path $siblingPath $document), $siblingText)
@@ -213,13 +214,15 @@ function Test-PortableSettings([string] $Arm, [string] $Mount, [string] $Lower, 
 
 function Assert-PortableSave($App, [string] $Upper, [string] $Expected) {
     # SCI_GETLENGTH and the application's File > Save command.
-    if ([OvlPortableEditor]::Send($App.Editor, 2006, 0) -ne $Expected.Length -or
+    $expectedBytes = $utf8Bom.GetBytes($Expected)
+    if ([OvlPortableEditor]::Send($App.Editor, 2006, 0) -ne $expectedBytes.Length -or
         [OvlPortableEditor]::Send($App.Main, 0x111, 41006) -eq -1) {
         throw 'Notepad++ could not save the edited document'
     }
-    if (![IO.File]::Exists($Upper) -or [IO.File]::ReadAllText($Upper) -cne $Expected -or
-        [IO.FileInfo]::new($Upper).Length -ne $Expected.Length) {
-        throw "Notepad++ did not save the expected $($Expected.Length) bytes to the upper layer"
+    $expectedFile = [byte[]]($utf8Bom.GetPreamble() + $expectedBytes)
+    if (![IO.File]::Exists($Upper) -or
+        [Convert]::ToHexString([IO.File]::ReadAllBytes($Upper)) -cne [Convert]::ToHexString($expectedFile)) {
+        throw "Notepad++ did not save the expected UTF-8 BOM and $($expectedBytes.Length) payload bytes to the upper layer"
     }
 }
 
@@ -284,7 +287,7 @@ function Test-PortableEditorState([string] $Arm, $State, [switch] $Saved) {
             throw "$Arm did not resolve the case alias to the saved document"
         }
     }
-    $app = Open-PortableEditor $State.Mount -Length $expected.Length
+    $app = Open-PortableEditor $State.Mount -Length ($utf8Bom.GetByteCount($expected))
     try {
         Assert-PortableEditorText $app $expected "$Arm reopened document"
         Wait-PortableWrapMode $app ([int]$Saved.IsPresent) "$Arm reopened editor"

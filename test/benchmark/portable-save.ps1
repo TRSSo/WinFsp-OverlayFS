@@ -43,9 +43,9 @@ function Get-SaveSample([string] $Arm, [string] $Size, [string] $Original, [int]
     }
 }
 
-$arms = @('native-ntfs', 'overlay-ntfs', 'native-memfs', 'overlay-memfs')
+$arms = @('native-ntfs', 'overlay-ntfs', 'native-memfs', 'overlay-memfs', 'overlay-memfs-batch-upper')
 $samples = [Collections.Generic.List[object]]::new()
-function Invoke-SaveBenchArms([string] $DirectMemory, [string] $OverlayUpper) {
+function Invoke-SaveBenchArms([string] $DirectMemory, [string] $OverlayUpper, [string] $BatchUpper) {
     $states = @{
         'native-ntfs' = @{ Mount = $native; Upper = $native }
         'native-memfs' = @{ Mount = $DirectMemory; Upper = $DirectMemory }
@@ -53,6 +53,7 @@ function Invoke-SaveBenchArms([string] $DirectMemory, [string] $OverlayUpper) {
     try {
         $states['overlay-ntfs'] = New-PortableMount 'default' 'save-bench-ntfs'
         $states['overlay-memfs'] = New-PortableMount 'default' 'save-bench-memory' $OverlayUpper
+        $states['overlay-memfs-batch-upper'] = New-PortableMount 'batch-upper' 'save-bench-memory-batch' $BatchUpper
         foreach ($size in $saveBenchPayloads.Keys) {
             foreach ($round in 0..5) {
                 for ($slot = 0; $slot -lt $arms.Count; ++$slot) {
@@ -65,8 +66,11 @@ function Invoke-SaveBenchArms([string] $DirectMemory, [string] $OverlayUpper) {
         & (Join-Path $PSScriptRoot 'portable-save-query.ps1') -States $states -Arms $arms `
             -ResultPath (Join-Path (Split-Path -Parent $Path) ([IO.Path]::GetFileNameWithoutExtension($Path) + '-query.csv'))
     } finally {
-        try { Remove-PortableMount $states['overlay-memfs'] }
-        finally { Remove-PortableMount $states['overlay-ntfs'] }
+        try { Remove-PortableMount $states['overlay-memfs-batch-upper'] }
+        finally {
+            try { Remove-PortableMount $states['overlay-memfs'] }
+            finally { Remove-PortableMount $states['overlay-ntfs'] }
+        }
     }
 }
 
@@ -77,10 +81,13 @@ Invoke-Memfs 'save-bench-direct-memory' -Body {
     Copy-Item -LiteralPath (Join-Path $fixture 'portable') -Destination $directMemory -Recurse -Force
     Invoke-Memfs 'save-bench-memfs' -Body {
         param($overlayUpper)
-        Invoke-SaveBenchArms $directMemory $overlayUpper
+        Invoke-Memfs 'save-bench-memory-batch-upper' -Body {
+            param($batchUpper)
+            Invoke-SaveBenchArms $directMemory $overlayUpper $batchUpper
+        }
     }
 }
-if ($samples.Count -ne 40) { throw "Expected 40 portable save samples, got $($samples.Count)" }
+if ($samples.Count -ne 50) { throw "Expected 50 portable save samples, got $($samples.Count)" }
 $samples | Export-Csv -LiteralPath $Path -NoTypeInformation
 foreach ($sample in $samples) {
     Write-Host ('PORTABLE-SAVE {0} {1} round={2} app_ms={3:F3} first_save_ms={4:F3} overwrite_ms={5:F3}' -f

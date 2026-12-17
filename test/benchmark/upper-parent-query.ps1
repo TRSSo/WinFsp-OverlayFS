@@ -12,7 +12,7 @@ function Measure-UpperParentApis([string] $Backend, [string] $Backing) {
     $null = [IO.Directory]::CreateDirectory((Join-Path $fixtureRoot 'a\b\c\d\e'))
     [IO.File]::WriteAllText((Join-Path $fixtureRoot 'a\file'), 'not a directory')
     $target = [IO.Directory]::CreateDirectory((Join-Path $fixtureRoot 'target')).FullName
-    $null = [IO.Directory]::CreateDirectory((Join-Path $target 'child'))
+    $null = [IO.Directory]::CreateDirectory((Join-Path $target 'child\deep'))
     $junction = [IO.Directory]::CreateDirectory((Join-Path $fixtureRoot 'junction')).FullName
     & $Probe '--link-control' 'raw-set' $junction $target 'dir'
     if ($LASTEXITCODE -ne 0) { throw "Could not create the $Backend junction control" }
@@ -50,6 +50,18 @@ function Measure-UpperParentApis([string] $Backend, [string] $Backing) {
             if ($LASTEXITCODE -ne 0) { throw "Could not restore the fixture DACL on $Backend" }
         }
     }
+    $lower = [IO.Directory]::CreateDirectory((Join-Path $WorkDir "$Backend-lower")).FullName
+    $null = [IO.Directory]::CreateDirectory((Join-Path $lower 'a\lower-only\deep'))
+    foreach ($case in @(
+        @('\a\b\c\leaf', 'fast'), @('\a\b\leaf', 'fallback'),
+        @('\a\lower-only\deep\leaf', 'fallback'), @('\a\file\child\leaf', 'fallback'),
+        @('\junction\child\deep\leaf', 'fallback'), @('\link\child\deep\leaf', 'fallback'),
+        @('\dangling\child\deep\leaf', 'fallback')
+    )) {
+        & $Probe '--upper-parent-batch' $lower $fixtureRoot $case[0] $case[1]
+        if ($LASTEXITCODE -ne 0) { throw "Upper batch changed path semantics: $Backend $($case[0])" }
+    }
+    Write-Host "PASS upper parent batch and fallback preserve lookup results and whiteout check depth on $Backend"
     foreach ($row in ($output | ConvertFrom-Csv)) {
         $row | Add-Member -NotePropertyName backend -NotePropertyValue $Backend
         $samples.Add($row)

@@ -673,6 +673,32 @@ int wmain(int argc, wchar_t **argv) {
     return TestMountedEaOverwrite(argv[2]);
   if (argc == 4 && !wcscmp(argv[1], L"--create-with-ea"))
     return TestEaCreate(argv[3], !wcscmp(argv[2], L"directory"));
+  if (argc == 6 && !wcscmp(argv[1], L"--upper-parent-batch")) {
+    g_LowerRoot = NormalizeRootDir(argv[2]);
+    g_UpperRoot = NormalizeRootDir(argv[3]);
+    PCWSTR Name = argv[4];
+    PCWSTR First = *Name ? wcschr(Name + 1, L'\\') : NULL;
+    int Result = 1;
+    if (g_LowerRoot && g_UpperRoot && First && LoadEaFunctions() && g_QueryNamedAttributes) {
+      BOOL ExpectedFast = !wcscmp(argv[5], L"fast");
+      BOOL Fast = TryUpperParentChain(Name, First);
+      SIZE_T DefaultChecked = 0, EnabledChecked = 0;
+      UINT32 DefaultIndex = 0, EnabledIndex = 0;
+      NTSTATUS DefaultStatus = CheckLinkParents(Name, &DefaultIndex, &DefaultChecked);
+      g_BatchUpperParents = TRUE;
+      NTSTATUS EnabledStatus = CheckLinkParents(Name, &EnabledIndex, &EnabledChecked);
+      if (Fast == ExpectedFast && DefaultStatus == EnabledStatus &&
+          DefaultIndex == EnabledIndex && DefaultChecked == EnabledChecked &&
+          (!Fast || (EnabledStatus == STATUS_SUCCESS && !EnabledChecked)))
+        Result = 0;
+      else
+        fwprintf(stderr, L"Upper batch %ls: fast=%d expected=%d status=%08lX/%08lX checked=%zu/%zu\n",
+                 Name, Fast, ExpectedFast, (ULONG)DefaultStatus, (ULONG)EnabledStatus, DefaultChecked, EnabledChecked);
+    }
+    free(g_LowerRoot);
+    free(g_UpperRoot);
+    return Result;
+  }
   if (argc == 6 && !wcscmp(argv[1], L"--parent-batch")) {
     g_LowerRoot = NormalizeRootDir(argv[2]);
     g_UpperRoot = NormalizeRootDir(argv[3]);

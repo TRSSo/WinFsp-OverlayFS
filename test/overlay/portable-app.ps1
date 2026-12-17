@@ -391,6 +391,7 @@ function New-PortableMount([string] $Arm, [string] $Tag, [string] $UpperPath = '
             $mount = Join-Path $WorkDir $name
             $options = @('-l', $lower, '-u', $upper, '-m', $name)
             if ($Arm -eq 'batch') { $options += '--batch-lower-parents' }
+            if ($Arm -eq 'batch-upper') { $options += '--batch-upper-parents' }
             $exe = $OverlayPath
             if ($ProfileExe) {
                 $exe = $ProfileExe

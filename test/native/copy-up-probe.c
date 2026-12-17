@@ -27,7 +27,7 @@ static BOOL FailFindNext, ProbeDelete, DenyDirectoryIds;
 static PCWSTR UnreadableAttributes, LookupPath;
 static DWORD LookupError;
 static HANDLE FailedBasicInfoHandle;
-static BOOL FailCopySourceTime;
+static BOOL FailCopySourceTime, FailCopySourceBasic;
 static PCWSTR DirectoryCollisionPath;
 static BOOL DirectoryCollisionFile;
 
@@ -173,6 +173,10 @@ static DWORD WINAPI TestGetFileAttributes(PCWSTR Path) {
 
 static BOOL WINAPI TestDirectoryInfoByHandle(HANDLE H, FILE_INFO_BY_HANDLE_CLASS Class,
                                                LPVOID Info, DWORD Length) {
+  if (FailCopySourceBasic && Class == FileBasicInfo) {
+    SetLastError(ERROR_NOT_SUPPORTED);
+    return FALSE;
+  }
   if (DenyDirectoryIds && Class == FileIdBothDirectoryRestartInfo) {
     SetLastError(ERROR_NOT_SUPPORTED);
     return FALSE;

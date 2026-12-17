@@ -430,7 +430,7 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
       /* 写打开 => 立即 copy-up */
       R = EnsureUpperParents(FileName);
       if (NT_SUCCESS(R))
-        R = CopyUpPath(Lower, Upper);
+        R = CopyUpPathWithHint(Lower, Upper, !IsDir);
       if (!NT_SUCCESS(R)) {
         free(Upper);
         free(Lower);

@@ -215,7 +215,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 $lowerTime = [IO.File]::GetLastWriteTimeUtc((Join-Path $Lower 'copy-source-time.txt'))
                 $upperTime = [IO.File]::GetLastWriteTimeUtc((Join-Path $Upper 'copy-source-time.txt'))
                 if ($upperTime -ne $lowerTime) { throw "Copy-up did not preserve LastWriteTime: $lowerTime -> $upperTime" }
-                Write-Host "PASS copy-up preserves source timestamps on retry / $Label"
+                Write-Host "PASS copy-up source handle metadata, safe fallback and stale link hint rejection / $Label"
                 & $copyProbe $Lower $Upper 'copy-directory-time'
                 if ($LASTEXITCODE -ne 0) { throw "Directory copy-up metadata check failed: $LASTEXITCODE" }
                 $lowerTime = [IO.Directory]::GetLastWriteTimeUtc((Join-Path $Lower 'copy-directory-time'))

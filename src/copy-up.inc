@@ -1,5 +1,21 @@
 /* 将单个文件或目录从 lower 层 copy-up 到 upper 层 */
-static NTSTATUS CopyUpOne(PCWSTR Lower, PCWSTR Upper) {
+static NTSTATUS CopyUpOne(PCWSTR Lower, PCWSTR Upper, BOOLEAN RegularHint) {
+  if (RegularHint) {
+    HANDLE Sh = OpenCopySource(Lower);
+    if (Sh != INVALID_HANDLE_VALUE) {
+      FILE_BASIC_INFO Basic;
+      if (GetFileInformationByHandleEx(Sh, FileBasicInfo, &Basic, sizeof Basic) &&
+          Basic.FileAttributes &&
+          !(Basic.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        NTSTATUS R = CopyOpenedFile(Lower, Sh, Basic.FileAttributes, &Basic, Upper);
+        CloseHandle(Sh);
+        return R;
+      }
+      CloseHandle(Sh);
+    }
+    /* A hint is not authority: reclassify directories, links and failed
+       queries using the original path, access and error handling. */
+  }
   DWORD LowerAttr = GetFileAttributesW(Lower);
   if (LowerAttr == INVALID_FILE_ATTRIBUTES)
     return W32Err(GetLastError());
@@ -24,7 +40,7 @@ static VOID CopyUpRelease(OVL_COPYUP *Cu) {
 }
 
 /* 并发安全的 copy-up 执行函数 (同路径并发去重) */
-static NTSTATUS CopyUpPath(PCWSTR Lower, PCWSTR Upper) {
+static NTSTATUS CopyUpPathWithHint(PCWSTR Lower, PCWSTR Upper, BOOLEAN RegularHint) {
   OVL_COPYUP *Cu, **Slot;
   BOOLEAN Mine = FALSE;
   EnterCriticalSection(&g_CopyUpCs);
@@ -57,7 +73,7 @@ static NTSTATUS CopyUpPath(PCWSTR Lower, PCWSTR Upper) {
 
   NTSTATUS R;
   if (Mine) {
-    R = CopyUpOne(Lower, Upper);
+    R = CopyUpOne(Lower, Upper, RegularHint);
     EnterCriticalSection(&g_CopyUpCs);
     Cu->Status = R;
     for (Slot = &g_CopyUps; *Slot != Cu; Slot = &(*Slot)->Next)
@@ -71,6 +87,10 @@ static NTSTATUS CopyUpPath(PCWSTR Lower, PCWSTR Upper) {
   }
   CopyUpRelease(Cu);
   return R;
+}
+
+static NTSTATUS CopyUpPath(PCWSTR Lower, PCWSTR Upper) {
+  return CopyUpPathWithHint(Lower, Upper, FALSE);
 }
 
 /* 确保描述符指向的文件在 upper 层可写 (必要时触发 copy-up 并替换句柄) */

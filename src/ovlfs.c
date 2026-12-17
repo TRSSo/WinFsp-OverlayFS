@@ -130,43 +130,20 @@ static BOOLEAN IsMountPathArgument(PCWSTR Text, BOOLEAN AllowStderr) {
   return Text[0] && (Text[0] != L'-' || (AllowStderr && !Text[1]));
 }
 
-/* On Windows the default WinFsp FUSE volume name is not specific to DwarFS.
-   The driver publishes this root-only EA. It is a performance hint, not a
-   reason to trust the result of any subsequent path resolution. */
+/* The default WinFsp FUSE name is generic. A DwarFS mount can explicitly
+   identify itself using -o FileSystemName=DwarFS. Treat this as a hint
+   to try the native query, never as proof of a normal directory chain. */
 static BOOLEAN DetectLowerParentBatch(void) {
-  static const char Marker[] = "user.dwarfs.driver.pid";
-  if (!g_LowerHasEas || !g_QueryNamedAttributes)
+  if (!g_QueryNamedAttributes)
     return FALSE;
-  PBYTE Buffer = malloc(OVL_EA_CAPACITY);
-  if (!Buffer)
+  HANDLE Root = OpenUnderlying(g_LowerRoot, TRUE, FILE_READ_ATTRIBUTES, 0);
+  if (Root == INVALID_HANDLE_VALUE)
     return FALSE;
-  HANDLE Root = OpenUnderlying(g_LowerRoot, TRUE, FILE_READ_EA, 0);
-  ULONG Length = 0;
-  if (Root != INVALID_HANDLE_VALUE) {
-    if (QueryBackingEas(Root, Buffer, OVL_EA_CAPACITY, &Length) != STATUS_SUCCESS)
-      Length = 0;
-    CloseHandle(Root);
-  }
-  const ULONG Header = FIELD_OFFSET(FILE_FULL_EA_INFORMATION, EaName);
-  BOOLEAN Found = FALSE;
-  for (PBYTE P = Buffer; Length >= Header + 1;) {
-    PFILE_FULL_EA_INFORMATION Ea = (PFILE_FULL_EA_INFORMATION)P;
-    ULONG Size = Header + Ea->EaNameLength + 1 + Ea->EaValueLength;
-    if (Size > Length)
-      break;
-    if (Ea->EaNameLength == sizeof Marker - 1 && Ea->EaValueLength &&
-        !memcmp(Ea->EaName, Marker, sizeof Marker)) {
-      Found = TRUE;
-      break;
-    }
-    ULONG Next = Ea->NextEntryOffset;
-    if (Next < Size || Next > Length || (Next & (sizeof(ULONG) - 1)))
-      break;
-    P += Next;
-    Length -= Next;
-  }
-  free(Buffer);
-  return Found;
+  WCHAR Name[32];
+  BOOL Ok = GetVolumeInformationByHandleW(Root, NULL, 0, NULL, NULL, NULL, Name, ARRAYSIZE(Name));
+  CloseHandle(Root);
+  return Ok && (!_wcsicmp(Name, L"DwarFS") || !_wcsicmp(Name, L"FUSE-DwarFS") ||
+                !_wcsicmp(Name, L"WinFsp-FUSE-DwarFS"));
 }
 
 /* 程序主入口，解析参数、初始化 WinFsp 并启动文件系统 */

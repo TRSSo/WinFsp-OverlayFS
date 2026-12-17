@@ -873,7 +873,7 @@ public static class MatrixWinFsp {
     $hash = (Get-FileHash -LiteralPath $image).Hash
     $dwarfsMount = Join-Path $root 'dwarfs-lower'
     $dwarfsReady = Join-Path $dwarfsMount 'config.txt'
-    $dwarfs = Start-Filesystem $dwarfsExe[0].FullName @($image, 'dwarfs-lower', '-o', 'case_insensitive')
+    $dwarfs = Start-Filesystem $dwarfsExe[0].FullName @($image, 'dwarfs-lower', '-o', 'case_insensitive,FileSystemName=DwarFS')
     try {
         Wait-Path $dwarfsReady $dwarfs
         & $copyProbe --parent-batch $dwarfsMount $dwarfsUpper dwarfs '\batch-parent\a\b\entry.txt'

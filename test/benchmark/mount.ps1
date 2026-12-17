@@ -213,7 +213,7 @@ try {
         baseline = Join-Path $WorkDir 'baseline-mount'
         current = Join-Path $WorkDir 'current-mount'
     }
-    $child = Start-BenchProcess $Dwarfs @($image, 'lower', '-o', 'case_insensitive') $WorkDir
+    $child = Start-BenchProcess $Dwarfs @($image, 'lower', '-o', 'case_insensitive,FileSystemName=DwarFS') $WorkDir
     $processes.Add($child)
     Wait-BenchMount $child $mounts.direct
     if (![IO.File]::Exists((Join-Path $mounts.direct 'FILES\D00\F0000.TXT'))) {

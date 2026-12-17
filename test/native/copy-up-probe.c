@@ -656,8 +656,16 @@ int wmain(int argc, wchar_t **argv) {
     g_UpperRoot = NormalizeRootDir(argv[3]);
     BOOL HasMarker = !wcscmp(argv[4], L"dwarfs");
     if (!g_LowerRoot || !g_UpperRoot || !LoadEaFunctions() ||
-        !QueryVolumeFeatures(g_LowerRoot, &g_LowerHasAcls, &g_LowerHasStreams, &g_LowerHasEas) ||
-        DetectLowerParentBatch() != HasMarker)
+        !QueryVolumeFeatures(g_LowerRoot, &g_LowerHasAcls, &g_LowerHasStreams, &g_LowerHasEas))
+      return 1;
+    WCHAR FsName[64] = L"<unavailable>";
+    HANDLE LowerRoot = OpenUnderlying(g_LowerRoot, TRUE, FILE_READ_ATTRIBUTES, 0);
+    if (LowerRoot != INVALID_HANDLE_VALUE) {
+      GetVolumeInformationByHandleW(LowerRoot, NULL, 0, NULL, NULL, NULL, FsName, ARRAYSIZE(FsName));
+      CloseHandle(LowerRoot);
+    }
+    wprintf(L"Parent batching backing volume: %ls\n", FsName);
+    if (DetectLowerParentBatch() != HasMarker)
       return 1;
     if (HasMarker) {
       PWSTR Name = StrDup(argv[5]);

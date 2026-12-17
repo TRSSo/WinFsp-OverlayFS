@@ -65,10 +65,12 @@ ovlfs -u C:\upper -l C:\lower -m O:
 
 Windows 上的 DwarFS 默认区分大小写。作为 OverlayFS 的下层时，使用 [DwarFS 的挂载选项](https://github.com/mhx/dwarfs/blob/main/doc/dwarfs.md#options) `-o case_insensitive`，这样仅改目录大小写后仍可访问下层子文件。镜像内同一目录不能存在仅大小写不同的重名条目。
 
+WinFsp 的 `FileSystemName=DwarFS` 用于标记底层卷。识别到该名称后，OverlayFS 会尝试合并三级及更深路径的底层父目录查询；遇到链接、删除标记或不确定的结果时回退到逐级检查。不指定卷名时仍可挂载，只走原来的逐级检查。
+
 先准备可写的 `C:\upper`，并确保 DwarFS 挂载点 `C:\dwarfs-lower` 尚不存在。在一个窗口挂载镜像：
 
 ```cmd
-dwarfs.exe app.dwarfs C:\dwarfs-lower -o case_insensitive
+dwarfs.exe app.dwarfs C:\dwarfs-lower -o case_insensitive,FileSystemName=DwarFS
 ```
 
 保持该窗口运行，在另一个窗口挂载 OverlayFS：

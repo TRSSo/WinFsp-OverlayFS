@@ -54,6 +54,33 @@ function Test-DeepAncestorVisibility([string] $Mount, [string] $Lower, [string] 
     Write-Host "PASS deep ancestor visibility / $Phase / lower links and recreated upper"
 }
 
+function Test-DeepAncestorModePair([string] $Exe, [string] $WorkDir, [string] $Lower) {
+    foreach ($enabled in @($false, $true)) {
+        $mode = if ($enabled) { 'batch-on' } else { 'batch-off' }
+        $upper = [IO.Directory]::CreateDirectory((Join-Path $WorkDir "ancestor-$mode-upper")).FullName
+        $mount = Join-Path $WorkDir "ancestor-$mode-mount"
+        $ready = Join-Path $mount 'config.txt'
+        $arguments = @('-l', $Lower, '-u', $upper, '-m', $mount)
+        if ($enabled) { $arguments += '--batch-lower-parents' }
+        foreach ($phase in @('write', 'remount')) {
+            $process = Start-Filesystem $Exe $arguments
+            try {
+                Wait-Path $ready $process
+                $missing = Join-Path $mount 'ancestor-probe\walk\deep\last\missing.txt'
+                try {
+                    $null = [IO.File]::ReadAllText($missing)
+                    throw "Deep missing name unexpectedly resolved: $mode"
+                } catch [IO.FileNotFoundException] {}
+                Test-DeepAncestorVisibility $mount $Lower $phase
+            } finally {
+                Stop-Filesystem $process
+                Wait-Path $ready $null -Unmounted
+            }
+        }
+        Write-Host "PASS DwarFS deep ancestor parity / $mode / write and remount"
+    }
+}
+
 function Test-RelativeLinks([string] $Mount, [string] $Upper, [string] $Lower, [string] $Phase) {
     $file = Join-Path $Mount 'alias-file'
     $target = Join-Path $Mount 'link-target\value.txt'

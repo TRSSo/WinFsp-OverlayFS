@@ -447,6 +447,10 @@ try {
     & (Join-Path $PSScriptRoot 'app-launch.ps1') -WorkDir $WorkDir -Mounts $packagedMounts `
         -ResultPath ([IO.Path]::ChangeExtension($ResultPath, '.profile-app-launch.csv'))
 
+    & (Join-Path $PSScriptRoot 'app-mount-startup.ps1') -Dwarfs $Dwarfs -OverlayPath $OverlayPath `
+        -Image $image -WorkDir (Join-Path $WorkDir 'fresh-app') `
+        -ResultPath ([IO.Path]::ChangeExtension($ResultPath, '.profile-app-mount-startup.csv'))
+
     & (Join-Path $PSScriptRoot 'parent-root-change.ps1') -Dwarfs $Dwarfs -MkDwarfs $MkDwarfs `
         -WorkDir (Join-Path $WorkDir 'parent-root-change')
 

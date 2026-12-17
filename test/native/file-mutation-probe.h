@@ -122,7 +122,7 @@ static int TestCopySourceTimeError(void) {
 
   /* A once-regular pathname can now refer to a reparse point. Do not
      materialize the link or its target based on the stale classification. */
-  NTSTATUS R = CopyUpPathWithHint(Link, LinkDestination, TRUE);
+  NTSTATUS R = CopyUpOne(Link, LinkDestination, TRUE);
   if (R != STATUS_NOT_SUPPORTED || GetFileAttributesW(LinkDestination) != INVALID_FILE_ATTRIBUTES) {
     fprintf(stderr, "Copy-up accepted a reparse source with a regular hint: status=0x%08lX\n", (ULONG)R);
     Result = 90;
@@ -130,7 +130,7 @@ static int TestCopySourceTimeError(void) {
   }
 
   FailCopySourceBasic = FailCopySourceTime = TRUE;
-  R = CopyUpPathWithHint(Src, Dst, TRUE);
+  R = CopyUpOne(Src, Dst, TRUE);
   FailCopySourceBasic = FALSE;
   if (R != W32Err(ERROR_READ_FAULT) || GetFileAttributesW(Dst) != INVALID_FILE_ATTRIBUTES) {
     fprintf(stderr, "Copy-up published a file without its source timestamps: status=0x%08lX\n", (ULONG)R);
@@ -139,7 +139,7 @@ static int TestCopySourceTimeError(void) {
   }
   /* Leave only GetFileTime faulted: retry must get timestamps from the
      already opened handle rather than using the legacy timestamp call. */
-  R = CopyUpPathWithHint(Src, Dst, TRUE);
+  R = CopyUpOne(Src, Dst, TRUE);
   if (!NT_SUCCESS(R)) {
     fprintf(stderr, "Copy-up handle-metadata retry failed: status=0x%08lX\n", (ULONG)R);
     Result = 92;

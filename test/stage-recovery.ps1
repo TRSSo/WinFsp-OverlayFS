@@ -46,3 +46,50 @@ function Test-RecoveryBoundary([string] $Upper, [string] $Probe, [string] $Phase
     [IO.File]::Delete($targetFile)
     [IO.Directory]::Delete($target)
 }
+
+# Check live lookup independently of the mount's existing recovery residues.
+function Test-StageDirectoryLookup([string] $Upper, [string] $Probe, [bool] $Junction) {
+    $root = [IO.Directory]::CreateDirectory((Join-Path $Upper 'stage-directory-probe')).FullName
+    $stage = Join-Path $root (Get-CopyStageName)
+    $target = Join-Path $root 'target'
+
+    function Check-Stage([string] $Expected) {
+        & $Probe '--check-stage-directory' $root $Expected
+        if ($LASTEXITCODE -ne 0) { throw "Stage directory lookup failed ($Expected): $LASTEXITCODE" }
+    }
+
+    try {
+        Check-Stage valid
+        Assert-InternalDirectoryAttributes $stage
+        Check-Stage valid
+        [IO.Directory]::Delete($stage)
+
+        [IO.File]::WriteAllText($stage, 'ordinary file')
+        Check-Stage invalid
+        if ([IO.File]::ReadAllText($stage) -cne 'ordinary file') { throw 'Stage lookup changed the file' }
+        [IO.File]::Delete($stage)
+
+        if ($Junction) {
+            $null = [IO.Directory]::CreateDirectory($target)
+            try {
+                $null = [IO.Directory]::CreateDirectory($stage)
+                & $Probe '--link-control' 'raw-set' $stage $target 'dir'
+                if ($LASTEXITCODE -ne 0) { throw 'Could not set up a stage directory junction' }
+                $before = [IO.File]::GetAttributes($target)
+                Check-Stage invalid
+                & $Probe '--link-control' 'raw-check' $stage $target 'dir'
+                if ($LASTEXITCODE -ne 0 -or [IO.File]::GetAttributes($target) -ne $before) {
+                    throw 'Stage lookup altered the junction or its target'
+                }
+            } finally {
+                if ([IO.Directory]::Exists($stage)) { [IO.Directory]::Delete($stage) }
+            }
+        }
+
+        Check-Stage valid
+        Assert-InternalDirectoryAttributes $stage
+        Write-Host 'PASS stage directory lookup revalidates replacements without following a junction'
+    } finally {
+        Remove-Item -LiteralPath $root -Recurse -Force
+    }
+}

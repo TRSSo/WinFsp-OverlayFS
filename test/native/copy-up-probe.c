@@ -612,6 +612,21 @@ int wmain(int argc, wchar_t **argv) {
     return SetMountedDacl(argv[2], argv[3], TRUE, FALSE);
   if (argc == 4 && !wcscmp(argv[1], L"--deny-lower-link-dacl"))
     return SetMountedDacl(argv[2], argv[3], FALSE, TRUE);
+  if (argc == 4 && !wcscmp(argv[1], L"--check-stage-directory")) {
+    g_UpperRoot = NormalizeRootDir(argv[2]);
+    if (!g_UpperRoot)
+      return 1;
+    PWSTR Dir = NULL;
+    NTSTATUS Status = EnsureStageDirectory(&Dir);
+    BOOL Valid = !wcscmp(argv[3], L"valid");
+    BOOL Pass = Valid ? Status == STATUS_SUCCESS && Dir != NULL :
+                       Status == STATUS_INVALID_PARAMETER && Dir == NULL;
+    if (!Pass)
+      fwprintf(stderr, L"Unexpected stage directory status: 0x%08lX\n", (ULONG)Status);
+    free(Dir);
+    free(g_UpperRoot);
+    return !Pass;
+  }
   if (argc == 3 && !wcscmp(argv[1], L"--clean-copy-stages")) {
     g_UpperRoot = NormalizeRootDir(argv[2]);
     if (!g_UpperRoot)

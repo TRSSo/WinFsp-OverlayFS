@@ -34,13 +34,18 @@ $attributeHook = @'
 $implementation = $implementation.Replace($needle, $attributeHook)
 $walkHook = @'
 #ifdef BENCH_PARENT_BATCHED
-  if (BenchTryParentPrefix(Copy, First - Name, Checked)) {
+  BOOL FirstUpperDirectory;
+  if (BenchTryParentPrefix(Copy, First - Name, Checked, &FirstUpperDirectory)) {
     free(Copy);
     return STATUS_SUCCESS;
   }
+  if (FirstUpperDirectory) {
+    Part = Copy + (First - Name) + 1;
+    First = wcschr(First + 1, L'\\');
+  }
 #endif
 '@
-$implementation = $implementation.Replace($walkEntry, $walkHook + [Environment]::NewLine + $walkEntry)
+$implementation = $implementation.Replace($walkEntry, $walkEntry + [Environment]::NewLine + $walkHook)
 $implementation = $walkExit.Replace($implementation, "  BenchEndParentWalk();`n  free(Copy);")
 Set-Content -LiteralPath (Join-Path $variant 'reparse-read.inc') -Encoding utf8NoBOM -NoNewline -Value (
     $helper + [Environment]::NewLine + $implementation)
@@ -88,8 +93,18 @@ try {
             $reader.Dispose()
             throw "Ancestor whiteout leaked a backing child: $arm"
         } catch [IO.DirectoryNotFoundException], [IO.FileNotFoundException] {}
+        $covered = Join-Path $mounts[$arm] 'shadow-parent\a\b\entry.txt'
+        if ([IO.File]::ReadAllText((Join-Path $Lower 'shadow-parent\a\b\entry.txt')) -cne 'lower child') {
+            throw "Missing backing upper-file shadow fixture: $arm"
+        }
+        [IO.File]::WriteAllText((Join-Path $uppers[$arm] 'shadow-parent'), 'upper file, not a directory')
+        try {
+            $reader = [IO.File]::OpenRead($covered)
+            $reader.Dispose()
+            throw "An upper file unexpectedly acted as a directory: $arm"
+        } catch [IO.DirectoryNotFoundException], [IO.FileNotFoundException] {}
     }
-    Write-Host 'PASS parent lookup preserves merged directory links and ancestor whiteouts'
+    Write-Host 'PASS parent lookup preserves merged links, ancestor whiteouts, and upper-file shadowing'
 
     $results = [Collections.Generic.List[object]]::new()
     foreach ($workload in @('batch', 'deep', 'missing')) {

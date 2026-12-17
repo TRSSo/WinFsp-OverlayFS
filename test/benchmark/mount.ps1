@@ -198,6 +198,8 @@ $parentFixture = [IO.Directory]::CreateDirectory((Join-Path $fixture 'parent-que
 [IO.File]::WriteAllText((Join-Path $fixture 'attribute-probe\target\parent-query.txt'), 'direct lower target')
 $parentNested = [IO.Directory]::CreateDirectory((Join-Path $fixture 'attribute-probe\target\nested')).FullName
 [IO.File]::WriteAllText((Join-Path $parentNested 'parent-query.txt'), 'direct nested target')
+$shadowParent = [IO.Directory]::CreateDirectory((Join-Path $fixture 'shadow-parent\a\b')).FullName
+[IO.File]::WriteAllText((Join-Path $shadowParent 'entry.txt'), 'lower child')
 $metadata = [IO.Directory]::CreateDirectory((Join-Path $fixture 'meta-query')).FullName
 [IO.File]::WriteAllText((Join-Path $metadata 'value.bin'), 'metadata payload')
 & $MkDwarfs -i $fixture -o $image '--chmod=u+wx' "--set-owner=$FixtureOwner" "--set-group=$FixtureOwner"

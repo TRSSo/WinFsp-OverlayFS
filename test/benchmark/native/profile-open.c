@@ -364,10 +364,12 @@ static NTSTATUS ProfileRead(FSP_FILE_SYSTEM *Fs, PVOID Context, PVOID Buffer,
 
 /* Inclusive callback timings; underlying API buckets are subdivisions,
    not additional elapsed time. The production build does not wrap these. */
+static FSP_FILE_SYSTEM_INTERFACE SaveCallbacks;
+
 #define PROFILE_SAVE_STATUS(Name, Bucket, Arguments, Parameters) \
   static NTSTATUS Profile##Name Arguments { \
     LONGLONG Start = Begin(); \
-    NTSTATUS R = Ovl##Name Parameters; \
+    NTSTATUS R = SaveCallbacks.Name Parameters; \
     Record(Bucket, Start); \
     return R; \
   }
@@ -418,13 +420,13 @@ PROFILE_SAVE_STATUS(SetBasicInfo, CallbackSetBasic,
 
 static VOID ProfileCleanup(FSP_FILE_SYSTEM *Fs, PVOID Context, PCWSTR Name, ULONG Flags) {
   LONGLONG Start = Begin();
-  OvlCleanup(Fs, Context, Name, Flags);
+  SaveCallbacks.Cleanup(Fs, Context, Name, Flags);
   Record(CallbackCleanup, Start);
 }
 
 static VOID ProfileCloseContext(FSP_FILE_SYSTEM *Fs, PVOID Context) {
   LONGLONG Start = Begin();
-  OvlClose(Fs, Context);
+  SaveCallbacks.Close(Fs, Context);
   Record(CallbackClose, Start);
 }
 
@@ -468,7 +470,7 @@ static NTSTATUS NTAPI ProfileNativeParent(POBJECT_ATTRIBUTES Object, OVL_BASIC_A
 static NTSTATUS ProfileFsCreate(PWSTR Device, const FSP_FSCTL_VOLUME_PARAMS *Params,
                                 const FSP_FILE_SYSTEM_INTERFACE *Original, FSP_FILE_SYSTEM **Fs) {
   static FSP_FILE_SYSTEM_INTERFACE Wrapped;
-  Wrapped = *Original;
+  SaveCallbacks = Wrapped = *Original;
   Wrapped.Open = ProfileOpen;
   Wrapped.GetSecurityByName = ProfileSecurityByName;
   Wrapped.Read = ProfileRead;

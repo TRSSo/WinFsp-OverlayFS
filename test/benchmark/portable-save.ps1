@@ -10,7 +10,7 @@ function Get-SaveSample([string] $Arm, [string] $Size, [string] $Original, [int]
     $name = Get-SaveBenchDocument $Original.Length $Round
     $file = Join-Path $relative $name
     $backing = Join-Path $State.Upper $file
-    $onOverlay = $Arm -ne 'native-ntfs'
+    $onOverlay = $Arm.StartsWith('overlay-', [StringComparison]::Ordinal)
     $app = Open-PortableEditor $State.Mount $settings -Name $name -Length $Original.Length
     $done = $false
     try {
@@ -43,14 +43,16 @@ function Get-SaveSample([string] $Arm, [string] $Size, [string] $Original, [int]
     }
 }
 
-$arms = @('native-ntfs', 'overlay-ntfs', 'overlay-memfs')
+$arms = @('native-ntfs', 'overlay-ntfs', 'native-memfs', 'overlay-memfs')
 $samples = [Collections.Generic.List[object]]::new()
-Invoke-Memfs 'save-bench-memfs' -Body {
-    param($Upper)
-    $states = @{ 'native-ntfs' = @{ Mount = $native; Upper = $native } }
+function Invoke-SaveBenchArms([string] $DirectMemory, [string] $OverlayUpper) {
+    $states = @{
+        'native-ntfs' = @{ Mount = $native; Upper = $native }
+        'native-memfs' = @{ Mount = $DirectMemory; Upper = $DirectMemory }
+    }
     try {
         $states['overlay-ntfs'] = New-PortableMount 'default' 'save-bench-ntfs'
-        $states['overlay-memfs'] = New-PortableMount 'default' 'save-bench-memory' $Upper
+        $states['overlay-memfs'] = New-PortableMount 'default' 'save-bench-memory' $OverlayUpper
         foreach ($size in $saveBenchPayloads.Keys) {
             foreach ($round in 0..5) {
                 for ($slot = 0; $slot -lt $arms.Count; ++$slot) {
@@ -60,12 +62,48 @@ Invoke-Memfs 'save-bench-memfs' -Body {
                 }
             }
         }
+        & (Join-Path $PSScriptRoot 'portable-save-query.ps1') -States $states -Arms $arms `
+            -ResultPath ($Path -replace '\.csv
     } finally {
         try { Remove-PortableMount $states['overlay-memfs'] }
         finally { Remove-PortableMount $states['overlay-ntfs'] }
     }
 }
-if ($samples.Count -ne 30) { throw "Expected 30 portable save samples, got $($samples.Count)" }
+
+# Separate direct MemFS contents from the overlay upper; neither arm can
+# see or accidentally overwrite the other's output.
+Invoke-Memfs 'save-bench-direct-memory' -Body {
+    param($directMemory)
+    Copy-Item -LiteralPath (Join-Path $fixture 'portable') -Destination $directMemory -Recurse -Force
+    Invoke-Memfs 'save-bench-memfs' -Body {
+        param($overlayUpper)
+        Invoke-SaveBenchArms $directMemory $overlayUpper
+    }
+}
+if ($samples.Count -ne 40) { throw "Expected 40 portable save samples, got $($samples.Count)" }
+$samples | Export-Csv -LiteralPath $Path -NoTypeInformation
+foreach ($sample in $samples) {
+    Write-Host ('PORTABLE-SAVE {0} {1} round={2} app_ms={3:F3} first_save_ms={4:F3} overwrite_ms={5:F3}' -f
+        $sample.arm, $sample.size, $sample.round, $sample.app_ms, $sample.first_save_ms, $sample.overwrite_ms)
+}
+, '-query.csv')
+    } finally {
+        try { Remove-PortableMount $states['overlay-memfs'] }
+        finally { Remove-PortableMount $states['overlay-ntfs'] }
+    }
+}
+
+# Separate direct MemFS contents from the overlay upper; neither arm can
+# see or accidentally overwrite the other's output.
+Invoke-Memfs 'save-bench-direct-memory' -Body {
+    param($directMemory)
+    Copy-Item -LiteralPath (Join-Path $fixture 'portable') -Destination $directMemory -Recurse -Force
+    Invoke-Memfs 'save-bench-memfs' -Body {
+        param($overlayUpper)
+        Invoke-SaveBenchArms $directMemory $overlayUpper
+    }
+}
+if ($samples.Count -ne 40) { throw "Expected 40 portable save samples, got $($samples.Count)" }
 $samples | Export-Csv -LiteralPath $Path -NoTypeInformation
 foreach ($sample in $samples) {
     Write-Host ('PORTABLE-SAVE {0} {1} round={2} app_ms={3:F3} first_save_ms={4:F3} overwrite_ms={5:F3}' -f

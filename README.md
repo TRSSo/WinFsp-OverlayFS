@@ -15,6 +15,8 @@
 若底层文件只在底层存在，改名需要先复制到上层。底层所有者（例如 `SYSTEM`）不能由当前进程赋给上层副本时，操作返回 `ERROR_INVALID_OWNER`（`0x8007051B`）；不会自动换所有者、放宽 ACL 或启用还原权限。验证改名时可使用当前用户自己创建的底层测试文件，无需修改系统安装文件的权限。
 - **未实现特性**: SACL / 审计规则、未列出的系统重解析标签、硬链接 (Hard Links)。挂载不声明 WinFsp 的 `WslFeatures`，因此不提供 WSL 的 `FileStatInformation` / `FileStatLxInformation` 查询；常规文件属性和 EA 查询不受影响。
 
+用 DwarFS 做单用户便携应用镜像时，可以在 Windows 挂载镜像时传入 WinFsp-FUSE 选项 `-o case_insensitive,uid=-1,gid=-1`，把镜像中呈现的所有者和组映射到启动 DwarFS 的账户，再用同一个账户启动 OverlayFS。这个映射不改原文件、镜像或宿主 ACL，不适用于要保留原多用户所有权的备份。构建镜像时可用 `mkdwarfs --chmod=u+w` 为镜像内的所有者保留写权限位；DwarFS 仍只读，改动写到 OverlayFS 上层。
+
 ### 可选的 POSIX 删除和重命名
 
 默认不启用。传入 `--posix` 后，可对普通文件、空目录、符号链接及 junction 使用扩展 POSIX 删除，也可对普通文件使用扩展 POSIX 重命名（含替换），或对仅存在于上层的普通目录使用按句柄、不替换目标的 POSIX 重命名。名字可在旧句柄关闭前重用，旧文件句柄不会指向新对象。删除链接不跟随目标，下层仍保持只读。命名流（ADS）、NFS 和第三方重解析记录不支持 POSIX 删除；普通操作仍可用。上层卷必须声明支持 POSIX 删除和重命名，否则挂载会报错，不会静默降级。

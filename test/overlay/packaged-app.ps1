@@ -28,6 +28,7 @@ function New-PackagedAppFixture([string] $Seed, [string] $BuildDir) {
     }
     [IO.File]::WriteAllText((Join-Path $assets.FullName 'message.txt'), 'dwarfs asset')
     [IO.File]::WriteAllText((Join-Path $folder 'settings.ini'), 'factory')
+    [IO.File]::WriteAllText((Join-Path $folder 'owner-rename.txt'), 'mapped-owner fixture')
     [IO.File]::WriteAllText((Join-Path $folder 'settings-atomic.ini'), 'factory')
     [IO.File]::WriteAllText((Join-Path $folder 'settings-replaced.ini'), 'factory')
     [IO.File]::WriteAllText((Join-Path $folder 'settings-interrupted.ini'), 'factory')

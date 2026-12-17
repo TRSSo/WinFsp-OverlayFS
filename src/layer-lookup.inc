@@ -100,6 +100,7 @@ static BOOLEAN LoadEaFunctions(void) {
   g_QueryEa = (OVL_QUERY_EA)GetProcAddress(Nt, "NtQueryEaFile");
   g_SetEa = (OVL_SET_EA)GetProcAddress(Nt, "NtSetEaFile");
   g_QueryInfo = (OVL_QUERY_INFO)GetProcAddress(Nt, "NtQueryInformationFile");
+  g_QueryNamedAttributes = (OVL_QUERY_NAMED_ATTRS)GetProcAddress(Nt, "NtQueryAttributesFile");
   g_QueryDirectory = (OVL_QUERY_DIRECTORY)GetProcAddress(Nt, "NtQueryDirectoryFile");
   g_NtCreate = (OVL_NT_CREATE)GetProcAddress(Nt, "NtCreateFile");
   g_UpcaseChar = (OVL_UPCASE_CHAR)GetProcAddress(Nt, "RtlUpcaseUnicodeChar");

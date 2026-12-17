@@ -130,6 +130,45 @@ static BOOLEAN IsMountPathArgument(PCWSTR Text, BOOLEAN AllowStderr) {
   return Text[0] && (Text[0] != L'-' || (AllowStderr && !Text[1]));
 }
 
+/* On Windows the default WinFsp FUSE volume name is not specific to DwarFS.
+   The driver publishes this root-only EA. It is a performance hint, not a
+   reason to trust the result of any subsequent path resolution. */
+static BOOLEAN DetectLowerParentBatch(void) {
+  static const char Marker[] = "user.dwarfs.driver.pid";
+  if (!g_LowerHasEas || !g_QueryNamedAttributes)
+    return FALSE;
+  PBYTE Buffer = malloc(OVL_EA_CAPACITY);
+  if (!Buffer)
+    return FALSE;
+  HANDLE Root = OpenUnderlying(g_LowerRoot, TRUE, FILE_READ_EA, 0);
+  ULONG Length = 0;
+  if (Root != INVALID_HANDLE_VALUE) {
+    if (QueryBackingEas(Root, Buffer, OVL_EA_CAPACITY, &Length) != STATUS_SUCCESS)
+      Length = 0;
+    CloseHandle(Root);
+  }
+  const ULONG Header = FIELD_OFFSET(FILE_FULL_EA_INFORMATION, EaName);
+  BOOLEAN Found = FALSE;
+  for (PBYTE P = Buffer; Length >= Header + 1;) {
+    PFILE_FULL_EA_INFORMATION Ea = (PFILE_FULL_EA_INFORMATION)P;
+    ULONG Size = Header + Ea->EaNameLength + 1 + Ea->EaValueLength;
+    if (Size > Length)
+      break;
+    if (Ea->EaNameLength == sizeof Marker - 1 && Ea->EaValueLength &&
+        !memcmp(Ea->EaName, Marker, sizeof Marker)) {
+      Found = TRUE;
+      break;
+    }
+    ULONG Next = Ea->NextEntryOffset;
+    if (Next < Size || Next > Length || (Next & (sizeof(ULONG) - 1)))
+      break;
+    P += Next;
+    Length -= Next;
+  }
+  free(Buffer);
+  return Found;
+}
+
 /* 程序主入口，解析参数、初始化 WinFsp 并启动文件系统 */
 int wmain(int argc, wchar_t **argv) {
   setlocale(LC_ALL, ".UTF-8");
@@ -233,6 +272,8 @@ int wmain(int argc, wchar_t **argv) {
     fprintf(stderr, "Unable to load native file operations\n");
     return 1;
   }
+
+  g_BatchLowerParents = DetectLowerParentBatch();
 
   if (EnablePosix) {
     DWORD Flags = 0;

@@ -26,6 +26,20 @@ function Write-WindowsTestSummary([string] $Path, [hashtable] $Report, [string] 
         $lines.Add('')
     }
 
+    if ($Report.Portable.Count) {
+        $lines.Add('### Portable Notepad++ (DwarFS → NTFS)')
+        $lines.Add('')
+        $lines.Add('| Parent lookup | Check | Result | Failure detail |')
+        $lines.Add('| --- | --- | --- | --- |')
+        foreach ($row in $Report.Portable) {
+            $detail = if ($row.Detail) { ConvertTo-SummaryCell $row.Detail } else { '—' }
+            $lines.Add("| $($row.Mode) | $($row.Phase) | $($row.Status) | $detail |")
+        }
+        $lines.Add('')
+        $portablePassed = @($Report.Portable | Where-Object Status -eq 'Passed').Count
+        Write-Host "Portable Notepad++ summary written: $portablePassed/$($Report.Portable.Count) executed checks passed"
+    }
+
     if ($Report.WinFsp.Count) {
         $lines.Add('### WinFsp external mount suites')
         $lines.Add('')

@@ -9,6 +9,7 @@ $report = @{
     Matrix = [Collections.Generic.List[object]]::new()
     WinFsp = [Collections.Generic.List[object]]::new()
     Inventory = $null
+    Portable = [Collections.Generic.List[object]]::new()
 }
 $stage = 'CI download checks'
 $failure = $null

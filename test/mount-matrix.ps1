@@ -933,6 +933,7 @@ public static class MatrixWinFsp {
     if ($Benchmark) {
         $portable.ResultPath = Join-Path $env:GITHUB_WORKSPACE 'windows-mount-bench.profile-portable-app.csv'
     }
+    if ($CiSummary) { $portable.CheckReport = $CiSummary.Portable }
     & (Join-Path $PSScriptRoot 'overlay/portable-app.ps1') @portable
 
     if ($Benchmark) {

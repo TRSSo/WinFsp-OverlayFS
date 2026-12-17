@@ -3,14 +3,19 @@
 #include <windows.h>
 #include <winternl.h>
 #include <stdio.h>
+#include <sddl.h>
 #include <string.h>
 #include <wchar.h>
 
 typedef NTSTATUS (NTAPI *OPEN_NATIVE)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES,
                                      PIO_STATUS_BLOCK, ULONG, ULONG);
 typedef ULONG (NTAPI *TO_WIN32)(NTSTATUS);
+typedef NTSTATUS (NTAPI *QUERY_INFO)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG,
+                                      FILE_INFORMATION_CLASS);
 static OPEN_NATIVE NtOpen;
 static TO_WIN32 ToWin32;
+static QUERY_INFO QueryInfo;
+static DWORD SecurityAccess = READ_CONTROL;
 static const DWORD Share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 enum { Paths = 32, Queries = 256, Rounds = 5 };
 
@@ -66,12 +71,23 @@ static HANDLE Open(API Api, OPEN_PATH *Path, HANDLE Root, BOOL Security, DWORD *
      target; synchronous non-directory data or overlapped security open. */
   ULONG Options = 0x00200000 | (Security ? 0x00004000 : 0x00000020 | 0x00000040);
   IO_STATUS_BLOCK Io = {0};
+  if (Security)
+    Access = SecurityAccess;
   NTSTATUS R = NtOpen(&File, Access, &Object, &Io, Share, Options);
   *Error = R < 0 ? ToWin32(R) : ERROR_SUCCESS;
   return R < 0 ? INVALID_HANDLE_VALUE : File;
 }
 
+static BOOL QueryAccess(HANDLE File, DWORD *Access) {
+  IO_STATUS_BLOCK Io = {0};
+  return QueryInfo(File, &Io, Access, sizeof *Access, (FILE_INFORMATION_CLASS)8) == 0 &&
+         Io.Information == sizeof *Access;
+}
+
 static BOOL MatchHandles(HANDLE A, HANDLE B, BOOL Security, DWORD ExpectedAttr) {
+  DWORD AccessA, AccessB;
+  if (!QueryAccess(A, &AccessA) || !QueryAccess(B, &AccessB) || AccessA != AccessB)
+    return FALSE;
   FILE_ATTRIBUTE_TAG_INFO TagA, TagB;
   BY_HANDLE_FILE_INFORMATION InfoA, InfoB;
   BOOL GotTagA = GetFileInformationByHandleEx(A, FileAttributeTagInfo, &TagA, sizeof TagA);
@@ -88,9 +104,15 @@ static BOOL MatchHandles(HANDLE A, HANDLE B, BOOL Security, DWORD ExpectedAttr) 
     BYTE AclA[4096], AclB[4096];
     DWORD LenA, LenB;
     DWORD Mask = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
-    return GetKernelObjectSecurity(A, Mask, AclA, sizeof AclA, &LenA) &&
-           GetKernelObjectSecurity(B, Mask, AclB, sizeof AclB, &LenB) &&
-           LenA == LenB && !memcmp(AclA, AclB, LenA);
+    PWSTR TextA = NULL, TextB = NULL;
+    BOOL Same = GetKernelObjectSecurity(A, Mask, AclA, sizeof AclA, &LenA) &&
+                GetKernelObjectSecurity(B, Mask, AclB, sizeof AclB, &LenB) &&
+                ConvertSecurityDescriptorToStringSecurityDescriptorW(AclA, SDDL_REVISION_1, Mask, &TextA, NULL) &&
+                ConvertSecurityDescriptorToStringSecurityDescriptorW(AclB, SDDL_REVISION_1, Mask, &TextB, NULL) &&
+                !wcscmp(TextA, TextB);
+    LocalFree(TextA);
+    LocalFree(TextB);
+    return Same;
   }
   BYTE DataA[128], DataB[128];
   DWORD LenA, LenB;
@@ -115,6 +137,23 @@ static int Benchmark(PCWSTR RootName, HANDLE Root, const WORKLOAD *Work, LONGLON
         (!Work->Missing && Win == INVALID_HANDLE_VALUE)) {
       fwprintf(stderr, L"Unexpected Win32 backing-open fixture: %ls error=%lu\n", Names[i].Win32, WinError);
       return 3;
+    }
+    if (Work->Security && Win != INVALID_HANDLE_VALUE) {
+      DWORD Access;
+      if (!QueryAccess(Win, &Access) || (Access & ~FILE_GENERIC_READ) || !(Access & READ_CONTROL)) {
+        fprintf(stderr, "Unexpected access on the Win32 security handle: %s\n", Work->Label);
+        CloseHandle(Win);
+        return 6;
+      }
+      if (i == 0) {
+        /* CreateFileW may request extra read-only rights for this mode.
+           Match what its handle actually received before timing alternatives. */
+        SecurityAccess = Access;
+        fprintf(stderr, "BACKING-OPEN Win32 granted access %s=0x%08lx\n", Work->Label, SecurityAccess);
+      } else if (Access != SecurityAccess) {
+        CloseHandle(Win);
+        return 7;
+      }
     }
     for (API Api = Absolute; Api < ApiCount; Api++) {
       if (!Comparable[Api])
@@ -167,8 +206,9 @@ int wmain(int argc, wchar_t **argv) {
   HMODULE Nt = GetModuleHandleW(L"ntdll.dll");
   NtOpen = (OPEN_NATIVE)GetProcAddress(Nt, "NtOpenFile");
   ToWin32 = (TO_WIN32)GetProcAddress(Nt, "RtlNtStatusToDosError");
+  QueryInfo = (QUERY_INFO)GetProcAddress(Nt, "NtQueryInformationFile");
   LARGE_INTEGER Frequency;
-  if (!NtOpen || !ToWin32 || !QueryPerformanceFrequency(&Frequency))
+  if (!NtOpen || !ToWin32 || !QueryInfo || !QueryPerformanceFrequency(&Frequency))
     return 2;
   HANDLE Root = CreateFileW(argv[1], FILE_TRAVERSE | FILE_READ_ATTRIBUTES, Share, NULL,
                             OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);

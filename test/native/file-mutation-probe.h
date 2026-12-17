@@ -112,27 +112,45 @@ static int TestCopySourceTimeError(void) {
   const WCHAR Name[] = L"\\copy-source-time.txt";
   PWSTR Src = StrCat2(g_LowerRoot, Name);
   PWSTR Dst = StrCat2(g_UpperRoot, Name);
-  if (!Src || !Dst)
-    return 89;
+  PWSTR Link = StrCat2(g_LowerRoot, L"\\alias-file");
+  PWSTR LinkDestination = StrCat2(g_UpperRoot, L"\\copy-source-stale-hint.txt");
+  int Result = 0;
+  if (!Src || !Dst || !Link || !LinkDestination) {
+    Result = 89;
+    goto done;
+  }
 
-  DWORD Attr = GetFileAttributesW(Src);
-  if (Attr == INVALID_FILE_ATTRIBUTES)
-    return 90;
-  FailCopySourceTime = TRUE;
-  NTSTATUS R = CopyFileRaw(Src, Attr, Dst);
-  FailCopySourceTime = FALSE;
+  /* A once-regular pathname can now refer to a reparse point. Do not
+     materialize the link or its target based on the stale classification. */
+  NTSTATUS R = CopyUpOne(Link, LinkDestination, TRUE);
+  if (R != STATUS_NOT_SUPPORTED || GetFileAttributesW(LinkDestination) != INVALID_FILE_ATTRIBUTES) {
+    fprintf(stderr, "Copy-up accepted a reparse source with a regular hint: status=0x%08lX\n", (ULONG)R);
+    Result = 90;
+    goto done;
+  }
+
+  FailCopySourceBasic = FailCopySourceTime = TRUE;
+  R = CopyUpOne(Src, Dst, TRUE);
+  FailCopySourceBasic = FALSE;
   if (R != W32Err(ERROR_READ_FAULT) || GetFileAttributesW(Dst) != INVALID_FILE_ATTRIBUTES) {
     fprintf(stderr, "Copy-up published a file without its source timestamps: status=0x%08lX\n", (ULONG)R);
-    return 91;
+    Result = 91;
+    goto done;
   }
-  R = CopyFileRaw(Src, Attr, Dst);
-  free(Src);
-  free(Dst);
+  /* Leave only GetFileTime faulted: retry must get timestamps from the
+     already opened handle rather than using the legacy timestamp call. */
+  R = CopyUpOne(Src, Dst, TRUE);
   if (!NT_SUCCESS(R)) {
-    fprintf(stderr, "Copy-up retry failed: status=0x%08lX\n", (ULONG)R);
-    return 92;
+    fprintf(stderr, "Copy-up handle-metadata retry failed: status=0x%08lX\n", (ULONG)R);
+    Result = 92;
   }
-  return 0;
+done:
+  FailCopySourceBasic = FailCopySourceTime = FALSE;
+  free(LinkDestination);
+  free(Link);
+  free(Dst);
+  free(Src);
+  return Result;
 }
 
 static int TestAppendInterleaving(BOOL Async) {

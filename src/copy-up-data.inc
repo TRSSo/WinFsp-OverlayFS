@@ -350,24 +350,19 @@ done:
 }
 
 /* 底层文件数据流复制 (用于 copy-up) */
-static NTSTATUS CopyFileRaw(PCWSTR Src, DWORD SrcAttr, PCWSTR Dst) {
-  NTSTATUS R = STATUS_SUCCESS;
-  HANDLE Sh = CreateFileW(
-      Src, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-      0, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT, 0);
-  if (Sh == INVALID_HANDLE_VALUE)
-    return W32Err(GetLastError());
-  FILETIME C, A, W;
-  if (!GetFileTime(Sh, &C, &A, &W)) {
-    R = W32Err(GetLastError());
-    CloseHandle(Sh);
-    return R;
-  }
+static HANDLE OpenCopySource(PCWSTR Src) {
+  return CreateFileW(Src, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                     NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+}
+
+/* The caller owns the source handle and its read position. */
+static NTSTATUS CopyOpenedFile(PCWSTR Src, HANDLE Sh, DWORD SrcAttr,
+                               const FILE_BASIC_INFO *Times, PCWSTR Dst) {
+  NTSTATUS R;
   SECURITY_DESCRIPTOR Sd;
   PVOID Backing;
   R = GetCopySecurity(Src, Sh, &Sd, &Backing);
   if (!NT_SUCCESS(R)) {
-    CloseHandle(Sh);
     return R;
   }
   SECURITY_ATTRIBUTES Sa = {sizeof Sa, &Sd, FALSE};
@@ -376,7 +371,6 @@ static NTSTATUS CopyFileRaw(PCWSTR Src, DWORD SrcAttr, PCWSTR Dst) {
   R = CreateCopyStage(&Sa, &Dh, &StagePath);
   free(Backing);
   if (!NT_SUCCESS(R)) {
-    CloseHandle(Sh);
     return R;
   }
   PVOID Buf = malloc(COPY_BUF_SIZE);
@@ -390,10 +384,8 @@ static NTSTATUS CopyFileRaw(PCWSTR Src, DWORD SrcAttr, PCWSTR Dst) {
   free(StagePath);
   free(Buf);
   if (NT_SUCCESS(R)) {
-    FILE_BASIC_INFO Info = {0};
-    Info.CreationTime.QuadPart = ((UINT64)C.dwHighDateTime << 32) | C.dwLowDateTime;
-    Info.LastAccessTime.QuadPart = ((UINT64)A.dwHighDateTime << 32) | A.dwLowDateTime;
-    Info.LastWriteTime.QuadPart = ((UINT64)W.dwHighDateTime << 32) | W.dwLowDateTime;
+    FILE_BASIC_INFO Info = *Times;
+    Info.ChangeTime.QuadPart = 0;
     Info.FileAttributes = SrcAttr & (FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN |
         FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_ATTRIBUTE_OFFLINE);
     if (!Info.FileAttributes)
@@ -416,7 +408,23 @@ static NTSTATUS CopyFileRaw(PCWSTR Src, DWORD SrcAttr, PCWSTR Dst) {
     }
   }
   CloseHandle(Dh);
-  CloseHandle(Sh);
   return R;
 }
 
+static NTSTATUS CopyFileRaw(PCWSTR Src, DWORD SrcAttr, PCWSTR Dst) {
+  HANDLE Sh = OpenCopySource(Src);
+  if (Sh == INVALID_HANDLE_VALUE)
+    return W32Err(GetLastError());
+  FILETIME C, A, W;
+  NTSTATUS R;
+  if (GetFileTime(Sh, &C, &A, &W)) {
+    FILE_BASIC_INFO Times = {0};
+    Times.CreationTime.QuadPart = ((UINT64)C.dwHighDateTime << 32) | C.dwLowDateTime;
+    Times.LastAccessTime.QuadPart = ((UINT64)A.dwHighDateTime << 32) | A.dwLowDateTime;
+    Times.LastWriteTime.QuadPart = ((UINT64)W.dwHighDateTime << 32) | W.dwLowDateTime;
+    R = CopyOpenedFile(Src, Sh, SrcAttr, &Times, Dst);
+  } else
+    R = W32Err(GetLastError());
+  CloseHandle(Sh);
+  return R;
+}

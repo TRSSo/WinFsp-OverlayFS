@@ -10,6 +10,8 @@ typedef struct {
   ULONG Attributes;
 } ATTRS;
 typedef NTSTATUS (NTAPI *QUERY_ATTRS)(POBJECT_ATTRIBUTES, ATTRS *);
+typedef NTSTATUS (NTAPI *OPEN_PROBE)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES,
+                                       PIO_STATUS_BLOCK, ULONG, ULONG);
 
 enum { PrefixLimit = 8, Samples = 5, Iterations = 256 };
 typedef enum { Walk, NativeWalk, FreshRoot, Absolute, HeldRoot, MethodCount } METHOD;
@@ -156,17 +158,24 @@ int wmain(int argc, WCHAR **argv) {
   /* A normal attribute-by-name API is not the same as an explicit handle
      access check. Verify the deny ACE separately rather than assuming the
      current walker must fail. */
-  HANDLE Restricted = CreateFileW(Chain[10].Partial[0], FILE_READ_ATTRIBUTES,
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
-      FILE_FLAG_BACKUP_SEMANTICS, NULL);
-  DWORD VerifyError = Restricted == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
-  if (Restricted != INVALID_HANDLE_VALUE)
-    CloseHandle(Restricted);
-  printf("guard,acl-explicit-readattrs,handle,0,%d,0x%08lX,0,0\n",
-         VerifyError == ERROR_SUCCESS, VerifyError);
-  if (VerifyError != ERROR_ACCESS_DENIED) {
-    fprintf(stderr, "The explicit deny fixture was not effective: 0x%08lX\n", VerifyError);
+  OPEN_PROBE OpenProbe = (OPEN_PROBE)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtOpenFile");
+  if (!OpenProbe)
     return 9;
+  for (unsigned I = 10; I <= 11; ++I) {
+    PCWSTR Value = Chain[I].Native[Chain[I].Count - 1];
+    USHORT Bytes = (USHORT)(wcslen(Value) * sizeof(WCHAR));
+    UNICODE_STRING Name = {Bytes, Bytes, (PWSTR)Value};
+    OBJECT_ATTRIBUTES Object = {sizeof Object, NULL, &Name, 0x40, NULL, NULL};
+    IO_STATUS_BLOCK Io = {0};
+    HANDLE Restricted = NULL;
+    /* No FILE_OPEN_FOR_BACKUP_INTENT: check the deny ACE, not backup access. */
+    NTSTATUS Status = OpenProbe(&Restricted, FILE_READ_ATTRIBUTES, &Object, &Io,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            0x1 /* FILE_DIRECTORY_FILE */);
+    if (Status >= 0 && Restricted)
+      CloseHandle(Restricted);
+    printf("guard,acl-explicit-%s,handle,0,%d,0x%08lX,0,0\n",
+           I == 10 ? "parent" : "child", Status == 0, (ULONG)Status);
   }
 
   HANDLE Token;

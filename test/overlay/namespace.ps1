@@ -1,3 +1,10 @@
+function Assert-InternalDirectoryAttributes([string] $Path) {
+    $expected = [IO.FileAttributes]'Directory, Hidden, System'
+    if (([IO.File]::GetAttributes($Path) -band $expected) -ne $expected) {
+        throw "Internal directory lacks Hidden or System: $Path"
+    }
+}
+
 function Test-NtfsFixtures([string] $Mount, [string] $Upper, [string] $Lower) {
     # The merged parent may exist in only one layer.
     $upperParent = Join-Path $Upper 'lookup-upper-only'
@@ -143,17 +150,25 @@ function Test-NtfsFixtures([string] $Mount, [string] $Upper, [string] $Lower) {
     $physicalMarkers = Join-Path $upperMarker $internal
     New-Item -ItemType Directory -Path $lowerMarker | Out-Null
     foreach ($leaf in $leaves) {
+      if ($leaf -eq $leaves[1]) {
+        # Simulate an existing whiteout directory without these attributes.
+        [IO.File]::SetAttributes($physicalMarkers, [IO.FileAttributes]::Directory)
+      }
       $lowerFile = [IO.Path]::Combine($lowerMarker, $leaf)
       $mergedFile = [IO.Path]::Combine($mergedMarker, $leaf)
       [IO.File]::WriteAllText($lowerFile, 'lower, unchanged')
       if ([IO.File]::ReadAllText($mergedFile) -ne 'lower, unchanged') { throw 'Lower file could not be read' }
       [IO.File]::Delete($mergedFile)
+      Assert-InternalDirectoryAttributes $physicalMarkers
       $marker = [IO.FileInfo]::new([IO.Path]::Combine($physicalMarkers, $leaf))
       if (!$marker.Exists -or $marker.Length -ne 0 -or
           !($marker.Attributes -band [IO.FileAttributes]::Hidden) -or
           [IO.File]::Exists($mergedFile) -or [IO.File]::ReadAllText($lowerFile) -ne 'lower, unchanged') {
         throw "Wrong marker layout or overlay visibility (name length $($leaf.Length))"
       }
+    }
+    if ([IO.File]::GetAttributes($upperMarker) -band [IO.FileAttributes]'Hidden, System') {
+      throw 'The ordinary parent of a whiteout directory must not be hidden'
     }
     if ([IO.Directory]::GetFileSystemEntries($upperMarker).Length -ne 1 -or
         [IO.Directory]::GetFileSystemEntries($physicalMarkers).Length -ne 2 -or

@@ -55,6 +55,27 @@ static VOID CleanLinkStage(PCWSTR Path) {
     CloseHandle(H);
 }
 
+/* Only decorate private backing directories. Attribute permissions are
+   independent of add-file permissions, so failure must not block writes. */
+static VOID HideInternalDirectory(PCWSTR Path, DWORD Attr) {
+  const DWORD Mask = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
+  if ((Attr & Mask) == Mask)
+    return;
+  HANDLE H = OpenUnderlying(Path, TRUE, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+                            FILE_OPEN_REPARSE_POINT);
+  if (H == INVALID_HANDLE_VALUE)
+    return;
+  FILE_ATTRIBUTE_TAG_INFO Tag;
+  if (GetFileInformationByHandleEx(H, FileAttributeTagInfo, &Tag, sizeof Tag) &&
+      (Tag.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ==
+          FILE_ATTRIBUTE_DIRECTORY && (Tag.FileAttributes & Mask) != Mask) {
+    FILE_BASIC_INFO Basic = {0};
+    Basic.FileAttributes = (Tag.FileAttributes & ~(FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_DIRECTORY)) | Mask;
+    SetFileInformationByHandle(H, FileBasicInfo, &Basic, sizeof Basic);
+  }
+  CloseHandle(H);
+}
+
 /* Reclaim closed stages without deleting copies still holding their handles. */
 static VOID CleanCopyStages(VOID) {
   PWSTR Dir = StrCat2(g_UpperRoot, L"\\" COPY_STAGE_DIR);
@@ -63,6 +84,7 @@ static VOID CleanCopyStages(VOID) {
   DWORD Attr = GetFileAttributesW(Dir);
   if (Attr != INVALID_FILE_ATTRIBUTES &&
       (Attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == FILE_ATTRIBUTE_DIRECTORY) {
+    HideInternalDirectory(Dir, Attr);
     PWSTR Pattern = StrCat2(Dir, L"\\*");
     if (Pattern) {
       WIN32_FIND_DATAW Data;
@@ -122,6 +144,7 @@ static NTSTATUS EnsureStageDirectory(PWSTR *PDir) {
     return STATUS_INVALID_PARAMETER;
   }
 
+  HideInternalDirectory(Dir, Attr);
   *PDir = Dir;
   return STATUS_SUCCESS;
 }

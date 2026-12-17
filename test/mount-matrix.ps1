@@ -937,7 +937,7 @@ public static class MatrixWinFsp {
     & (Join-Path $PSScriptRoot 'overlay/portable-app.ps1') @portable
 
     if ($Benchmark) {
-        & (Join-Path $PSScriptRoot 'benchmark/mount.ps1') -OverlayPath $overlayExe `
+        & (Join-Path $PSScriptRoot 'benchmark/mount.ps1') -OverlayPath $overlayExe -BenchmarkSummary $CiSummary.Benchmark `
             -Dwarfs $dwarfsExe[0].FullName -MkDwarfs $mkdwarfsExe[0].FullName -Sdk $sdk -FixtureOwner $owner `
             -WorkDir (Join-Path $root 'benchmark') -ResultPath (Join-Path $env:GITHUB_WORKSPACE 'windows-mount-bench.csv')
         & (Join-Path $PSScriptRoot 'benchmark/copy-buffer.ps1') -OverlayPath $overlayExe `

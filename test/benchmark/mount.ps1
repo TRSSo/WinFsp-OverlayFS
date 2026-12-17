@@ -6,7 +6,8 @@ param(
     [Parameter(Mandatory)] [string] $Sdk,
     [Parameter(Mandatory)] [uint16] $FixtureOwner,
     [Parameter(Mandatory)] [string] $WorkDir,
-    [Parameter(Mandatory)] [string] $ResultPath
+    [Parameter(Mandatory)] [string] $ResultPath,
+    [hashtable] $BenchmarkSummary
 )
 
 $ErrorActionPreference = 'Stop'
@@ -15,6 +16,7 @@ $ErrorActionPreference = 'Stop'
 $baselineRef = $env:BENCHMARK_BASELINE
 if (!$baselineRef) { $baselineRef = '79d93e62b9f93c66f261cd48c304d425dbc63e76' }
 if ($baselineRef -notmatch '^[0-9a-fA-F]{40}$') { throw 'Benchmark baseline must be a full commit SHA' }
+if ($BenchmarkSummary) { $BenchmarkSummary.Baseline = $baselineRef }
 $null = [IO.Directory]::CreateDirectory($WorkDir)
 $baseline = Join-Path $WorkDir 'baseline.exe'
 $fixture = Join-Path $WorkDir 'fixture'
@@ -122,6 +124,8 @@ if (!(Test-Path -LiteralPath $source -PathType Leaf)) {
 if (!(Test-Path -LiteralPath $source -PathType Leaf)) {
     throw "No OverlayFS source entry point in baseline $baselineRef"
 }
+$baselineSupportsBatch = Select-String -LiteralPath $source -Pattern '--batch-lower-parents' -SimpleMatch -Quiet
+if ($BenchmarkSummary) { $BenchmarkSummary.BaselineBatch = $baselineSupportsBatch }
 & cl.exe /nologo /utf-8 /O2 /W3 /I (Join-Path $Sdk 'inc') $source "/Fo:$(Join-Path $WorkDir 'baseline.obj')" /link "/LIBPATH:$(Join-Path $Sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$baseline"
 if ($LASTEXITCODE -ne 0) { throw 'Baseline build failed' }
 & cl.exe /nologo /O2 /W3 (Join-Path $PSScriptRoot 'native/open-read.c') "/Fo:$(Join-Path $WorkDir 'open-read.obj')" "/Fe:$probe"
@@ -249,7 +253,7 @@ try {
         New-LargeEnumFixture $upper 'enum-merged' $true
         $exe = if ($name -eq 'baseline') { $baseline } else { $OverlayPath }
         $argsForMount = @('-l', $mounts.direct, '-u', $upper, '-m', "$name-mount")
-        if ($name -eq 'current') { $argsForMount += '--batch-lower-parents' }
+        if ($name -eq 'current' -or $baselineSupportsBatch) { $argsForMount += '--batch-lower-parents' }
         $child = Start-BenchProcess $exe $argsForMount $WorkDir
         $processes.Add($child)
         Wait-BenchMount $child $mounts[$name]
@@ -481,7 +485,7 @@ try {
 
     & (Join-Path $PSScriptRoot 'parent-query.ps1') -Lower $mounts.direct -NtfsLower $fixture `
         -OverlayPath $OverlayPath -BaselinePath $baseline -Sdk $Sdk `
-        -BaselineSupportsBatch:((Select-String -LiteralPath $source -Pattern '--batch-lower-parents' -SimpleMatch -Quiet)) `
+        -BaselineSupportsBatch:$baselineSupportsBatch `
         -CurrentMount $mounts.current -CurrentUpper (Join-Path $WorkDir 'current-upper') `
         -BaselineMount $mounts.baseline -BaselineUpper (Join-Path $WorkDir 'baseline-upper') `
         -WorkDir (Join-Path $WorkDir 'parent-query') `

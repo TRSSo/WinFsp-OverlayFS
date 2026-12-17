@@ -1,0 +1,147 @@
+function Get-ReportStats($Rows, [string] $Column) {
+    $values = @(foreach ($row in $Rows) {
+        $value = 0.0
+        if ([double]::TryParse($row.$Column, [Globalization.NumberStyles]::Float,
+                              [Globalization.CultureInfo]::InvariantCulture, [ref]$value) -and
+            [double]::IsFinite($value)) { $value }
+    })
+    if (!$values.Count) { return }
+    [Array]::Sort($values)
+    $middle = [int][Math]::Floor($values.Count / 2)
+    $median = if ($values.Count % 2) { $values[$middle] }
+              else { ($values[$middle - 1] + $values[$middle]) / 2 }
+    @{ Median = $median; Min = $values[0]; Max = $values[-1]; Count = $values.Count }
+}
+
+function Format-BenchmarkNumber([double] $Value) {
+    $Value.ToString('0.000', [Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Format-BenchmarkRange($Stats) {
+    if (!$Stats) { return '—' }
+    '{0} [{1}–{2}]' -f (Format-BenchmarkNumber $Stats.Median), (Format-BenchmarkNumber $Stats.Min), (Format-BenchmarkNumber $Stats.Max)
+}
+
+function Add-BenchmarkMetricTable($Lines, $Samples, [string[]] $Keys, $Metrics) {
+    $headers = $Keys + @('n') + @($Metrics.Keys)
+    $Lines.Add('| ' + ($headers -join ' | ') + ' |')
+    $Lines.Add('| ' + ((@('---') * $headers.Count) -join ' | ') + ' |')
+    foreach ($group in ($Samples | Group-Object -Property $Keys)) {
+        $first = $group.Group[0]
+        $cells = @(foreach ($key in $Keys) { ConvertTo-SummaryCell $first.$key }) + @($group.Count)
+        $cells += @(foreach ($column in $Metrics.Values) {
+            Format-BenchmarkRange (Get-ReportStats $group.Group $column)
+        })
+        $Lines.Add('| ' + ($cells -join ' | ') + ' |')
+    }
+}
+
+function Add-WindowsBenchmarkSummary($Lines, [string] $Directory, [hashtable] $Info) {
+    $Lines.Add('## Windows benchmarks')
+    $Lines.Add('')
+    if (!$Info.Enabled) {
+        $Lines.Add('Not requested. Normal CI still runs the full test matrix.')
+        return
+    }
+    $prefix = 'windows-mount-bench'
+    $files = @(Get-ChildItem -LiteralPath $Directory -File -Filter "$prefix*.csv")
+    if (!$files.Count) {
+        $Lines.Add('No benchmark CSV was produced. See the failed or interrupted stage above.')
+        return
+    }
+    if ($Info.Baseline) {
+        $configuration = if ($Info.BaselineBatch) { 'both OverlayFS builds use batched parent lookup' }
+                         else { 'the historical baseline has no batching flag; the current build uses it' }
+        $Lines.Add("- Baseline: $($Info.Baseline); current: $env:GITHUB_SHA. Main comparisons: $configuration.")
+    }
+    $Lines.Add("- Samples: **windows-mount-benchmark** artifact ($($files.Count) CSV files). Figures below are medians [min–max] unless noted.")
+    $Lines.Add('- Timings are from this runner; small or overlapping ranges are not evidence of a speedup. Fresh mounts reuse a warmed image; this is not cold-disk timing.')
+    $Lines.Add('')
+
+    $mainPath = Join-Path $Directory "$prefix.csv"
+    if (Test-Path -LiteralPath $mainPath) {
+        $main = Import-Csv -LiteralPath $mainPath
+        $Lines.Add('### Main mounted workloads')
+        $Lines.Add('')
+        $Lines.Add('| Workload | Work per sample | n/arm | Direct DwarFS (ms) | Baseline (ms) | Current (ms) | Current vs baseline |')
+        $Lines.Add('| --- | --- | ---: | ---: | ---: | ---: | ---: |')
+        foreach ($workload in ($main | Group-Object workload)) {
+            $arms = @{}
+            foreach ($arm in ($workload.Group | Group-Object arm)) {
+                $arms[$arm.Name] = Get-ReportStats $arm.Group 'milliseconds'
+            }
+            $relative = if ($arms.baseline.Median -gt 0 -and $null -ne $arms.current) {
+                $delta = 100 * ($arms.current.Median / $arms.baseline.Median - 1)
+                $delta.ToString('+0.0;-0.0;0.0', [Globalization.CultureInfo]::InvariantCulture) + '%'
+            } else { '—' }
+            $counts = @($arms.Values | Where-Object { $_ } | ForEach-Object Count | Sort-Object -Unique) -join '/'
+            $first = $workload.Group[0]
+            $Lines.Add("| $($workload.Name) | $($first.units) $($first.unit) | $counts | $(Format-BenchmarkRange $arms.direct) | $(Format-BenchmarkRange $arms.baseline) | $(Format-BenchmarkRange $arms.current) | $relative |")
+        }
+        $Lines.Add('')
+    }
+
+    $specs = [ordered]@{
+        'portable-app' = @{ Title = 'Real Notepad++ startup'; Keys = @('phase', 'arm'); Metrics = [ordered]@{
+            'Total ms' = 'total_ms'; 'Mount ms' = 'mount_ms'; 'Editor ms' = 'app_ms' } }
+        'app-launch' = @{ Title = 'Packaged fixture: DLL and loose/packed resources'; Keys = @('mode', 'arm'); Metrics = [ordered]@{
+            'Wall ms' = 'wall_ms'; 'DLL ms' = 'dll_ms'; 'Resources ms' = 'resources_ms'; 'Open sum ms' = 'open_sum_ms'; 'Read sum ms' = 'read_sum_ms'; 'Close sum ms' = 'close_sum_ms' } }
+        'app-mount-startup' = @{ Title = 'Packaged fixture: fresh mounts'; Keys = @('arm'); Metrics = [ordered]@{
+            'Total ms' = 'total_ms'; 'DwarFS mount ms' = 'dwarfs_mount_ms'; 'Overlay mount ms' = 'overlay_mount_ms'; 'App ms' = 'app_ms'; 'Resources ms' = 'resources_ms' } }
+        'buffer-sweep' = @{ Title = 'Large copy-up buffer sweep'; Keys = @('workload', 'buffer_kib'); Metrics = [ordered]@{
+            'MiB/s' = 'mib_per_second'; 'Copy ms' = 'milliseconds'; 'Commit growth MiB' = 'commit_growth_mib'; 'Peak working set bytes' = 'peak_working_set_bytes' } }
+        'directory-batch' = @{ Title = 'Directory enumeration buffers'; Keys = @('workload', 'buffer_kib'); Metrics = [ordered]@{ 'ms' = 'milliseconds' } }
+        'parent-depth' = @{ Title = 'Parent lookup by depth and backend pair'; Keys = @('pair', 'scenario', 'arm'); Metrics = [ordered]@{ 'ms' = 'milliseconds' } }
+        'attributes' = @{ Title = 'Backing path attributes'; Keys = @('backend', 'workload', 'api', 'status'); Metrics = [ordered]@{ 'Mean µs per sample' = 'mean_us' } }
+        'backing-open' = @{ Title = 'Backing open, relative query and close'; Keys = @('backend', 'workload', 'api', 'status'); Metrics = [ordered]@{
+            'Open µs' = 'open_us'; 'Query µs' = 'query_us'; 'Close µs' = 'close_us'; 'Total µs' = 'total_us' } }
+        'handle-metadata' = @{ Title = 'Backing held-handle metadata'; Keys = @('backend', 'workload', 'api', 'status'); Metrics = [ordered]@{ 'Mean µs per sample' = 'mean_us' } }
+    }
+    foreach ($key in $specs.Keys) {
+        $spec = $specs[$key]
+        $path = Join-Path $Directory "$prefix.profile-$key.csv"
+        if (!(Test-Path -LiteralPath $path)) { continue }
+        $Lines.Add("<details><summary>$($spec.Title)</summary>")
+        $Lines.Add('')
+        Add-BenchmarkMetricTable $Lines (Import-Csv -LiteralPath $path) $spec.Keys $spec.Metrics
+        $Lines.Add('')
+        $Lines.Add('</details>')
+        $Lines.Add('')
+    }
+
+    $profiles = @(foreach ($file in $files) {
+        $id = $file.BaseName -replace ('^' + [regex]::Escape("$prefix.profile-")), ''
+        if ($file.FullName -eq $mainPath -or $specs.Contains($id)) { continue }
+        $rows = @(Import-Csv -LiteralPath $file.FullName)
+        if (!$rows.Count -or 'frequency' -notin $rows[0].PSObject.Properties.Name) { continue }
+        foreach ($row in $rows) {
+            if ([long]$row.calls -eq 0 -or [long]$row.frequency -le 0) { continue }
+            [pscustomobject]@{ Profile = $id; Category = $row.category; Calls = [long]$row.calls
+                             Ms = 1000.0 * [long]$row.ticks / [long]$row.frequency }
+        }
+    })
+    if ($profiles.Count) {
+        $Lines.Add('<details><summary>Instrumented callback totals by profile</summary>')
+        $Lines.Add('')
+        $Lines.Add('Cumulative callback times can overlap and are not application wall time.')
+        $Lines.Add('')
+        $Lines.Add('| Profile | Callback or operation | Calls | Cumulative ms | Mean µs |')
+        $Lines.Add('| --- | --- | ---: | ---: | ---: |')
+        foreach ($row in ($profiles | Sort-Object -Property Profile, @{ Expression = 'Ms'; Descending = $true })) {
+            $Lines.Add("| $($row.Profile) | $(ConvertTo-SummaryCell $row.Category) | $($row.Calls) | $(Format-BenchmarkNumber $row.Ms) | $(Format-BenchmarkNumber (1000 * $row.Ms / $row.Calls)) |")
+        }
+        $Lines.Add('')
+        $Lines.Add('</details>')
+        $Lines.Add('')
+    }
+
+    $Lines.Add('<details><summary>Complete CSV inventory</summary>')
+    $Lines.Add('')
+    $Lines.Add('| CSV | Bytes |')
+    $Lines.Add('| --- | ---: |')
+    foreach ($file in ($files | Sort-Object Name)) { $Lines.Add("| $($file.Name) | $($file.Length) |") }
+    $Lines.Add('')
+    $Lines.Add('</details>')
+    $Lines.Add('')
+    Write-Host "Windows benchmark summary written: $($files.Count) CSV files and $($profiles.Count) active profile rows"
+}

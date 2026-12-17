@@ -51,6 +51,7 @@ jobs:
       with:
         name: windows-mount-benchmark
         path: |
+          windows-ci-summary.md
           windows-mount-bench.csv
           windows-mount-bench.profile-*.csv
         if-no-files-found: error

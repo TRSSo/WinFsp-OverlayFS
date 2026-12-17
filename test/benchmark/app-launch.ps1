@@ -17,16 +17,26 @@ if ($PSCmdlet.ParameterSetName -eq 'Seed') {
     & cl.exe /nologo /utf-8 /O2 /W3 $source "/Fo:$(Join-Path $WorkDir 'launch-app.obj')" "/Fe:$exe"
     if ($LASTEXITCODE -ne 0) { throw 'Packaged-launch fixture EXE build failed' }
     $data = [byte[]]::new(4096)
-    [Random]::new(175).NextBytes($data)
-    for ($theme = 0; $theme -lt 8; $theme++) {
-        $folder = [IO.Directory]::CreateDirectory((Join-Path $appDir ('assets\themes\t{0:D2}\locale-en' -f $theme))).FullName
-        for ($slot = 0; $slot -lt 16; $slot++) {
-            $index = 16 * $theme + $slot
-            $data[0] = [byte]$index
-            $data[-1] = [byte](255 - $index)
-            [IO.File]::WriteAllBytes((Join-Path $folder ('data{0:D3}.bin' -f $index)), $data)
+    $random = [Random]::new(175)
+    $firstTheme = [IO.Directory]::CreateDirectory((Join-Path $appDir 'assets\themes\t00\locale-en')).FullName
+    $whole = [IO.File]::Create((Join-Path $firstTheme 'all.pack'))
+    try {
+        for ($theme = 0; $theme -lt 8; $theme++) {
+            $folder = [IO.Directory]::CreateDirectory((Join-Path $appDir ('assets\themes\t{0:D2}\locale-en' -f $theme))).FullName
+            $shard = [IO.File]::Create((Join-Path $folder 'theme.pack'))
+            try {
+                for ($slot = 0; $slot -lt 16; $slot++) {
+                    $index = 16 * $theme + $slot
+                    $random.NextBytes($data)
+                    $data[0] = [byte]$index
+                    $data[-1] = [byte](255 - $index)
+                    [IO.File]::WriteAllBytes((Join-Path $folder ('data{0:D3}.bin' -f $index)), $data)
+                    $shard.Write($data, 0, $data.Length)
+                    $whole.Write($data, 0, $data.Length)
+                }
+            } finally { $shard.Dispose() }
         }
-    }
+    } finally { $whole.Dispose() }
     return
 }
 
@@ -54,7 +64,7 @@ function Get-AppLaunchSample([string] $Arm, [string] $Mode, [int] $Round) {
 
 $arms = @($Mounts.Keys)
 $samples = [Collections.Generic.List[object]]::new()
-$modes = @('dll-only', 'full', 'parallel')
+$modes = @('dll-only', 'full', 'parallel', 'shards', 'packed')
 foreach ($mode in $modes) {
     foreach ($arm in $arms) { $null = Get-AppLaunchSample $arm $mode 0 }
 }

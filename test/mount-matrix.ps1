@@ -791,6 +791,9 @@ try {
     Set-Acl -LiteralPath $aclFixture -AclObject $fixtureAcl
     [IO.File]::WriteAllText((Join-Path $aclFixture 'acl-lower-control-file'), 'native lower control')
     $null = [IO.Directory]::CreateDirectory((Join-Path $aclFixture 'acl-lower-control-directory'))
+    & $copyProbe --whiteout-path-layout
+    if ($LASTEXITCODE -ne 0) { throw "Whiteout path span/long buffer spelling changed: $LASTEXITCODE" }
+    Write-Host 'PASS whiteout path layout for rooted paths, ancestor spans, and long paths'
     & $copyProbe $ntfsLower $ntfsUpper 'copy-short-read-grow'
     if ($LASTEXITCODE -ne 0) { throw "Dense copy-up short-read/growth check failed: $LASTEXITCODE" }
     Write-Host 'PASS dense copy-up preserves bytes after a short read and source growth'

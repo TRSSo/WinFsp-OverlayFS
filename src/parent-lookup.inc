@@ -32,14 +32,19 @@ static BOOL TryLowerParentPrefix(PWSTR Name, SIZE_T First, PSIZE_T Checked,
       Third = wcschr(Third + 1, L'\\');
       continue;
     }
-    BOOLEAN Hidden;
-    *End = 0;
-    /* A recreated upper directory can still hide its lower subtree. The
-       first lower component must check all preceding whiteouts as usual. */
-    BOOL Visible = MissingPath(Error) &&
-                   (LowerRun ? QueryWhiteout(Name, &Hidden) :
-                    QueryLowerHiddenFrom(Name, TRUE, 0, &Hidden)) == STATUS_SUCCESS && !Hidden;
-    *End = L'\\';
+    BOOLEAN Hidden = FALSE;
+    NTSTATUS Visibility = STATUS_OBJECT_NAME_NOT_FOUND;
+    if (MissingPath(Error)) {
+      if (LowerRun)
+        Visibility = QueryWhiteoutSpan(Name, Length, &Hidden);
+      else {
+        /* A recreated upper directory can still hide its lower subtree. */
+        *End = 0;
+        Visibility = QueryLowerHiddenFrom(Name, TRUE, 0, &Hidden);
+        *End = L'\\';
+      }
+    }
+    BOOL Visible = Visibility == STATUS_SUCCESS && !Hidden;
     if (!Visible) {
       free(Upper);
       return FALSE;

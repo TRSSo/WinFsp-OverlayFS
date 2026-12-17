@@ -163,7 +163,7 @@ static int Benchmark(PCWSTR RootName, HANDLE Root, const WORKLOAD *Work, LONGLON
       if (Error != WinError || (!Work->Missing &&
           (Native == INVALID_HANDLE_VALUE || !MatchHandles(Win, Native, Work->Security, ExpectedAttr)))) {
         Comparable[Api] = FALSE;
-        printf("%s,%s,0,mismatch,0,0,%lu,%lu\n", Work->Label, ApiNames[Api], WinError, Error);
+        printf("%s,%s,0,mismatch,0,0,%lu,%lu,0,0\n", Work->Label, ApiNames[Api], WinError, Error);
       }
       if (Native != INVALID_HANDLE_VALUE)
         CloseHandle(Native);
@@ -193,10 +193,131 @@ static int Benchmark(PCWSTR RootName, HANDLE Root, const WORKLOAD *Work, LONGLON
         if (!Work->Missing)
           CloseTicks += C.QuadPart - B.QuadPart;
       }
-      printf("%s,%s,%u,ok,%.3f,%.3f,0,0\n", Work->Label, ApiNames[Api], Round + 1,
+      printf("%s,%s,%u,ok,%.3f,%.3f,0,0,0,0\n", Work->Label, ApiNames[Api], Round + 1,
              1e6 * OpenTicks / Frequency / Queries, 1e6 * CloseTicks / Frequency / Queries);
     }
   }
+  return 0;
+}
+
+/* The root itself may be a volume mount point. Open it normally, then
+   verify the same no-reparse queries the production parent walk makes. */
+typedef struct {
+  LARGE_INTEGER Created, Accessed, Written, Changed;
+  ULONG Attributes;
+} ROOT_BASIC;
+typedef NTSTATUS (NTAPI *QUERY_NAMED_ATTRS)(POBJECT_ATTRIBUTES, ROOT_BASIC *);
+
+enum { RootApiCount = 4 };
+static const char *RootApis[] = {"win32-sync", "win32-overlapped", "native-sync", "native-overlapped"};
+
+static HANDLE OpenParentRoot(unsigned Api, PWSTR WinPath, PWSTR NtPath, DWORD Access) {
+  BOOL Overlapped = Api & 1;
+  if (Api < 2)
+    return CreateFileW(WinPath, FILE_TRAVERSE | FILE_READ_ATTRIBUTES, Share, NULL, OPEN_EXISTING,
+                       FILE_FLAG_BACKUP_SEMANTICS | (Overlapped ? FILE_FLAG_OVERLAPPED : 0), NULL);
+  UNICODE_STRING Name = {0};
+  Name.Buffer = NtPath;
+  Name.Length = Name.MaximumLength = (USHORT)(wcslen(NtPath) * sizeof(WCHAR));
+  OBJECT_ATTRIBUTES Object = {0};
+  Object.Length = sizeof Object;
+  Object.ObjectName = &Name;
+  Object.Attributes = 0x40; /* OBJ_CASE_INSENSITIVE */
+  IO_STATUS_BLOCK Io = {0};
+  HANDLE Root;
+  NTSTATUS Status = NtOpen(&Root, Access, &Object, &Io, Share, 0x4000 | (Overlapped ? 0 : 0x20));
+  return Status == 0 ? Root : INVALID_HANDLE_VALUE;
+}
+
+static NTSTATUS QueryParentRoot(QUERY_NAMED_ATTRS Query, HANDLE Root, PWSTR Path, ULONG *Attr) {
+  UNICODE_STRING Name = {0};
+  Name.Buffer = Path;
+  Name.Length = Name.MaximumLength = (USHORT)(wcslen(Path) * sizeof(WCHAR));
+  OBJECT_ATTRIBUTES Object = {0};
+  Object.Length = sizeof Object;
+  Object.RootDirectory = Root;
+  Object.ObjectName = &Name;
+  Object.Attributes = 0x40 | 0x1000; /* OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE */
+  ROOT_BASIC Info;
+  NTSTATUS Status = Query(&Object, &Info);
+  *Attr = Status == 0 ? Info.Attributes : INVALID_FILE_ATTRIBUTES;
+  return Status;
+}
+
+static int BenchmarkFreshRoot(PCWSTR RootName, QUERY_NAMED_ATTRS Query, LONGLONG Frequency) {
+  WCHAR WinPath[1024], NtPath[1024];
+  WCHAR Ordinary[] = L"deep\\a\\b\\c\\d00";
+  WCHAR Missing[] = L"deep\\a\\b\\c\\missing-parent";
+  WCHAR Reparse[] = L"attribute-probe\\links\\a00\\nested";
+  PWSTR Names[] = {Ordinary, Missing, Reparse};
+  NTSTATUS Expected[ARRAYSIZE(Names)];
+  ULONG Attributes[ARRAYSIZE(Names)];
+  DWORD Access = 0;
+  if (swprintf_s(WinPath, ARRAYSIZE(WinPath), L"\\\\?\\%ls", RootName) < 0 ||
+      swprintf_s(NtPath, ARRAYSIZE(NtPath), L"\\??\\%ls", RootName) < 0)
+    return 7;
+  BOOL Comparable[RootApiCount] = {0};
+  for (unsigned Api = 0; Api < RootApiCount; ++Api) {
+    HANDLE Root = OpenParentRoot(Api, WinPath, NtPath, Access);
+    DWORD Granted = 0;
+    if (Root == INVALID_HANDLE_VALUE)
+      continue;
+    BOOL Good = QueryAccess(Root, &Granted) &&
+                (Granted & ~(FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)) == 0;
+    if (Api == 0)
+      Access = Granted;
+    Good = Good && Granted == Access;
+    for (unsigned j = 0; Good && j < ARRAYSIZE(Names); j++) {
+      ULONG Attr;
+      NTSTATUS Status = QueryParentRoot(Query, Root, Names[j], &Attr);
+      if (Api == 0) {
+        Expected[j] = Status;
+        Attributes[j] = Attr;
+        Good = j == 0 ? Status == 0 && (Attr & FILE_ATTRIBUTE_DIRECTORY) != 0 : Status != 0;
+      } else {
+        Good = Status == Expected[j] && Attr == Attributes[j];
+      }
+    }
+    CloseHandle(Root);
+    Comparable[Api] = Good;
+    if (Api == 0 && !Good)
+      return 8;
+  }
+  if (!Comparable[0])
+    return 8;
+  for (unsigned Api = 1; Api < RootApiCount; ++Api)
+    if (!Comparable[Api])
+      printf("fresh-parent-root,%s,0,mismatch,0,0,0,0,0,0\n", RootApis[Api]);
+
+  for (unsigned Round = 0; Round < Rounds; ++Round)
+    for (unsigned Slot = 0; Slot < RootApiCount; ++Slot) {
+      unsigned Api = (Round + Slot) % RootApiCount;
+      if (!Comparable[Api])
+        continue;
+      LONGLONG OpenTicks = 0, QueryTicks = 0, CloseTicks = 0;
+      for (unsigned i = 0; i < Queries; ++i) {
+        LARGE_INTEGER A, B, C, D;
+        ULONG Attr;
+        QueryPerformanceCounter(&A);
+        HANDLE Root = OpenParentRoot(Api, WinPath, NtPath, Access);
+        QueryPerformanceCounter(&B);
+        if (Root == INVALID_HANDLE_VALUE)
+          return 9;
+        NTSTATUS Status = QueryParentRoot(Query, Root, Ordinary, &Attr);
+        QueryPerformanceCounter(&C);
+        BOOL Closed = CloseHandle(Root);
+        QueryPerformanceCounter(&D);
+        if (!Closed || Status != Expected[0] || Attr != Attributes[0])
+          return 10;
+        OpenTicks += B.QuadPart - A.QuadPart;
+        QueryTicks += C.QuadPart - B.QuadPart;
+        CloseTicks += D.QuadPart - C.QuadPart;
+      }
+      double Us = 1e6 / Frequency / Queries;
+      printf("fresh-parent-root,%s,%u,ok,%.3f,%.3f,0,0,%.3f,%.3f\n",
+             RootApis[Api], Round + 1, OpenTicks * Us, CloseTicks * Us,
+             QueryTicks * Us, (OpenTicks + QueryTicks + CloseTicks) * Us);
+    }
   return 0;
 }
 
@@ -207,17 +328,18 @@ int wmain(int argc, wchar_t **argv) {
   NtOpen = (OPEN_NATIVE)GetProcAddress(Nt, "NtOpenFile");
   ToWin32 = (TO_WIN32)GetProcAddress(Nt, "RtlNtStatusToDosError");
   QueryInfo = (QUERY_INFO)GetProcAddress(Nt, "NtQueryInformationFile");
+  QUERY_NAMED_ATTRS QueryNamed = (QUERY_NAMED_ATTRS)GetProcAddress(Nt, "NtQueryAttributesFile");
   LARGE_INTEGER Frequency;
-  if (!NtOpen || !ToWin32 || !QueryInfo || !QueryPerformanceFrequency(&Frequency))
+  if (!NtOpen || !ToWin32 || !QueryInfo || !QueryNamed || !QueryPerformanceFrequency(&Frequency))
     return 2;
   HANDLE Root = CreateFileW(argv[1], FILE_TRAVERSE | FILE_READ_ATTRIBUTES, Share, NULL,
                             OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
   if (Root == INVALID_HANDLE_VALUE)
     return 3;
-  puts("workload,api,round,status,open_us,close_us,expected_error,actual_error");
+  puts("workload,api,round,status,open_us,close_us,expected_error,actual_error,query_us,total_us");
   int Result = 0;
   for (unsigned i = 0; !Result && i < ARRAYSIZE(Workloads); i++)
     Result = Benchmark(argv[1], Root, &Workloads[i], Frequency.QuadPart);
   CloseHandle(Root);
-  return Result;
+  return Result ? Result : BenchmarkFreshRoot(argv[1], QueryNamed, Frequency.QuadPart);
 }

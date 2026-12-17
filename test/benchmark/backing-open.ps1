@@ -21,8 +21,15 @@ $all = foreach ($volume in $volumes.Keys) {
             $open = @($group.Group | ForEach-Object { [double]$_.open_us } | Sort-Object)
             $close = @($group.Group | ForEach-Object { [double]$_.close_us } | Sort-Object)
             if ($open.Count -ne 5) { throw "Expected five backing-open samples: $volume $($group.Name)" }
-            Write-Host ('BACKING-OPEN {0} {1} {2} open_us={3:F3} range={4:F3}..{5:F3} close_us={6:F3}' -f
-                $volume, $first.workload, $first.api, $open[2], $open[0], $open[4], $close[2])
+            if ($first.workload -eq 'fresh-parent-root') {
+                $query = @($group.Group | ForEach-Object { [double]$_.query_us } | Sort-Object)
+                $total = @($group.Group | ForEach-Object { [double]$_.total_us } | Sort-Object)
+                Write-Host ('FRESH-ROOT {0} {1} open_us={2:F3} query_us={3:F3} close_us={4:F3} total_us={5:F3} range={6:F3}..{7:F3}' -f
+                    $volume, $first.api, $open[2], $query[2], $close[2], $total[2], $total[0], $total[4])
+            } else {
+                Write-Host ('BACKING-OPEN {0} {1} {2} open_us={3:F3} range={4:F3}..{5:F3} close_us={6:F3}' -f
+                    $volume, $first.workload, $first.api, $open[2], $open[0], $open[4], $close[2])
+            }
         } else {
             Write-Host "BACKING-OPEN $volume $($first.workload) $($first.api) mismatch expected=$($first.expected_error) actual=$($first.actual_error)"
         }

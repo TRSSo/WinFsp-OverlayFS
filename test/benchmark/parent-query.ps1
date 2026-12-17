@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)] [string] $NtfsLower,
     [Parameter(Mandatory)] [string] $OverlayPath,
     [Parameter(Mandatory)] [string] $BaselinePath,
+    [switch] $BaselineSupportsBatch,
     [Parameter(Mandatory)] [string] $CurrentMount,
     [Parameter(Mandatory)] [string] $CurrentUpper,
     [Parameter(Mandatory)] [string] $BaselineMount,
@@ -33,8 +34,10 @@ foreach ($arm in $arms) {
     $whiteout = ([string][char]0xF03A) + 'whiteout' + [char]0xF02E
     $markers = [IO.Directory]::CreateDirectory((Join-Path $uppers[$arm] "parent-query\$whiteout")).FullName
     [IO.File]::WriteAllBytes((Join-Path $markers 'hidden'), [byte[]]::new(0))
-    $inside = Join-Path $mounts[$arm] 'parent-query\hidden\child.txt'
-    if (![IO.File]::Exists((Join-Path $Lower 'parent-query\hidden\child.txt'))) {
+    # Recreate the upper directory; its whiteout must still hide lower descendants.
+    $null = [IO.Directory]::CreateDirectory((Join-Path $uppers[$arm] 'parent-query\hidden'))
+    $inside = Join-Path $mounts[$arm] 'parent-query\hidden\a\b\c\child.txt'
+    if (![IO.File]::Exists((Join-Path $Lower 'parent-query\hidden\a\b\c\child.txt'))) {
         throw 'Missing backing whiteout test fixture'
     }
     try {
@@ -56,5 +59,5 @@ foreach ($arm in $arms) {
 Write-Host 'PASS parent lookup preserves merged links, ancestor whiteouts, and upper-file shadowing'
 
 & (Join-Path $PSScriptRoot 'parent-depth.ps1') -DwarfsLower $Lower -NtfsLower $NtfsLower `
-    -ControlPath $BaselinePath -BatchedPath $OverlayPath -Sdk $Sdk -WorkDir $WorkDir `
+    -ControlPath $BaselinePath -BatchedPath $OverlayPath -BaselineSupportsBatch:$BaselineSupportsBatch -Sdk $Sdk -WorkDir $WorkDir `
     -ResultPath $ResultPath

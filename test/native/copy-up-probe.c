@@ -651,17 +651,18 @@ int wmain(int argc, wchar_t **argv) {
     return TestMountedEaOverwrite(argv[2]);
   if (argc == 4 && !wcscmp(argv[1], L"--create-with-ea"))
     return TestEaCreate(argv[3], !wcscmp(argv[2], L"directory"));
-  if (argc == 5 && !wcscmp(argv[1], L"--parent-batch")) {
+  if (argc == 6 && !wcscmp(argv[1], L"--parent-batch")) {
     g_LowerRoot = NormalizeRootDir(argv[2]);
     g_UpperRoot = NormalizeRootDir(argv[3]);
     PWSTR Name = StrDup(argv[4]);
     int Result = 1;
     if (g_LowerRoot && g_UpperRoot && Name && LoadEaFunctions() && g_QueryNamedAttributes) {
-      SIZE_T Checked = 0;
-      BOOL FirstUpperDirectory;
+      SIZE_T Checked = 0, UpperChecked;
       PWSTR First = wcschr(Name + 1, L'\\');
-      if (First && TryLowerParentPrefix(Name, First - Name, &Checked, &FirstUpperDirectory) &&
-          Checked == (SIZE_T)(wcsrchr(Name, L'\\') - Name))
+      BOOL Mixed = !wcscmp(argv[5], L"mixed");
+      if (First && TryLowerParentPrefix(Name, First - Name, &Checked, &UpperChecked) &&
+          Checked == (SIZE_T)(wcsrchr(Name, L'\\') - Name) &&
+          (!!UpperChecked == Mixed))
         Result = 0;
     }
     free(Name);

@@ -321,6 +321,97 @@ static int BenchmarkFreshRoot(PCWSTR RootName, QUERY_NAMED_ATTRS Query, LONGLONG
   return 0;
 }
 
+/* Compare only the source-open/metadata portion of regular-file copy-up.
+   The same no-follow handle and GENERIC_READ mask are used in both arms. */
+typedef struct {
+  DWORD Attr;
+  FILETIME Created, Accessed, Written;
+} COPY_SOURCE_INFO;
+
+static HANDLE OpenCopySource(PCWSTR Path) {
+  return CreateFileW(Path, GENERIC_READ, Share, NULL, OPEN_EXISTING,
+                     FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+}
+
+static FILETIME FromBasicTime(LARGE_INTEGER Time) {
+  FILETIME Result = {Time.LowPart, (DWORD)Time.HighPart};
+  return Result;
+}
+
+static BOOL ReadCopyBasic(HANDLE H, COPY_SOURCE_INFO *Info) {
+  FILE_BASIC_INFO Basic;
+  if (!GetFileInformationByHandleEx(H, FileBasicInfo, &Basic, sizeof Basic))
+    return FALSE;
+  Info->Attr = Basic.FileAttributes;
+  Info->Created = FromBasicTime(Basic.CreationTime);
+  Info->Accessed = FromBasicTime(Basic.LastAccessTime);
+  Info->Written = FromBasicTime(Basic.LastWriteTime);
+  return Info->Attr && !(Info->Attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+}
+
+static BOOL SameCopyMetadata(const COPY_SOURCE_INFO *A, const COPY_SOURCE_INFO *B) {
+  return A->Attr == B->Attr && !CompareFileTime(&A->Created, &B->Created) &&
+         !CompareFileTime(&A->Accessed, &B->Accessed) && !CompareFileTime(&A->Written, &B->Written);
+}
+
+static int BenchmarkCopySource(PCWSTR Root, LONGLONG Frequency) {
+  OPEN_PATH Files[Paths];
+  for (unsigned i = 0; i < Paths; ++i) {
+    if (!MakePath(&Files[i], Root, L"copy\\r00\\f%04u.txt", i))
+      return 11;
+    COPY_SOURCE_INFO Legacy, Basic;
+    Legacy.Attr = GetFileAttributesW(Files[i].Win32);
+    HANDLE H = OpenCopySource(Files[i].Win32);
+    if (H == INVALID_HANDLE_VALUE)
+      return 12;
+    BOOL Comparable = Legacy.Attr != INVALID_FILE_ATTRIBUTES &&
+        GetFileTime(H, &Legacy.Created, &Legacy.Accessed, &Legacy.Written) &&
+        ReadCopyBasic(H, &Basic) && SameCopyMetadata(&Legacy, &Basic);
+    CloseHandle(H);
+    if (!Comparable) {
+      puts("copy-up-source,handle-basic,0,mismatch,0,0,0,0,0,0");
+      return 0; /* Report no comparable result for this backing. */
+    }
+  }
+
+  const char *Names[] = {"path-and-file-time", "handle-basic"};
+  for (unsigned Round = 0; Round < Rounds; ++Round)
+    for (unsigned Slot = 0; Slot < ARRAYSIZE(Names); ++Slot) {
+      unsigned Api = (Round + Slot) % ARRAYSIZE(Names);
+      LONGLONG OpenTicks = 0, MetadataTicks = 0, CloseTicks = 0;
+      for (unsigned i = 0; i < Queries; ++i) {
+        PCWSTR Path = Files[i % Paths].Win32;
+        LARGE_INTEGER A, B, C, D;
+        COPY_SOURCE_INFO Info;
+        QueryPerformanceCounter(&A);
+        if (!Api) {
+          Info.Attr = GetFileAttributesW(Path);
+          if (Info.Attr == INVALID_FILE_ATTRIBUTES)
+            return 13;
+        }
+        HANDLE H = OpenCopySource(Path);
+        QueryPerformanceCounter(&B);
+        if (H == INVALID_HANDLE_VALUE)
+          return 14;
+        BOOL Good = Api ? ReadCopyBasic(H, &Info) :
+            GetFileTime(H, &Info.Created, &Info.Accessed, &Info.Written);
+        QueryPerformanceCounter(&C);
+        BOOL Closed = CloseHandle(H);
+        QueryPerformanceCounter(&D);
+        if (!Good || !Closed)
+          return 15;
+        OpenTicks += B.QuadPart - A.QuadPart;
+        MetadataTicks += C.QuadPart - B.QuadPart;
+        CloseTicks += D.QuadPart - C.QuadPart;
+      }
+      double Us = 1e6 / Frequency / Queries;
+      printf("copy-up-source,%s,%u,ok,%.3f,%.3f,0,0,%.3f,%.3f\n", Names[Api], Round + 1,
+             OpenTicks * Us, CloseTicks * Us, MetadataTicks * Us,
+             (OpenTicks + MetadataTicks + CloseTicks) * Us);
+    }
+  return 0;
+}
+
 int wmain(int argc, wchar_t **argv) {
   if (argc != 2)
     return 1;
@@ -341,5 +432,7 @@ int wmain(int argc, wchar_t **argv) {
   for (unsigned i = 0; !Result && i < ARRAYSIZE(Workloads); i++)
     Result = Benchmark(argv[1], Root, &Workloads[i], Frequency.QuadPart);
   CloseHandle(Root);
-  return Result ? Result : BenchmarkFreshRoot(argv[1], QueryNamed, Frequency.QuadPart);
+  if (!Result)
+    Result = BenchmarkFreshRoot(argv[1], QueryNamed, Frequency.QuadPart);
+  return Result ? Result : BenchmarkCopySource(argv[1], Frequency.QuadPart);
 }

@@ -215,6 +215,16 @@ $shadowParent = [IO.Directory]::CreateDirectory((Join-Path $fixture 'shadow-pare
 $metadata = [IO.Directory]::CreateDirectory((Join-Path $fixture 'meta-query')).FullName
 [IO.File]::WriteAllText((Join-Path $metadata 'value.bin'), 'metadata payload')
 & (Join-Path $PSScriptRoot 'app-launch.ps1') -WorkDir $WorkDir -Fixture $fixture
+
+# Pin the unmodified portable executable and its bundled DLLs/resources.
+$portableZip = Join-Path $WorkDir 'notepad-plus-plus.zip'
+$portableDir = Join-Path $fixture 'portable\editor\amd64'
+Get-VerifiedDownload -Uri 'https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.9.9.1/npp.8.9.9.1.portable.x64.zip' -Path $portableZip -Sha256 'cbcefa34677e10fe6dd19802f7d6b3b9860cd6de62afeaae7680e09c51b47779'
+Expand-Archive -LiteralPath $portableZip -DestinationPath $portableDir
+if (!(Test-Path -LiteralPath (Join-Path $portableDir 'notepad++.exe') -PathType Leaf)) { throw 'Unexpected Notepad++ portable archive layout' }
+[IO.File]::WriteAllText((Join-Path $portableDir 'doLocalConf.xml'), '')
+[IO.File]::WriteAllText((Join-Path $portableDir 'config.xml'), '<NotepadPlus><GUIConfigs><GUIConfig name="noUpdate">yes</GUIConfig><GUIConfig name="ScintillaPrimaryView" Wrap="no"/></GUIConfigs></NotepadPlus>')
+[IO.File]::WriteAllText((Join-Path $portableDir 'overlay-startup.txt'), 'OverlayFS portable editor startup check')
 & $MkDwarfs -i $fixture -o $image '--chmod=u+wx' "--set-owner=$FixtureOwner" "--set-group=$FixtureOwner"
 if ($LASTEXITCODE -ne 0) { throw 'Benchmark image creation failed' }
 
@@ -474,6 +484,10 @@ try {
     & (Join-Path $PSScriptRoot 'app-mount-startup.ps1') -Dwarfs $Dwarfs -OverlayPath $OverlayPath `
         -Image $image -WorkDir (Join-Path $WorkDir 'fresh-app') `
         -ResultPath ([IO.Path]::ChangeExtension($ResultPath, '.profile-app-mount-startup.csv'))
+
+    & (Join-Path $PSScriptRoot 'portable-app.ps1') -Dwarfs $Dwarfs -OverlayPath $OverlayPath `
+        -Image $image -WorkDir (Join-Path $WorkDir 'portable-app') `
+        -ResultPath ([IO.Path]::ChangeExtension($ResultPath, '.profile-portable-app.csv'))
 
     & (Join-Path $PSScriptRoot 'parent-root-change.ps1') -Dwarfs $Dwarfs -MkDwarfs $MkDwarfs `
         -WorkDir (Join-Path $WorkDir 'parent-root-change')

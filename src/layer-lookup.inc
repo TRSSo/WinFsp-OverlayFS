@@ -25,16 +25,32 @@ static NTSTATUS ReadPathSecurity(PCWSTR Path, PSECURITY_DESCRIPTOR Sd, SIZE_T *S
   return R;
 }
 
-static NTSTATUS ReadCopySecurity(HANDLE H, SECURITY_DESCRIPTOR *Sd, PVOID *Backing) {
-  SIZE_T Size = 0;
-  NTSTATUS R = ReadSecurity(H, NULL, &Size);
-  if (R != STATUS_BUFFER_OVERFLOW)
-    return R == STATUS_SUCCESS ? STATUS_INVALID_SECURITY_DESCR : R;
-  PSECURITY_DESCRIPTOR Original = malloc(Size);
-  if (!Original)
-    return STATUS_NO_MEMORY;
-  R = ReadSecurity(H, Original, &Size);
+typedef struct {
+  SECURITY_DESCRIPTOR Descriptor;
+  /* Self-relative descriptors contain aligned SID/ACL fields. */
+  union {
+    SECURITY_DESCRIPTOR Align;
+    BYTE Bytes[512];
+  } Small;
+  PVOID Heap;
+} COPY_SECURITY;
+
+static NTSTATUS ReadCopySecurity(HANDLE H, COPY_SECURITY *Copy) {
+  Copy->Heap = NULL;
+  SIZE_T Size = sizeof Copy->Small.Bytes;
+  PSECURITY_DESCRIPTOR Original = Copy->Small.Bytes;
+  NTSTATUS R = ReadSecurity(H, Original, &Size);
+  if (R == STATUS_BUFFER_OVERFLOW) {
+    if (Size <= sizeof Copy->Small.Bytes)
+      return STATUS_INVALID_SECURITY_DESCR;
+    Original = malloc(Size);
+    if (!Original)
+      return STATUS_NO_MEMORY;
+    Copy->Heap = Original;
+    R = ReadSecurity(H, Original, &Size);
+  }
   if (NT_SUCCESS(R)) {
+    SECURITY_DESCRIPTOR *Sd = &Copy->Descriptor;
     BOOL Present, Defaulted;
     PACL Dacl;
     PSID Owner, Group;
@@ -48,24 +64,23 @@ static NTSTATUS ReadCopySecurity(HANDLE H, SECURITY_DESCRIPTOR *Sd, PVOID *Backi
         !SetSecurityDescriptorControl(Sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED))
       R = W32Err(GetLastError());
   }
-  if (NT_SUCCESS(R))
-    *Backing = Original;
-  else
-    free(Original);
+  if (!NT_SUCCESS(R)) {
+    free(Copy->Heap);
+    Copy->Heap = NULL;
+  }
   return R;
 }
 
 /* The data handle already carries READ_CONTROL through GENERIC_READ. If
    the lower does not advertise ACLs, keep using the upper-root policy. */
-static NTSTATUS GetCopySecurity(PCWSTR Lower, HANDLE Source, SECURITY_DESCRIPTOR *Sd,
-                                PVOID *Backing) {
+static NTSTATUS GetCopySecurity(PCWSTR Lower, HANDLE Source, COPY_SECURITY *Copy) {
   if (g_LowerHasAcls && Source != INVALID_HANDLE_VALUE)
-    return ReadCopySecurity(Source, Sd, Backing);
+    return ReadCopySecurity(Source, Copy);
   HANDLE H = OpenUnderlying(g_LowerHasAcls ? Lower : g_UpperRoot,
                              TRUE, READ_CONTROL, FILE_OPEN_REPARSE_POINT);
   if (H == INVALID_HANDLE_VALUE)
     return W32Err(GetLastError());
-  NTSTATUS R = ReadCopySecurity(H, Sd, Backing);
+  NTSTATUS R = ReadCopySecurity(H, Copy);
   CloseHandle(H);
   return R;
 }

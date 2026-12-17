@@ -359,17 +359,16 @@ static HANDLE OpenCopySource(PCWSTR Src) {
 static NTSTATUS CopyOpenedFile(PCWSTR Src, HANDLE Sh, DWORD SrcAttr,
                                const FILE_BASIC_INFO *Times, PCWSTR Dst) {
   NTSTATUS R;
-  SECURITY_DESCRIPTOR Sd;
-  PVOID Backing;
-  R = GetCopySecurity(Src, Sh, &Sd, &Backing);
+  COPY_SECURITY Security;
+  R = GetCopySecurity(Src, Sh, &Security);
   if (!NT_SUCCESS(R)) {
     return R;
   }
-  SECURITY_ATTRIBUTES Sa = {sizeof Sa, &Sd, FALSE};
+  SECURITY_ATTRIBUTES Sa = {sizeof Sa, &Security.Descriptor, FALSE};
   HANDLE Dh;
   PWSTR StagePath;
   R = CreateCopyStage(&Sa, &Dh, &StagePath);
-  free(Backing);
+  free(Security.Heap);
   if (!NT_SUCCESS(R)) {
     return R;
   }

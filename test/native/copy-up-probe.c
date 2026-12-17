@@ -651,38 +651,23 @@ int wmain(int argc, wchar_t **argv) {
     return TestMountedEaOverwrite(argv[2]);
   if (argc == 4 && !wcscmp(argv[1], L"--create-with-ea"))
     return TestEaCreate(argv[3], !wcscmp(argv[2], L"directory"));
-  if (argc == 6 && !wcscmp(argv[1], L"--parent-batch")) {
+  if (argc == 5 && !wcscmp(argv[1], L"--parent-batch")) {
     g_LowerRoot = NormalizeRootDir(argv[2]);
     g_UpperRoot = NormalizeRootDir(argv[3]);
-    BOOL HasMarker = !wcscmp(argv[4], L"dwarfs");
-    if (!g_LowerRoot || !g_UpperRoot || !LoadEaFunctions() ||
-        !QueryVolumeFeatures(g_LowerRoot, &g_LowerHasAcls, &g_LowerHasStreams, &g_LowerHasEas))
-      return 1;
-    WCHAR FsName[64] = L"<unavailable>";
-    HANDLE LowerRoot = OpenUnderlying(g_LowerRoot, TRUE, FILE_READ_ATTRIBUTES, 0);
-    if (LowerRoot != INVALID_HANDLE_VALUE) {
-      GetVolumeInformationByHandleW(LowerRoot, NULL, 0, NULL, NULL, NULL, FsName, ARRAYSIZE(FsName));
-      CloseHandle(LowerRoot);
-    }
-    wprintf(L"Parent batching backing volume: %ls\n", FsName);
-    if (DetectLowerParentBatch() != HasMarker)
-      return 1;
-    if (HasMarker) {
-      PWSTR Name = StrDup(argv[5]);
-      if (!Name)
-        return 2;
+    PWSTR Name = StrDup(argv[4]);
+    int Result = 1;
+    if (g_LowerRoot && g_UpperRoot && Name && LoadEaFunctions() && g_QueryNamedAttributes) {
       SIZE_T Checked = 0;
       BOOL FirstUpperDirectory;
       PWSTR First = wcschr(Name + 1, L'\\');
-      BOOL Fast = First && TryLowerParentPrefix(Name, First - Name, &Checked, &FirstUpperDirectory);
-      BOOL Ok = Fast && Checked == (SIZE_T)(wcsrchr(Name, L'\\') - Name);
-      free(Name);
-      if (!Ok)
-        return 3;
+      if (First && TryLowerParentPrefix(Name, First - Name, &Checked, &FirstUpperDirectory) &&
+          Checked == (SIZE_T)(wcsrchr(Name, L'\\') - Name))
+        Result = 0;
     }
+    free(Name);
     free(g_LowerRoot);
     free(g_UpperRoot);
-    return 0;
+    return Result;
   }
   if (argc == 4 && !wcscmp(argv[1], L"--handle-metadata"))
     return TestHandleMetadata(argv[2], !wcscmp(argv[3], L"long"));

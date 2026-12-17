@@ -1,6 +1,5 @@
-/* One lower query for an ordinary deep chain, never a persistent root
-   handle. The filesystem identification only selects when to try this;
-   successful no-reparse resolution is required on the fresh handle. */
+/* One lower query for an ordinary deep chain. Opening a fresh root
+   avoids retaining an old backing directory across requests. */
 static BOOL TryLowerParentPrefix(PWSTR Name, SIZE_T First, PSIZE_T Checked,
                                  BOOL *FirstUpperDirectory) {
   *FirstUpperDirectory = FALSE;

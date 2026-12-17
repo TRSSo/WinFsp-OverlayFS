@@ -35,7 +35,9 @@ try {
                 $mounts[$arm] = Join-Path $WorkDir $name
                 $uppers[$arm] = [IO.Directory]::CreateDirectory((Join-Path $upperRoot "$name-upper")).FullName
                 $exe = if ($arm -eq 'control') { $ControlPath } else { $BatchedPath }
-                $server = Start-BenchProcess $exe @('-l', $lower, '-u', $uppers[$arm], '-m', $name) $WorkDir
+                $argsForMount = @('-l', $lower, '-u', $uppers[$arm], '-m', $name)
+                if ($arm -eq 'batched' -and $pair -ne 'ntfs-ntfs') { $argsForMount += '--batch-lower-parents' }
+                $server = Start-BenchProcess $exe $argsForMount $WorkDir
                 $servers.Add($server)
                 Wait-BenchMount $server $mounts[$arm]
             }

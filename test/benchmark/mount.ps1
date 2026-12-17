@@ -213,7 +213,7 @@ try {
         baseline = Join-Path $WorkDir 'baseline-mount'
         current = Join-Path $WorkDir 'current-mount'
     }
-    $child = Start-BenchProcess $Dwarfs @($image, 'lower', '-o', 'case_insensitive,FileSystemName=DwarFS') $WorkDir
+    $child = Start-BenchProcess $Dwarfs @($image, 'lower', '-o', 'case_insensitive') $WorkDir
     $processes.Add($child)
     Wait-BenchMount $child $mounts.direct
     if (![IO.File]::Exists((Join-Path $mounts.direct 'FILES\D00\F0000.TXT'))) {
@@ -232,7 +232,9 @@ try {
         New-LargeEnumFixture $upper 'enum-upper' $true
         New-LargeEnumFixture $upper 'enum-merged' $true
         $exe = if ($name -eq 'baseline') { $baseline } else { $OverlayPath }
-        $child = Start-BenchProcess $exe @('-l', $mounts.direct, '-u', $upper, '-m', "$name-mount") $WorkDir
+        $argsForMount = @('-l', $mounts.direct, '-u', $upper, '-m', "$name-mount")
+        if ($name -eq 'current') { $argsForMount += '--batch-lower-parents' }
+        $child = Start-BenchProcess $exe $argsForMount $WorkDir
         $processes.Add($child)
         Wait-BenchMount $child $mounts[$name]
     }

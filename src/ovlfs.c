@@ -33,6 +33,10 @@
 #define ROOT_LINK_PREFIX L"\uF03Aroot-link\uF02E"
 #define COPY_BUF_SIZE (1024 * 1024)
 #define OVL_EA_CAPACITY (64 * 1024)
+#define COPY_START_SIZE OVL_EA_CAPACITY
+#if COPY_START_SIZE < OVL_EA_CAPACITY || COPY_START_SIZE > COPY_BUF_SIZE
+#error Copy buffer sizes must accommodate extended attributes
+#endif
 #define ALLOC_UNIT ((UINT64)512 * 8)
 
 /* Keep the implementation fragments in one translation unit. */

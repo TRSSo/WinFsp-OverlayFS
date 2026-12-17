@@ -183,8 +183,8 @@ for ($round = 0; $round -le 5; $round++) {
     }
 }
 # Include empty and boundary-sized dense files without relying on filesystem
-# compression or sparsity; target the current 1 MiB internal copy buffer.
-$boundarySizes = @(0, (1MB - 1), 1MB, (1MB + 1))
+# compression or sparsity; exercise both ends of the adaptive buffer range.
+$boundarySizes = @(0, (64KB - 1), 64KB, (64KB + 1), (1MB - 1), 1MB, (1MB + 1))
 $boundaryBytes = [byte[]]::new(1MB + 1)
 [Random]::new(31).NextBytes($boundaryBytes)
 # Make the final original byte visibly different from the probe's 0xA5 write.
@@ -290,7 +290,7 @@ try {
         enumerate  = @{ Rounds = 5;  Units = 2048; Unit = 'entries' }
         sequential = @{ Rounds = 5;  Units = 16;   Unit = 'MiB' }
         'copy-up'       = @{ Rounds = 5; Units = 64; Unit = 'files' }
-        'copy-boundary' = @{ Rounds = 5; Units = 16; Unit = 'files' }
+        'copy-boundary' = @{ Rounds = 5; Units = ($boundarySizes.Count * 4); Unit = 'files' }
         'upper-only'    = @{ Rounds = 6; Units = 512; Unit = 'files' }
         'upper-shadow'  = @{ Rounds = 6; Units = 512; Unit = 'files' }
         'enum-upper'    = @{ Rounds = 8; Units = 8192; Unit = 'entries' }

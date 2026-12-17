@@ -20,13 +20,19 @@ if ($define.Matches($entry).Count -ne 1 -or
     throw 'Update the benchmark baseline arm to match the production copy buffer'
 }
 
-$buffers = @(256, 1024, 4096, 8192)
+$buffers = @(256, 1024, '1024-fixed', 4096, 8192)
 $binaries = @{ 1024 = $OverlayPath }
 foreach ($size in $buffers | Where-Object { $_ -ne 1024 }) {
     $source = Join-Path $root "buffer-$size.c"
     $binary = Join-Path $root "buffer-$size.exe"
     $obj = Join-Path $root "buffer-$size.obj"
-    $variant = $define.Replace($entry, "#define COPY_BUF_SIZE ($size * 1024)")
+    if ($size -eq '1024-fixed') {
+        $start = [regex]'(?m)^#define COPY_START_SIZE OVL_EA_CAPACITY(?=\r?$)'
+        if ($start.Matches($entry).Count -ne 1) { throw 'Expected the current adaptive copy buffer' }
+        $variant = $start.Replace($entry, '#define COPY_START_SIZE COPY_BUF_SIZE')
+    } else {
+        $variant = $define.Replace($entry, "#define COPY_BUF_SIZE ($size * 1024)")
+    }
     Set-Content -LiteralPath $source -Value $variant -NoNewline -Encoding utf8NoBOM
     & cl.exe /nologo /utf-8 /O2 /W3 /I (Join-Path $Sdk 'inc') /I $sourceDir $source "/Fo:$obj" /link "/LIBPATH:$(Join-Path $Sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$binary"
     if ($LASTEXITCODE -ne 0) { throw "Could not build the $size KiB benchmark variant" }
@@ -69,7 +75,9 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not build the large copy-up image' }
 
 function Get-SweepMedian([double[]] $Values) {
     $sorted = @($Values | Sort-Object)
-    ($sorted[1] + $sorted[2]) / 2
+    $mid = [int][Math]::Floor($sorted.Count / 2)
+    if ($sorted.Count % 2) { return $sorted[$mid] }
+    ($sorted[$mid - 1] + $sorted[$mid]) / 2
 }
 
 function Assert-BufferHashes([string] $Directory, [string[]] $Names, [hashtable] $Expected) {
@@ -90,7 +98,7 @@ try {
         $indices = if ($workload -eq 'serial') { @(0) } else { @(1..4) }
         $totalMiB = if ($workload -eq 'serial') { 64 } else { 128 }
         $names = @($indices | ForEach-Object { "large-$_.bin" })
-        for ($round = 0; $round -lt 4; $round++) {
+        for ($round = 0; $round -lt $buffers.Count; $round++) {
             for ($slot = 0; $slot -lt $buffers.Count; $slot++) {
                 $size = $buffers[($round + $slot) % $buffers.Count]
                 $tag = "$workload-$round-$size"

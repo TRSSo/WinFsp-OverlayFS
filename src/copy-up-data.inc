@@ -1,15 +1,36 @@
+typedef struct {
+  PVOID Data;
+  DWORD Capacity;
+} COPY_BUFFER;
+
+/* No live bytes when growing. Continue with the smaller buffer on OOM. */
+static void GrowCopyBuffer(COPY_BUFFER *Buffer) {
+  if (Buffer->Capacity == COPY_BUF_SIZE)
+    return;
+  PVOID Data = malloc(COPY_BUF_SIZE);
+  if (Data) {
+    free(Buffer->Data);
+    Buffer->Data = Data;
+    Buffer->Capacity = COPY_BUF_SIZE;
+  }
+}
+
 /* A negative length copies to EOF; a range must supply every requested byte. */
-static NTSTATUS CopyBytes(HANDLE Src, HANDLE Dst, PVOID Buffer, LONGLONG Length) {
+static NTSTATUS CopyBytes(HANDLE Src, HANDLE Dst, COPY_BUFFER *Buffer, LONGLONG Length) {
+  DWORD BeforeGrowth = Length < 0 && Buffer->Capacity < COPY_BUF_SIZE ? Buffer->Capacity : 0;
   while (Length) {
-    DWORD Wanted = Length > 0 && Length < COPY_BUF_SIZE ? (DWORD)Length : COPY_BUF_SIZE;
+    DWORD Wanted = Length > 0 && Length < Buffer->Capacity ? (DWORD)Length : Buffer->Capacity;
     DWORD Got;
-    if (!ReadFile(Src, Buffer, Wanted, &Got, NULL))
+    if (!ReadFile(Src, Buffer->Data, Wanted, &Got, NULL))
       return W32Err(GetLastError());
     if (!Got)
       return Length < 0 ? STATUS_SUCCESS : STATUS_END_OF_FILE;
     if (Length > 0)
       Length -= Got;
-    PUINT8 Next = Buffer;
+    BOOL Grow = BeforeGrowth && Got >= BeforeGrowth;
+    if (BeforeGrowth)
+      BeforeGrowth = Grow ? 0 : BeforeGrowth - Got;
+    PUINT8 Next = Buffer->Data;
     while (Got) {
       DWORD Written;
       if (!WriteFile(Dst, Next, Got, &Written, NULL))
@@ -19,11 +40,13 @@ static NTSTATUS CopyBytes(HANDLE Src, HANDLE Dst, PVOID Buffer, LONGLONG Length)
       Got -= Written;
       Next += Written;
     }
+    if (Grow)
+      GrowCopyBuffer(Buffer);
   }
   return STATUS_SUCCESS;
 }
 
-static NTSTATUS CopyStreamBytes(HANDLE Src, HANDLE Dst, PVOID Buffer) {
+static NTSTATUS CopyStreamBytes(HANDLE Src, HANDLE Dst, COPY_BUFFER *Buffer) {
   return CopyBytes(Src, Dst, Buffer, -1);
 }
 
@@ -33,11 +56,12 @@ static BOOL SparseControlUnsupported(DWORD Error) {
 
 /* This runs only for an existing sparse data stream. If either backing
    filesystem lacks sparse support, preserve the data through the dense path. */
-static NTSTATUS CopySparseBytes(HANDLE Src, HANDLE Dst, PVOID Buffer) {
+static NTSTATUS CopySparseBytes(HANDLE Src, HANDLE Dst, COPY_BUFFER *Buffer) {
   LARGE_INTEGER Size;
   if (!GetFileSizeEx(Src, &Size))
     return W32Err(GetLastError());
 
+  GrowCopyBuffer(Buffer);
   FILE_ALLOCATED_RANGE_BUFFER Ranges[64];
   LONGLONG Cursor = 0;
   BOOL Sparse = FALSE;
@@ -93,7 +117,7 @@ static NTSTATUS CopySparseBytes(HANDLE Src, HANDLE Dst, PVOID Buffer) {
 
 /* Only copy a native named $DATA stream of the still-open source object. */
 static NTSTATUS CopyNamedStream(PCWSTR Src, PCWSTR Stage, PCWSTR Stream,
-                                const BY_HANDLE_FILE_INFORMATION *Source, PVOID Buffer, BOOLEAN Link) {
+                                const BY_HANDLE_FILE_INFORMATION *Source, COPY_BUFFER *Buffer, BOOLEAN Link) {
   PCWSTR Suffix = Stream[0] == L':' ? wcschr(Stream + 1, L':') : NULL;
   if (!Suffix || Suffix == Stream + 1 || _wcsicmp(Suffix, L":$DATA"))
     return STATUS_IO_DEVICE_ERROR;
@@ -177,7 +201,7 @@ static NTSTATUS QueryBackingStreams(HANDLE Handle, PVOID *PList, PDWORD PCapacit
 }
 
 static NTSTATUS CopyStreamList(HANDLE SourceHandle, PCWSTR Src, PCWSTR Stage,
-                              PVOID Buffer, const void *List, DWORD Capacity, BOOLEAN Link) {
+                              COPY_BUFFER *Buffer, const void *List, DWORD Capacity, BOOLEAN Link) {
   NTSTATUS R = STATUS_SUCCESS;
   BY_HANDLE_FILE_INFORMATION Source;
   BOOLEAN HaveIdentity = FALSE;
@@ -227,7 +251,7 @@ static NTSTATUS CopyStreamList(HANDLE SourceHandle, PCWSTR Src, PCWSTR Stage,
   return R;
 }
 
-static NTSTATUS CopyNamedStreams(HANDLE Source, PCWSTR Src, PCWSTR Stage, PVOID Buffer) {
+static NTSTATUS CopyNamedStreams(HANDLE Source, PCWSTR Src, PCWSTR Stage, COPY_BUFFER *Buffer) {
   if (!g_LowerHasStreams)
     return STATUS_SUCCESS;
   PVOID List;
@@ -246,9 +270,9 @@ static NTSTATUS CopyLinkStreams(HANDLE Source, PCWSTR Src, PCWSTR Stage) {
   DWORD Capacity;
   NTSTATUS R = QueryBackingStreams(Source, &List, &Capacity);
   if (NT_SUCCESS(R) && List) {
-    PVOID Buffer = malloc(COPY_BUF_SIZE);
-    R = Buffer ? CopyStreamList(Source, Src, Stage, Buffer, List, Capacity, TRUE) : STATUS_NO_MEMORY;
-    free(Buffer);
+    COPY_BUFFER Buffer = {malloc(COPY_BUF_SIZE), COPY_BUF_SIZE};
+    R = Buffer.Data ? CopyStreamList(Source, Src, Stage, &Buffer, List, Capacity, TRUE) : STATUS_NO_MEMORY;
+    free(Buffer.Data);
   }
   free(List);
   return R;
@@ -285,7 +309,8 @@ static NTSTATUS CopyFileEas(HANDLE Source, HANDLE Stage, PVOID Buffer) {
 static NTSTATUS StageDirectoryMetadata(HANDLE Source, PCWSTR Lower, PCWSTR Upper,
                                         SECURITY_ATTRIBUTES *Sa, FILE_BASIC_INFO *Basic,
                                         PBOOLEAN Handled) {
-  PVOID List = NULL, Eas = NULL, Buffer = NULL;
+  PVOID List = NULL, Eas = NULL;
+  COPY_BUFFER Buffer = {NULL, COPY_BUF_SIZE};
   DWORD Capacity = 0;
   ULONG EaLength = 0;
   PWSTR Dir = NULL, Stage = NULL;
@@ -300,7 +325,7 @@ static NTSTATUS StageDirectoryMetadata(HANDLE Source, PCWSTR Lower, PCWSTR Upper
     goto done;
 
   *Handled = TRUE;
-  if (List && !(Buffer = malloc(COPY_BUF_SIZE)))
+  if (List && !(Buffer.Data = malloc(Buffer.Capacity)))
     R = STATUS_NO_MEMORY;
   else
     R = EnsureStageDirectory(&Dir);
@@ -326,7 +351,7 @@ static NTSTATUS StageDirectoryMetadata(HANDLE Source, PCWSTR Lower, PCWSTR Upper
   if (NT_SUCCESS(R)) {
     R = EaLength ? SetBackingEas(H, Eas, EaLength) : STATUS_SUCCESS;
     if (NT_SUCCESS(R) && List)
-      R = CopyStreamList(Source, Lower, Stage, Buffer, List, Capacity, FALSE);
+      R = CopyStreamList(Source, Lower, Stage, &Buffer, List, Capacity, FALSE);
     if (NT_SUCCESS(R) &&
         !SetFileInformationByHandle(H, FileBasicInfo, Basic, sizeof *Basic))
       R = W32Err(GetLastError());
@@ -343,7 +368,7 @@ static NTSTATUS StageDirectoryMetadata(HANDLE Source, PCWSTR Lower, PCWSTR Upper
 done:
   free(Stage);
   free(Dir);
-  free(Buffer);
+  free(Buffer.Data);
   free(List);
   free(Eas);
   return R;
@@ -372,16 +397,17 @@ static NTSTATUS CopyOpenedFile(PCWSTR Src, HANDLE Sh, DWORD SrcAttr,
   if (!NT_SUCCESS(R)) {
     return R;
   }
-  PVOID Buf = malloc(COPY_BUF_SIZE);
-  R = !Buf ? STATUS_NO_MEMORY :
-      SrcAttr & FILE_ATTRIBUTE_SPARSE_FILE ? CopySparseBytes(Sh, Dh, Buf) :
-                                            CopyStreamBytes(Sh, Dh, Buf);
+  DWORD Initial = SrcAttr & FILE_ATTRIBUTE_SPARSE_FILE ? COPY_BUF_SIZE : COPY_START_SIZE;
+  COPY_BUFFER Buf = {malloc(Initial), Initial};
+  R = !Buf.Data ? STATUS_NO_MEMORY :
+      SrcAttr & FILE_ATTRIBUTE_SPARSE_FILE ? CopySparseBytes(Sh, Dh, &Buf) :
+                                            CopyStreamBytes(Sh, Dh, &Buf);
   if (NT_SUCCESS(R) && g_LowerHasEas)
-    R = CopyFileEas(Sh, Dh, Buf);
+    R = CopyFileEas(Sh, Dh, Buf.Data);
   if (NT_SUCCESS(R))
-    R = CopyNamedStreams(Sh, Src, StagePath, Buf);
+    R = CopyNamedStreams(Sh, Src, StagePath, &Buf);
   free(StagePath);
-  free(Buf);
+  free(Buf.Data);
   if (NT_SUCCESS(R)) {
     FILE_BASIC_INFO Info = *Times;
     Info.ChangeTime.QuadPart = 0;

@@ -80,7 +80,20 @@ static __declspec(thread) BOOL InOpen, InDirectory;
 static __declspec(thread) PCWSTR CallbackName;
 static __declspec(thread) BOOL InSecurityByName;
 static HANDLE Command, Ack;
-static PCWSTR ReportPath;
+static PCWSTR ReportPath, NameReportPath;
+
+#define MAX_NAMED_ROWS 96
+typedef struct {
+  WCHAR Path[512];
+  BUCKET_ID Id;
+  NTSTATUS Status;
+  LONGLONG Calls, Ticks;
+} NAMED_ROW;
+
+static NAMED_ROW NamedRows[MAX_NAMED_ROWS];
+static SRWLOCK NamedLock = SRWLOCK_INIT;
+static unsigned NamedCount;
+static BOOL NamedOverflow;
 
 static LONGLONG Now(void) {
   LARGE_INTEGER T;
@@ -98,6 +111,54 @@ static void Record(BUCKET_ID Id, LONGLONG Start) {
     InterlockedIncrement64(&Profile[Id].Calls);
     InterlockedAdd64(&Profile[Id].Ticks, Delta);
   }
+}
+
+static void RecordName(BUCKET_ID Id, LONGLONG Start, PCWSTR Path, NTSTATUS Status) {
+  if (!Start)
+    return;
+  LONGLONG Delta = Now() - Start;
+  if (!NameReportPath) {
+    InterlockedIncrement64(&Profile[Id].Calls);
+    InterlockedAdd64(&Profile[Id].Ticks, Delta);
+    return;
+  }
+
+  /* Measure before the lock; ignore callbacks not finished by capture end. */
+  AcquireSRWLockExclusive(&NamedLock);
+  if (!Enabled) {
+    ReleaseSRWLockExclusive(&NamedLock);
+    return;
+  }
+  InterlockedIncrement64(&Profile[Id].Calls);
+  InterlockedAdd64(&Profile[Id].Ticks, Delta);
+  if (Path && !*Path)
+    Path = L"\\";
+  SIZE_T Length = Path ? wcslen(Path) : 0;
+  if (!Length || Length >= ARRAYSIZE(NamedRows[0].Path)) {
+    NamedOverflow = TRUE;
+  } else {
+    unsigned I;
+    for (I = 0; I < NamedCount; ++I) {
+      NAMED_ROW *Row = &NamedRows[I];
+      if (Row->Id == Id && Row->Status == Status &&
+          CompareStringOrdinal(Row->Path, -1, Path, -1, TRUE) == CSTR_EQUAL)
+        break;
+    }
+    if (I < MAX_NAMED_ROWS) {
+      NAMED_ROW *Row = &NamedRows[I];
+      if (I == NamedCount) {
+        ++NamedCount;
+        Row->Id = Id;
+        Row->Status = Status;
+        memcpy(Row->Path, Path, (Length + 1) * sizeof(WCHAR));
+      }
+      ++Row->Calls;
+      Row->Ticks += Delta;
+    } else {
+      NamedOverflow = TRUE;
+    }
+  }
+  ReleaseSRWLockExclusive(&NamedLock);
 }
 
 static HANDLE WINAPI ProfileCreateFile(PCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES,
@@ -338,7 +399,7 @@ static NTSTATUS ProfileOpen(FSP_FILE_SYSTEM *Fs, PCWSTR Name, UINT32 Options,
   NTSTATUS R = OvlOpen(Fs, Name, Options, Granted, Context, Info);
   InOpen = FALSE;
   CallbackName = NULL;
-  Record(CallbackOpen, Start);
+  RecordName(CallbackOpen, Start, Name, R);
   return R;
 }
 
@@ -350,7 +411,7 @@ static NTSTATUS ProfileSecurityByName(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PUINT32 
   NTSTATUS R = OvlGetSecurityByName(Fs, Name, Attr, Desc, Size);
   CallbackName = NULL;
   InSecurityByName = FALSE;
-  Record(CallbackSecurity, Start);
+  RecordName(CallbackSecurity, Start, Name, R);
   return R;
 }
 
@@ -495,6 +556,31 @@ static NTSTATUS ProfileFsCreate(PWSTR Device, const FSP_FSCTL_VOLUME_PARAMS *Par
   return FspFileSystemCreate(Device, Params, &Wrapped, Fs);
 }
 
+static BOOL WriteNameReport(LONGLONG Frequency) {
+  if (!NameReportPath)
+    return TRUE;
+  FILE *Report = _wfopen(NameReportPath, L"wt, ccs=UTF-8");
+  if (!Report)
+    return FALSE;
+  AcquireSRWLockShared(&NamedLock);
+  fputws(L"path,callback,status,calls,ticks,frequency,overflow\n", Report);
+  for (unsigned I = 0; I < NamedCount; ++I) {
+    const NAMED_ROW *Row = &NamedRows[I];
+    fputwc(L'"', Report);
+    for (PCWSTR P = Row->Path; *P; ++P) {
+      if (*P == L'"')
+        fputwc(L'"', Report);
+      fputwc(*P, Report);
+    }
+    fwprintf(Report, L"\",%hs,0x%08lX,%lld,%lld,%lld,%d\n",
+             BucketNames[Row->Id], (ULONG)Row->Status,
+             Row->Calls, Row->Ticks, Frequency, NamedOverflow);
+  }
+  ReleaseSRWLockShared(&NamedLock);
+  BOOL Ok = !ferror(Report);
+  return fclose(Report) == 0 && Ok;
+}
+
 static DWORD WINAPI Collect(LPVOID Unused) {
   (void)Unused;
   if (WaitForSingleObject(Command, 60000) != WAIT_OBJECT_0)
@@ -503,7 +589,11 @@ static DWORD WINAPI Collect(LPVOID Unused) {
   SetEvent(Ack);
   if (WaitForSingleObject(Command, 60000) != WAIT_OBJECT_0)
     return 2;
+  if (NameReportPath)
+    AcquireSRWLockExclusive(&NamedLock);
   InterlockedExchange(&Enabled, 0);
+  if (NameReportPath)
+    ReleaseSRWLockExclusive(&NamedLock);
   LARGE_INTEGER Frequency;
   QueryPerformanceFrequency(&Frequency);
   FILE *Report = _wfopen(ReportPath, L"wb");
@@ -516,6 +606,8 @@ static DWORD WINAPI Collect(LPVOID Unused) {
             InterlockedCompareExchange64(&Profile[i].Ticks, 0, 0),
             Frequency.QuadPart);
   fclose(Report);
+  if (!WriteNameReport(Frequency.QuadPart))
+    return 4;
   SetEvent(Ack);
   return 0;
 }
@@ -526,12 +618,20 @@ int wmain(int argc, WCHAR **argv) {
   Command = OpenEventW(SYNCHRONIZE, FALSE, argv[argc - 3]);
   Ack = OpenEventW(EVENT_MODIFY_STATE, FALSE, argv[argc - 2]);
   ReportPath = argv[argc - 1];
+  int OverlayArgc = argc - 3;
+  const WCHAR NameOption[] = L"--profile-names=";
+  if (OverlayArgc > 1 &&
+      !wcsncmp(argv[OverlayArgc - 1], NameOption, ARRAYSIZE(NameOption) - 1)) {
+    NameReportPath = argv[--OverlayArgc] + ARRAYSIZE(NameOption) - 1;
+    if (!*NameReportPath)
+      return 2;
+  }
   if (!Command || !Ack)
     return 3;
   HANDLE Thread = CreateThread(NULL, 0, Collect, NULL, 0, NULL);
   if (!Thread)
     return 4;
   CloseHandle(Thread);
-  argv[argc - 3] = NULL;
-  return OverlayMain(argc - 3, argv);
+  argv[OverlayArgc] = NULL;
+  return OverlayMain(OverlayArgc, argv);
 }

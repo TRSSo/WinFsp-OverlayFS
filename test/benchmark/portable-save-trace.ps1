@@ -11,7 +11,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not build the Notepad++ save callback pr
 $settings = [IO.Directory]::CreateDirectory((Join-Path $traceRoot 'settings')).FullName
 Copy-Item -LiteralPath (Join-Path $fixture "$relative\config.xml") -Destination $settings
 $payload = $saveBenchPayloads['1 MiB']
-$name = Get-SaveBenchDocument $payload.Length 1
+$traceDocument = Get-SaveBenchDocument $payload.Length 1
 $rows = [Collections.Generic.List[object]]::new()
 
 function Set-SaveTraceMark($App, [char] $Mark) {
@@ -33,9 +33,9 @@ function Trace-Save([string] $Arm, [string] $Phase, [int] $Round, [string] $Uppe
     $state = $app = $null
     try {
         $state = New-PortableMount 'default' $tag -UpperPath $Upper -ProfileExe $profile -ProfileArgs @($cmd, $ackName, $capture)
-        $file = Join-Path $relative $name
+        $file = Join-Path $relative $traceDocument
         $backing = Join-Path $state.Upper $file
-        $app = Open-PortableEditor $state.Mount $settings -Name $name -Length $payload.Length
+        $app = Open-PortableEditor $state.Mount $settings -Name $traceDocument -Length $payload.Length
         if ([IO.File]::Exists($backing)) { throw "$tag unexpectedly copied up before saving" }
         $expected = $payload
         if ($Phase -eq 'overwrite') {

@@ -403,6 +403,7 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                     Test-MovedLinkMetadata $mount $Upper $Lower $copyProbe $Label $phase
                 }
                 Test-VolumeAbsoluteLinks $mount $Lower $copyProbe $phase
+                if ($NtfsFixtures) { Test-LowerNativeJunction $mount $Lower $Upper $copyProbe $phase }
                 Test-OpaqueReparseData $mount (Join-Path $root "$Label-host-targets") $Upper $copyProbe $phase
                 Test-MountedStreams $mount $Lower $Upper $Label $phase
                 Test-LowerOnlyCrossParentRename $mount $Upper $Lower $Label $phase
@@ -750,6 +751,7 @@ try {
     $ntfsLower = Join-Path $root 'ntfs-lower'
     Copy-Item -LiteralPath $seed -Destination $ntfsLower -Recurse
     New-RelativeLinkFixture $ntfsLower
+    New-LowerNativeJunctionFixture $ntfsLower $copyProbe
     New-LowerLinkSecurityFixture $ntfsLower $copyProbe
     New-NtfsLinkMetadataFixture $ntfsLower $copyProbe
     New-PosixNtfsFixture $ntfsLower

@@ -174,6 +174,36 @@ function Test-VolumeAbsoluteLinks([string] $Mount, [string] $Lower,
     Write-Host "PASS same-volume absolute links / $Phase"
 }
 
+function New-LowerNativeJunctionFixture([string] $Lower, [string] $Probe) {
+    $target = [IO.Directory]::CreateDirectory((Join-Path $Lower 'native-junction-target')).FullName
+    [IO.File]::WriteAllText((Join-Path $target 'value.txt'), 'native lower target')
+    $link = [IO.Directory]::CreateDirectory((Join-Path $Lower 'native-lower-junction')).FullName
+    & $Probe '--link-control' 'raw-set' $link $target 'dir'
+    if ($LASTEXITCODE -ne 0) { throw "Could not create the native lower junction: $LASTEXITCODE" }
+}
+
+function Test-LowerNativeJunction([string] $Mount, [string] $Lower, [string] $Upper,
+                                  [string] $Probe, [string] $Phase) {
+    $target = Join-Path $Lower 'native-junction-target'
+    $link = Join-Path $Mount 'native-lower-junction'
+    if ($Phase -eq 'write') {
+        [IO.File]::WriteAllText((Join-Path $Mount 'native-junction-target\value.txt'), 'upper override')
+    }
+    # The target text names the physical lower tree, not the OverlayFS mount.
+    # Reading or following the lower junction must not reinterpret it.
+    foreach ($path in @((Join-Path $Lower 'native-lower-junction'), $link)) {
+        & $Probe '--link-control' 'raw-check' $path $target 'dir'
+        if ($LASTEXITCODE -ne 0) { throw "Native junction data changed for $path ($LASTEXITCODE)" }
+    }
+    Assert-Content $Mount 'native-junction-target\value.txt' 'upper override'
+    Assert-Content $Mount 'native-lower-junction\value.txt' 'native lower target'
+    Assert-Content $Lower 'native-junction-target\value.txt' 'native lower target'
+    if (Test-Path -LiteralPath (Join-Path $Upper 'native-lower-junction')) {
+        throw 'Opening the native lower junction unexpectedly copied it up'
+    }
+    Write-Host "PASS native lower junction preserves raw target and follows host path / $Phase"
+}
+
 function Test-OpaqueReparseData([string] $Mount, [string] $Outside, [string] $Upper,
                                 [string] $Probe, [string] $Phase) {
     $outsideFile = Join-Path $Outside 'a.txt'

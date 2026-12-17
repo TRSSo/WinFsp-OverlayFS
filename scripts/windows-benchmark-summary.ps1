@@ -103,6 +103,10 @@ function Add-WindowsBenchmarkSummary($Lines, [string] $Directory, [hashtable] $I
     $specs = [ordered]@{
         'portable-app' = @{ Title = 'Real Notepad++ startup'; Keys = @('phase', 'arm'); Metrics = [ordered]@{
             'Total ms' = 'total_ms'; 'Mount ms' = 'mount_ms'; 'Editor ms' = 'app_ms' } }
+        'portable-save' = @{ Title = 'Real Notepad++ saves (warm mounts, exact content checked)'; Keys = @('size', 'arm'); Metrics = [ordered]@{
+            'Launch and open ms' = 'app_ms'; 'First save ms' = 'first_save_ms'; 'Overwrite ms' = 'overwrite_ms' } }
+        'portable-save-query' = @{ Title = 'Standalone save preflight APIs (warm µs/call; not editor timings)'; Keys = @('arm'); Metrics = [ordered]@{
+            'Free space µs' = 'free_space_us'; 'Untouched-file attributes µs' = 'untouched_attrs_us'; 'Saved-file attributes µs' = 'saved_attrs_us' } }
         'app-launch' = @{ Title = 'Packaged fixture: DLL and loose/packed resources'; Keys = @('mode', 'arm'); Metrics = [ordered]@{
             'Wall ms' = 'wall_ms'; 'DLL ms' = 'dll_ms'; 'Resources ms' = 'resources_ms'; 'Open sum ms' = 'open_sum_ms'; 'Read sum ms' = 'read_sum_ms'; 'Close sum ms' = 'close_sum_ms' } }
         'app-mount-startup' = @{ Title = 'Packaged fixture: fresh mounts'; Keys = @('arm'); Metrics = [ordered]@{

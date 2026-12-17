@@ -38,6 +38,13 @@ $siblingText = 'This separately archived document must not change.'
 # Scintilla reports document length in UTF-8 bytes, excluding the on-disk BOM.
 $fixtureLength = $utf8Bom.GetByteCount($initialText)
 $savedDocument = 'x'
+$saveBenchPayloads = [ordered]@{}
+if ($ResultPath) {
+    $line = ('0123456789abcdef' * 7) + 'abcdefghijklmno' + "`n"
+    $saveBenchPayloads['128 B'] = $line
+    $saveBenchPayloads['1 MiB'] = $line * 8192
+}
+function Get-SaveBenchDocument([int] $Bytes, [int] $Round) { "save-bench-$Bytes-$Round.txt" }
 
 $root = $WorkDir
 $fixture = [IO.Directory]::CreateDirectory((Join-Path $WorkDir 'fixture')).FullName
@@ -54,6 +61,12 @@ Invoke-PortableCheck 'Both' 'Prepare pinned fixture' {
     [IO.File]::WriteAllText((Join-Path $portableDir 'config.xml'), '<NotepadPlus><GUIConfigs><GUIConfig name="noUpdate">yes</GUIConfig><GUIConfig name="ScintillaPrimaryView" Wrap="no"/></GUIConfigs></NotepadPlus>')
     [IO.File]::WriteAllText((Join-Path $portableDir $document), $initialText, $utf8Bom)
     [IO.File]::WriteAllText((Join-Path $portableDir $benchmarkDocument), $benchmarkText)
+    foreach ($payload in $saveBenchPayloads.Values) {
+        foreach ($round in 0..5) {
+            $name = Get-SaveBenchDocument $payload.Length $round
+            [IO.File]::WriteAllText((Join-Path $portableDir $name), $payload, $utf8Bom)
+        }
+    }
 
     $siblingPath = [IO.Directory]::CreateDirectory((Join-Path $portableDir $siblingDir)).FullName
     [IO.File]::WriteAllText((Join-Path $siblingPath $document), $siblingText)
@@ -75,8 +88,12 @@ public static class OvlPortableEditor {
         IntPtr hwnd, uint message, IntPtr wparam, IntPtr lparam, uint flags, uint timeout, out IntPtr result);
 
     public static long Send(IntPtr hwnd, uint message, int wparam) {
+        return SendWithTimeout(hwnd, message, wparam, 200);
+    }
+
+    public static long SendWithTimeout(IntPtr hwnd, uint message, int wparam, uint timeout) {
         IntPtr value;
-        if (SendMessageTimeout(hwnd, message, new IntPtr(wparam), IntPtr.Zero, 2, 200, out value) == IntPtr.Zero)
+        if (SendMessageTimeout(hwnd, message, new IntPtr(wparam), IntPtr.Zero, 2, timeout, out value) == IntPtr.Zero)
             return -1;
         return value.ToInt64();
     }
@@ -234,18 +251,27 @@ function Assert-PortableSettings([string] $Arm, [string] $Lower, [string] $Upper
     }
 }
 
-function Assert-PortableSave($App, [string] $Upper, [string] $Expected) {
-    # SCI_GETLENGTH and the application's File > Save command.
+function Assert-PortableSave($App, [string] $Upper, [string] $Expected, [switch] $Measure) {
     $expectedBytes = $utf8Bom.GetBytes($Expected)
-    if ([OvlPortableEditor]::Send($App.Editor, 2006, 0) -ne $expectedBytes.Length -or
-        [OvlPortableEditor]::Send($App.Main, 0x111, 41006) -eq -1) {
-        throw 'Notepad++ could not save the edited document'
+    if ([OvlPortableEditor]::Send($App.Editor, 2006, 0) -ne $expectedBytes.Length) {
+        throw 'Notepad++ had the wrong document length before save'
     }
+    # File > Save is sent once. Time the synchronous command, not the content
+    # check; command completion is not a power-loss durability guarantee.
+    if ($Measure) {
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $saveResult = [OvlPortableEditor]::SendWithTimeout($App.Main, 0x111, 41006, 5000)
+        $watch.Stop()
+    } else {
+        $saveResult = [OvlPortableEditor]::Send($App.Main, 0x111, 41006)
+    }
+    if ($saveResult -eq -1) { throw 'Notepad++ could not save the edited document' }
     $expectedFile = [byte[]]($utf8Bom.GetPreamble() + $expectedBytes)
     if (![IO.File]::Exists($Upper) -or
         [Convert]::ToHexString([IO.File]::ReadAllBytes($Upper)) -cne [Convert]::ToHexString($expectedFile)) {
-        throw "Notepad++ did not save the expected UTF-8 BOM and $($expectedBytes.Length) payload bytes to the upper layer"
+        throw "Notepad++ did not save the expected UTF-8 BOM and $($expectedBytes.Length) payload bytes"
     }
+    if ($Measure) { $watch.Elapsed.TotalMilliseconds }
 }
 
 function Save-PortableDocument([string] $Arm, $State) {
@@ -383,6 +409,12 @@ if ($ResultPath) {
     try {
         Invoke-PortableCheck 'All' 'Optional startup benchmark' {
             & (Join-Path $PSScriptRoot '../benchmark/portable-app.ps1') -ResultPath $ResultPath
+        }
+    } catch { $failures.Add($_.Exception.GetBaseException().Message) }
+    try {
+        Invoke-PortableCheck 'All' 'Optional save benchmark' {
+            & (Join-Path $PSScriptRoot '../benchmark/portable-save.ps1') `
+                -Path ([IO.Path]::ChangeExtension($ResultPath, '.profile-portable-save.csv'))
         }
     } catch { $failures.Add($_.Exception.GetBaseException().Message) }
 }

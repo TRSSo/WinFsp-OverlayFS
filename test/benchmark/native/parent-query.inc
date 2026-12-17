@@ -83,9 +83,12 @@ static DWORD BenchParentAttributes(PCWSTR Name, PCWSTR Full) {
 /* A diagnostic alternative: the upper tree and whiteouts still take
    precedence. Only batch when every ancestor is on the lower layer.
    Any uncertainty goes through the unchanged component-by-component walk. */
-static BOOL BenchTryParentPrefix(PWSTR Name, SIZE_T First, PSIZE_T Checked) {
+static BOOL BenchTryParentPrefix(PWSTR Name, SIZE_T First, PSIZE_T Checked,
+                                 BOOL *FirstUpperDirectory) {
+  *FirstUpperDirectory = FALSE;
+  PCWSTR Second = wcschr(Name + First + 1, L'\\');
   PWSTR Last = wcsrchr(Name, L'\\');
-  if (!Last || (SIZE_T)(Last - Name) <= First || !Last[1] || ReservedMetadataPath(Name))
+  if (!Second || Last <= Second || !Last[1] || ReservedMetadataPath(Name))
     return FALSE;
   PWSTR Upper = StrCat2(g_UpperRoot, Name);
   if (!Upper)
@@ -103,6 +106,12 @@ static BOOL BenchTryParentPrefix(PWSTR Name, SIZE_T First, PSIZE_T Checked) {
                    QueryWhiteout(Name, &Hidden) == STATUS_SUCCESS && !Hidden;
     *End = L'\\';
     if (!Visible) {
+      /* The regular upper-directory result already answers the first
+         component of the legacy walk. Do not repeat its path query. */
+      if (Length == First && Attr != INVALID_FILE_ATTRIBUTES &&
+          (Attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ==
+              FILE_ATTRIBUTE_DIRECTORY)
+        *FirstUpperDirectory = TRUE;
       free(Upper);
       return FALSE;
     }

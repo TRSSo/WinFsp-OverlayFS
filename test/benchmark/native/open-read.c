@@ -19,7 +19,8 @@ static BOOL ReadSmallFiles(PCWSTR Mode, unsigned Round) {
   BOOL Startup = !wcscmp(Mode, L"startup");
   BOOL Missing = !wcscmp(Mode, L"missing");
   BOOL Deep = Missing || !wcscmp(Mode, L"deep");
-  BOOL Copy = !wcscmp(Mode, L"copy-up");
+  BOOL DeepCopy = !wcscmp(Mode, L"copy-deep");
+  BOOL Copy = DeepCopy || !wcscmp(Mode, L"copy-up");
   BOOL Upper = !wcscmp(Mode, L"upper-only") || !wcscmp(Mode, L"upper-shadow");
   PCWSTR Depth = DepthRoot(Mode);
   BOOL RootLevel = !wcscmp(Mode, L"depth0"), OneParent = !wcscmp(Mode, L"depth1");
@@ -35,7 +36,8 @@ static BOOL ReadSmallFiles(PCWSTR Mode, unsigned Round) {
       swprintf_s(Path, ARRAYSIZE(Path), L"deep\\a\\b\\c\\d%02u\\%lc%04u.txt",
                  Index / 64, Missing ? L'm' : L'f', Index);
     else if (Copy)
-      swprintf_s(Path, ARRAYSIZE(Path), L"copy\\r%02u\\f%04u.txt", Round, Index);
+      swprintf_s(Path, ARRAYSIZE(Path), L"%ls\\r%02u\\f%04u.txt",
+                 DeepCopy ? L"copy-deep\\a\\b\\c\\d\\e" : L"copy", Round, Index);
     else if (Depth)
       swprintf_s(Path, ARRAYSIZE(Path), L"%ls\\d%02u\\f%04u.txt", Depth, Index / 64, Index);
     else if (Upper)
@@ -202,7 +204,7 @@ int wmain(int argc, WCHAR **argv) {
     return 2;
   PCWSTR Mode = argv[1];
   BOOL Boundary = !wcscmp(Mode, L"copy-boundary");
-  BOOL Copy = Boundary || !wcscmp(Mode, L"copy-up");
+  BOOL Copy = Boundary || !wcscmp(Mode, L"copy-up") || !wcscmp(Mode, L"copy-deep");
   if (argc != (Copy ? 3 : 2))
     return 2;
   unsigned Round = 0;

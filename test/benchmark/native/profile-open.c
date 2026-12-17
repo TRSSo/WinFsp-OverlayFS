@@ -48,6 +48,7 @@
   X(CallbackSecurity, "Callback.security_by_name_inclusive") \
   X(CallbackRead, "Callback.read_inclusive") \
   X(CallbackDirectory, "Callback.directory_inclusive") \
+  X(OpenAllocate, "Open.malloc") \
   X(EnumAllocate, "Enum.malloc") \
   X(EnumTable, "Enum.calloc") \
   X(EnumBacking, "Enum.backing_query")
@@ -353,9 +354,9 @@ static NTSTATUS ProfileRead(FSP_FILE_SYSTEM *Fs, PVOID Context, PVOID Buffer,
 }
 
 static void *ProfileMalloc(size_t Size) {
-  LONGLONG Start = InDirectory ? Begin() : 0;
+  LONGLONG Start = (InDirectory || InOpen) ? Begin() : 0;
   void *Result = malloc(Size);
-  TIMED_END(EnumAllocate);
+  TIMED_END(InDirectory ? EnumAllocate : OpenAllocate);
   return Result;
 }
 

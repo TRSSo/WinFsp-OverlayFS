@@ -48,7 +48,7 @@ function Get-Sample([string] $Workload, [string] $MountPath, [int] $Round = 0) {
         elseif ($Workload -eq 'startup') { Join-Path $MountPath 'open-read.exe' } else { $probe }
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $arguments = @(if ($isApp) { 'full' } else { $Workload })
-    if ($Workload -in @('copy-up', 'copy-boundary')) { $arguments += [string]$Round }
+    if ($Workload -in @('copy-up', 'copy-deep', 'copy-boundary')) { $arguments += [string]$Round }
     $sampleDir = if ($isApp) { $WorkDir } else { $MountPath }
     $process = Start-BenchProcess $exe $arguments $sampleDir -Capture:($Workload -ne 'startup')
     try {
@@ -174,12 +174,14 @@ New-UpperOpenFixture $fixture 'upper-shadow' $false
 New-LargeEnumFixture $fixture 'enum-merged' $false
 # A different lower-only batch for warmup and each measured copy-up sample.
 $bytes[63] = 0
-for ($round = 0; $round -le 5; $round++) {
-    $dir = Join-Path $fixture ('copy\r{0:D2}' -f $round)
-    $null = [IO.Directory]::CreateDirectory($dir)
-    for ($i = 0; $i -lt 64; $i++) {
-        $bytes[0] = [byte]$i
-        [IO.File]::WriteAllBytes((Join-Path $dir ('f{0:D4}.txt' -f $i)), $bytes)
+foreach ($layout in @('copy', 'copy-deep\a\b\c\d\e')) {
+    for ($round = 0; $round -le 5; $round++) {
+        $dir = Join-Path $fixture ("$layout\r{0:D2}" -f $round)
+        $null = [IO.Directory]::CreateDirectory($dir)
+        for ($i = 0; $i -lt 64; $i++) {
+            $bytes[0] = [byte]$i
+            [IO.File]::WriteAllBytes((Join-Path $dir ('f{0:D4}.txt' -f $i)), $bytes)
+        }
     }
 }
 # Include empty and boundary-sized dense files without relying on filesystem
@@ -290,6 +292,7 @@ try {
         enumerate  = @{ Rounds = 5;  Units = 2048; Unit = 'entries' }
         sequential = @{ Rounds = 5;  Units = 16;   Unit = 'MiB' }
         'copy-up'       = @{ Rounds = 5; Units = 64; Unit = 'files' }
+        'copy-deep'     = @{ Rounds = 5; Units = 64; Unit = 'files' }
         'copy-boundary' = @{ Rounds = 5; Units = ($boundarySizes.Count * 4); Unit = 'files' }
         'upper-only'    = @{ Rounds = 6; Units = 512; Unit = 'files' }
         'upper-shadow'  = @{ Rounds = 6; Units = 512; Unit = 'files' }
@@ -299,7 +302,7 @@ try {
     Write-Host "BENCH baseline=$baselineRef current=$env:GITHUB_SHA startup_reads=32 read_cache=warm copy_up=fresh-paths-no-flush"
     foreach ($workload in $workloads.Keys) {
         $order = if ($workload -in @('copy-up', 'copy-boundary')) { @('baseline', 'current', 'copy64') }
-                 elseif ($workload -in @('upper-only', 'upper-shadow', 'enum-upper', 'enum-merged')) { @('baseline', 'current') }
+                 elseif ($workload -in @('copy-deep', 'upper-only', 'upper-shadow', 'enum-upper', 'enum-merged')) { @('baseline', 'current') }
                  else { @('direct', 'baseline', 'current') }
         $spec = $workloads[$workload]
         foreach ($arm in $order) { $null = Get-Sample $workload $mounts[$arm] }
@@ -319,15 +322,19 @@ try {
         }
     }
     # Verify actual upper publication outside the timed sample, and confirm that the lower source is unchanged at the write offset.
-    for ($round = 0; $round -le 5; $round++) {
-        for ($i = 0; $i -lt 64; $i++) {
-            $relative = 'copy\r{0:D2}\f{1:D4}.txt' -f $round, $i
-            foreach ($arm in @('direct', 'baseline', 'current', 'copy64')) {
-                $root = if ($arm -eq 'direct') { $mounts.direct } else { Join-Path $WorkDir "$arm-upper" }
-                $data = [IO.File]::ReadAllBytes((Join-Path $root $relative))
-                $marker = if ($arm -eq 'direct') { 0 } else { 0xA5 }
-                if ($data.Length -ne 128 -or $data[0] -ne $i -or $data[63] -ne 0 -or $data[64] -ne $marker) {
-                    throw "Unexpected copy-up contents: $arm $relative"
+    foreach ($layout in @('copy', 'copy-deep\a\b\c\d\e')) {
+        $checkArms = @('direct', 'baseline', 'current')
+        if ($layout -eq 'copy') { $checkArms += 'copy64' }
+        for ($round = 0; $round -le 5; $round++) {
+            for ($i = 0; $i -lt 64; $i++) {
+                $relative = "$layout\r{0:D2}\f{1:D4}.txt" -f $round, $i
+                foreach ($arm in $checkArms) {
+                    $root = if ($arm -eq 'direct') { $mounts.direct } else { Join-Path $WorkDir "$arm-upper" }
+                    $data = [IO.File]::ReadAllBytes((Join-Path $root $relative))
+                    $marker = if ($arm -eq 'direct') { 0 } else { 0xA5 }
+                    if ($data.Length -ne 128 -or $data[0] -ne $i -or $data[63] -ne 0 -or $data[64] -ne $marker) {
+                        throw "Unexpected copy-up contents: $arm $relative"
+                    }
                 }
             }
         }
@@ -391,6 +398,8 @@ try {
         missing = @('current', 'missing')
         'copy-up-baseline' = @('baseline', 'copy-up')
         'copy-up-current' = @('current', 'copy-up')
+        'copy-deep-baseline' = @('baseline', 'copy-deep')
+        'copy-deep-current' = @('current', 'copy-deep')
         'copy-boundary-current' = @('current', 'copy-boundary')
         'upper-shadow-baseline' = @('baseline', 'upper-shadow')
         'upper-shadow-current'  = @('current', 'upper-shadow')
@@ -433,6 +442,7 @@ try {
             }
             $category = switch ($workload) {
                 'copy-up' { 'Copy.publish_rename' }
+                'copy-deep' { 'Copy.publish_rename' }
                 'copy-boundary' { 'Copy.publish_rename' }
                 'upper-shadow' { 'CreateFile.upper' }
                 'enum-merged' { 'Callback.directory_inclusive' }
@@ -469,8 +479,9 @@ try {
                     }
                 }
             }
-            if ($workload -eq 'copy-up') {
-                $sample = 'copy\r03\f0063.txt'
+            if ($workload -in @('copy-up', 'copy-deep')) {
+                $sample = if ($workload -eq 'copy-up') { 'copy\r03\f0063.txt' }
+                          else { 'copy-deep\a\b\c\d\e\r03\f0063.txt' }
                 $data = [IO.File]::ReadAllBytes((Join-Path $profileUpper $sample))
                 if ($data.Length -ne 128 -or $data[0] -ne 63 -or $data[64] -ne 0xA5) {
                     throw "Copy-up profiling did not publish the expected upper data: $label"

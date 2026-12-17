@@ -59,7 +59,7 @@ function Wait-PortableMount([string] $Mount, $Process) {
     }
 }
 
-function Open-PortableEditor([string] $Mount, [string] $Settings = '') {
+function Open-PortableEditor([string] $Mount, [string] $Settings = '', [int] $Length = $fixtureLength) {
     $folder = Join-Path $Mount $relative
     $arguments = @('-multiInst', '-nosession')
     if ($Settings) { $arguments += "-settingsDir=$Settings" }
@@ -73,7 +73,7 @@ function Open-PortableEditor([string] $Mount, [string] $Settings = '') {
             if ($child.HasExited) { throw "Notepad++ exited before opening the document: $($child.ExitCode)" }
             $main = $child.MainWindowHandle
             if ($main -ne [IntPtr]::Zero -and $child.MainWindowTitle.Contains($document)) {
-                $editor = [OvlPortableEditor]::ReadyEditor($main, $fixtureLength)
+                $editor = [OvlPortableEditor]::ReadyEditor($main, $Length)
                 if ($editor -ne [IntPtr]::Zero) {
                     return @{ Process = $child; Main = $main; Editor = $editor; ReadyMs = $watch.Elapsed.TotalMilliseconds }
                 }
@@ -113,16 +113,52 @@ function Test-PortableSettings([string] $Arm, [string] $Mount, [string] $Lower, 
             throw "$Arm saved unexpected word wrap under $($expected.Root)"
         }
     }
-    $app = Open-PortableEditor $Mount
-    try {
-        if ([OvlPortableEditor]::Send($app.Editor, 2269, 0) -ne 1) {
-            throw "$Arm did not load the saved setting on restart"
-        }
-    } finally { Close-PortableEditor $app }
-    Write-Host "PASS portable Notepad++ ${Arm}: saved wrap to upper, lower unchanged, reapplied on restart"
 }
 
-function New-PortableMount([string] $Arm, [string] $Tag) {
+function Save-PortableDocument([string] $Arm, $State) {
+    $path = Join-Path $relative $document
+    $lower = Join-Path $State.Lower $path
+    $upper = Join-Path $State.Upper $path
+    if (Test-Path -LiteralPath $upper) { throw "$Arm already has an upper copy of the document" }
+    $before = [IO.File]::ReadAllText($lower)
+    $lowerHash = (Get-FileHash -LiteralPath $lower).Hash
+    $app = Open-PortableEditor $State.Mount
+    $saved = $false
+    try {
+        # SCI_DOCUMENTEND, WM_CHAR, and the application's File > Save command.
+        if ([OvlPortableEditor]::Send($app.Editor, 2318, 0) -eq -1 -or
+            [OvlPortableEditor]::Send($app.Editor, 0x102, 33) -eq -1 -or
+            [OvlPortableEditor]::Send($app.Editor, 2006, 0) -ne ($fixtureLength + 1) -or
+            [OvlPortableEditor]::Send($app.Main, 0x111, 41006) -eq -1) {
+            throw "$Arm could not edit and save the lower-layer document"
+        }
+        if (![IO.File]::Exists($upper) -or [IO.File]::ReadAllText($upper) -cne ($before + '!')) {
+            throw "$Arm did not save the expected document to the upper layer"
+        }
+        if ((Get-FileHash -LiteralPath $lower).Hash -ne $lowerHash) { throw "$Arm modified the lower document" }
+        $saved = $true
+    } finally {
+        if ($saved) { Close-PortableEditor $app }
+        else { Stop-Filesystem $app.Process }
+    }
+}
+
+function Test-RestartedPortableEditor([string] $Arm, $State) {
+    $path = Join-Path $relative $document
+    $expected = [IO.File]::ReadAllText((Join-Path $State.Lower $path)) + '!'
+    if ([IO.File]::ReadAllText((Join-Path $State.Mount $path)) -cne $expected) {
+        throw "$Arm lost the saved document after remount"
+    }
+    $app = Open-PortableEditor $State.Mount -Length ($fixtureLength + 1)
+    try {
+        if ([OvlPortableEditor]::Send($app.Editor, 2269, 0) -ne 1) {
+            throw "$Arm did not load the saved setting after remount"
+        }
+    } finally { Close-PortableEditor $app }
+    Write-Host "PASS portable Notepad++ ${Arm}: reopened saved document and word wrap after remount; lower unchanged"
+}
+
+function New-PortableMount([string] $Arm, [string] $Tag, [string] $UpperPath = '') {
     $name = "$Tag-lower"
     $lower = Join-Path $WorkDir $name
     $d = $o = $null
@@ -133,7 +169,8 @@ function New-PortableMount([string] $Arm, [string] $Tag) {
         $mount = $lower
         $upper = $null
         if ($Arm -ne 'direct') {
-            $upper = [IO.Directory]::CreateDirectory((Join-Path $WorkDir "$Tag-upper")).FullName
+            if (!$UpperPath) { $UpperPath = Join-Path $WorkDir "$Tag-upper" }
+            $upper = [IO.Directory]::CreateDirectory($UpperPath).FullName
             $name = "$Tag-overlay"
             $mount = Join-Path $WorkDir $name
             $options = @('-l', $lower, '-u', $upper, '-m', $name)
@@ -181,8 +218,15 @@ try {
     foreach ($arm in @('default', 'batch')) {
         $state = $warm[$arm]
         Test-PortableSettings $arm $state.Mount $state.Lower $state.Upper
+        Save-PortableDocument $arm $state
     }
 } finally { foreach ($state in $warm.Values) { Remove-PortableMount $state } }
+
+foreach ($arm in @('default', 'batch')) {
+    $state = New-PortableMount $arm "reopen-$arm" $warm[$arm].Upper
+    try { Test-RestartedPortableEditor $arm $state }
+    finally { Remove-PortableMount $state }
+}
 
 foreach ($round in 0..5) {
     foreach ($slot in 0..2) {

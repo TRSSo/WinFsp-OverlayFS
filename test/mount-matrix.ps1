@@ -741,7 +741,7 @@ try {
     $dwarfsUpper = Join-Path $root 'dwarfs-ntfs-upper'
     $null = [IO.Directory]::CreateDirectory($ntfsUpper)
     $null = [IO.Directory]::CreateDirectory($dwarfsUpper)
-    $probeParents = [IO.Directory]::CreateDirectory((Join-Path $seed 'batch-parent\a\b')).FullName
+    $probeParents = [IO.Directory]::CreateDirectory((Join-Path $seed 'batch-parent\a\b\c\d')).FullName
     [IO.File]::WriteAllText((Join-Path $probeParents 'entry.txt'), 'batch parent fixture')
     $ntfsLower = Join-Path $root 'ntfs-lower'
     Copy-Item -LiteralPath $seed -Destination $ntfsLower -Recurse
@@ -876,9 +876,17 @@ public static class MatrixWinFsp {
     $dwarfs = Start-Filesystem $dwarfsExe[0].FullName @($image, 'dwarfs-lower', '-o', 'case_insensitive')
     try {
         Wait-Path $dwarfsReady $dwarfs
-        & $copyProbe --parent-batch $dwarfsMount $dwarfsUpper '\batch-parent\a\b\entry.txt'
+        & $copyProbe --parent-batch $dwarfsMount $dwarfsUpper '\batch-parent\a\b\c\d\entry.txt' lower-only
         if ($LASTEXITCODE -ne 0) { throw "DwarFS native parent batching query failed: $LASTEXITCODE" }
-        Write-Host 'PASS DwarFS native ancestor-chain query on the production implementation'
+        $batchProbeUpper = Join-Path $dwarfsUpper 'batch-parent'
+        $null = [IO.Directory]::CreateDirectory((Join-Path $batchProbeUpper 'a'))
+        try {
+            & $copyProbe --parent-batch $dwarfsMount $dwarfsUpper '\batch-parent\a\b\c\d\entry.txt' mixed
+            if ($LASTEXITCODE -ne 0) { throw "DwarFS native mixed-parent batching query failed: $LASTEXITCODE" }
+        } finally {
+            [IO.Directory]::Delete($batchProbeUpper, $true)
+        }
+        Write-Host 'PASS DwarFS native ancestor-chain query on lower-only and mixed paths'
         Assert-Pristine $dwarfsMount
         try { Invoke-LayerCase $dwarfsMount $dwarfsUpper 'dwarfs-ntfs' -BatchLowerParents }
         catch { $failures.Add("DwarFS / NTFS: $($_.Exception.GetBaseException().Message)") }

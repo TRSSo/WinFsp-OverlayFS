@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)] [string] $NtfsLower,
     [Parameter(Mandatory)] [string] $ControlPath,
     [Parameter(Mandatory)] [string] $BatchedPath,
+    [switch] $BaselineSupportsBatch,
     [Parameter(Mandatory)] [string] $Sdk,
     [Parameter(Mandatory)] [string] $WorkDir,
     [Parameter(Mandatory)] [string] $ResultPath
@@ -36,18 +37,17 @@ try {
                 $uppers[$arm] = [IO.Directory]::CreateDirectory((Join-Path $upperRoot "$name-upper")).FullName
                 $exe = if ($arm -eq 'control') { $ControlPath } else { $BatchedPath }
                 $argsForMount = @('-l', $lower, '-u', $uppers[$arm], '-m', $name)
-                if ($arm -eq 'batched' -and $pair -ne 'ntfs-ntfs') { $argsForMount += '--batch-lower-parents' }
+                if ($pair -ne 'ntfs-ntfs' -and ($arm -eq 'batched' -or $BaselineSupportsBatch)) { $argsForMount += '--batch-lower-parents' }
                 $server = Start-BenchProcess $exe $argsForMount $WorkDir
                 $servers.Add($server)
                 Wait-BenchMount $server $mounts[$arm]
             }
-            foreach ($scenario in @('depth2', 'depth3', 'depth4', 'depth5', 'mixed5')) {
-                $workload = if ($scenario -in @('depth5', 'mixed5')) { 'deep' } else { $scenario }
-                if ($scenario -eq 'mixed5') {
-                    # The first three directories exist in both layers. The child
-                    # files remain lower-only and must return their original bytes.
+            foreach ($scenario in @('depth2', 'depth3', 'depth4', 'depth5', 'mixed5-upper1', 'mixed5-upper2', 'mixed5-upper3')) {
+                $workload = if ($scenario -eq 'depth5' -or $scenario.StartsWith('mixed5-')) { 'deep' } else { $scenario }
+                if ($scenario.StartsWith('mixed5-')) {
+                    $prefixes = @{ 'mixed5-upper1' = 'deep'; 'mixed5-upper2' = 'deep\a'; 'mixed5-upper3' = 'deep\a\b' }
                     foreach ($upper in $uppers.Values) {
-                        $null = [IO.Directory]::CreateDirectory((Join-Path $upper 'deep\a\b'))
+                        $null = [IO.Directory]::CreateDirectory((Join-Path $upper $prefixes[$scenario]))
                     }
                 }
                 foreach ($arm in @('control', 'batched')) { $null = Get-Sample $workload $mounts[$arm] }

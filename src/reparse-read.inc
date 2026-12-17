@@ -397,14 +397,14 @@ static NTSTATUS CheckLinkParents(PCWSTR Name, PUINT32 Index, PSIZE_T Checked) {
   NTSTATUS R = STATUS_SUCCESS;
   PWSTR Part = Copy + (*Copy == L'\\');
   if (g_BatchLowerParents) {
-    BOOL FirstUpperDirectory;
-    if (TryLowerParentPrefix(Copy, First - Name, Checked, &FirstUpperDirectory)) {
+    SIZE_T UpperChecked;
+    if (TryLowerParentPrefix(Copy, First - Name, Checked, &UpperChecked)) {
       free(Copy);
       return STATUS_SUCCESS;
     }
-    if (FirstUpperDirectory) {
-      Part = Copy + (First - Name) + 1;
-      First = wcschr(First + 1, L'\\');
+    if (UpperChecked) {
+      Part = Copy + UpperChecked + 1;
+      First = wcschr(Name + UpperChecked + 1, L'\\');
     }
   }
   for (PWSTR End = Copy + (First - Name); End && End[1];

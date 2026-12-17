@@ -193,7 +193,7 @@ for ($i = 0; $i -lt 8; $i++) {
     $null = [IO.Directory]::CreateSymbolicLink((Join-Path $attributeLinks ('a{0:D2}' -f $i)), '..\target')
     $null = [IO.File]::CreateSymbolicLink((Join-Path $attributeLinks ('m{0:D2}' -f $i)), '..\missing.txt')
 }
-$parentFixture = [IO.Directory]::CreateDirectory((Join-Path $fixture 'parent-query\hidden')).FullName
+$parentFixture = [IO.Directory]::CreateDirectory((Join-Path $fixture 'parent-query\hidden\a\b\c')).FullName
 [IO.File]::WriteAllText((Join-Path $parentFixture 'child.txt'), 'lower hidden child')
 [IO.File]::WriteAllText((Join-Path $fixture 'attribute-probe\target\parent-query.txt'), 'direct lower target')
 $parentNested = [IO.Directory]::CreateDirectory((Join-Path $fixture 'attribute-probe\target\nested')).FullName
@@ -418,6 +418,7 @@ try {
 
     & (Join-Path $PSScriptRoot 'parent-query.ps1') -Lower $mounts.direct -NtfsLower $fixture `
         -OverlayPath $OverlayPath -BaselinePath $baseline -Sdk $Sdk `
+        -BaselineSupportsBatch:((Select-String -LiteralPath $source -Pattern '--batch-lower-parents' -SimpleMatch -Quiet)) `
         -CurrentMount $mounts.current -CurrentUpper (Join-Path $WorkDir 'current-upper') `
         -BaselineMount $mounts.baseline -BaselineUpper (Join-Path $WorkDir 'baseline-upper') `
         -WorkDir (Join-Path $WorkDir 'parent-query') `

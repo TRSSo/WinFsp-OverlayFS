@@ -1,35 +1,50 @@
 /* One lower query for an ordinary deep chain. Opening a fresh root
    avoids retaining an old backing directory across requests. */
 static BOOL TryLowerParentPrefix(PWSTR Name, SIZE_T First, PSIZE_T Checked,
-                                 BOOL *FirstUpperDirectory) {
-  *FirstUpperDirectory = FALSE;
-  PCWSTR Second = wcschr(Name + First + 1, L'\\');
+                                 PSIZE_T UpperChecked) {
+  *UpperChecked = 0;
+  PWSTR Second = wcschr(Name + First + 1, L'\\');
+  PWSTR Third = Second ? wcschr(Second + 1, L'\\') : NULL;
   PWSTR Last = wcsrchr(Name, L'\\');
-  if (!Second || Last <= Second || !Last[1] || ReservedMetadataPath(Name))
+  if (!Third || !Last[1] || ReservedMetadataPath(Name))
     return FALSE;
 
   PWSTR Upper = StrCat2(g_UpperRoot, Name);
   if (!Upper)
     return FALSE;
   SIZE_T Offset = wcslen(Upper) - wcslen(Name);
+  BOOL LowerRun = FALSE;
   for (PWSTR End = Name + First; End; End = wcschr(End + 1, L'\\')) {
+    /* Don't preflight a remainder too short to benefit. */
+    if (!LowerRun && !Third) {
+      free(Upper);
+      return FALSE;
+    }
     SIZE_T Length = End - Name;
     Upper[Offset + Length] = 0;
     DWORD Attr = GetFileAttributesW(Upper);
     DWORD Error = Attr == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
     Upper[Offset + Length] = L'\\';
+    if (!LowerRun && Attr != INVALID_FILE_ATTRIBUTES &&
+        (Attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ==
+            FILE_ATTRIBUTE_DIRECTORY) {
+      *UpperChecked = Length;
+      Third = wcschr(Third + 1, L'\\');
+      continue;
+    }
     BOOLEAN Hidden;
     *End = 0;
-    BOOL Visible = MissingPath(Error) && QueryWhiteout(Name, &Hidden) == STATUS_SUCCESS && !Hidden;
+    /* A recreated upper directory can still hide its lower subtree. The
+       first lower component must check all preceding whiteouts as usual. */
+    BOOL Visible = MissingPath(Error) &&
+                   (LowerRun ? QueryWhiteout(Name, &Hidden) :
+                    QueryLowerHiddenFrom(Name, TRUE, 0, &Hidden)) == STATUS_SUCCESS && !Hidden;
     *End = L'\\';
     if (!Visible) {
-      if (Length == First && Attr != INVALID_FILE_ATTRIBUTES &&
-          (Attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ==
-              FILE_ATTRIBUTE_DIRECTORY)
-        *FirstUpperDirectory = TRUE;
       free(Upper);
       return FALSE;
     }
+    LowerRun = TRUE;
     if (End == Last)
       break;
   }

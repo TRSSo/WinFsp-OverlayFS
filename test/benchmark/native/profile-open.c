@@ -530,6 +530,18 @@ static NTSTATUS ProfileSecurityByName(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PUINT32 
   return R;
 }
 
+#ifdef OVL_PROFILE_OVERWRITE_OPTIONS
+static void TraceCopyFlow(PVOID Context, const char *Operation, UINT64 Position,
+                          UINT64 Size, ULONG Flags, NTSTATUS Status) {
+  const OVL_DESC *Desc = Context;
+  if (Desc && Desc->RelName && !_wcsnicmp(Desc->RelName, L"\\flow-", 6))
+    fprintf(stderr, "COPY-FLOW %ls %s position=%llu size=%llu flags=0x%lx upper=%d status=0x%08lx\n",
+            Desc->RelName, Operation, Position, Size, Flags, Desc->UpperExists, (ULONG)Status);
+}
+#else
+#define TraceCopyFlow(Context, Operation, Position, Size, Flags, Status) ((void)0)
+#endif
+
 static NTSTATUS ProfileRead(FSP_FILE_SYSTEM *Fs, PVOID Context, PVOID Buffer,
                             UINT64 Offset, ULONG Size, PULONG Bytes) {
   LONGLONG Start = Begin();
@@ -542,6 +554,7 @@ static NTSTATUS ProfileRead(FSP_FILE_SYSTEM *Fs, PVOID Context, PVOID Buffer,
   SmallIoEvent = NULL;
 #endif
   Record(CallbackRead, Start);
+  TraceCopyFlow(Context, "Read", Offset, Size, 0, R);
   return R;
 }
 
@@ -591,6 +604,7 @@ static NTSTATUS ProfileWrite(FSP_FILE_SYSTEM *Fs, PVOID Context, PVOID Buffer,
   SmallIoEvent = NULL;
 #endif
   Record(CallbackWrite, Start);
+  TraceCopyFlow(Context, "Write", Offset, Size, WriteToEnd | (Constrained << 1), R);
   return R;
 }
 
@@ -601,9 +615,14 @@ PROFILE_SAVE_STATUS(Flush, CallbackFlush,
 PROFILE_SAVE_STATUS(GetVolumeInfo, CallbackVolume,
     (FSP_FILE_SYSTEM *Fs, FSP_FSCTL_VOLUME_INFO *Info), (Fs, Info))
 
-PROFILE_SAVE_STATUS(SetFileSize, CallbackSetSize,
-    (FSP_FILE_SYSTEM *Fs, PVOID Context, UINT64 Size, BOOLEAN Allocate, FSP_FSCTL_FILE_INFO *Info),
-    (Fs, Context, Size, Allocate, Info))
+static NTSTATUS ProfileSetFileSize(FSP_FILE_SYSTEM *Fs, PVOID Context, UINT64 Size,
+                                   BOOLEAN Allocate, FSP_FSCTL_FILE_INFO *Info) {
+  LONGLONG Start = Begin();
+  NTSTATUS R = SaveCallbacks.SetFileSize(Fs, Context, Size, Allocate, Info);
+  Record(CallbackSetSize, Start);
+  TraceCopyFlow(Context, "SetFileSize", 0, Size, Allocate, R);
+  return R;
+}
 
 PROFILE_SAVE_STATUS(SetBasicInfo, CallbackSetBasic,
     (FSP_FILE_SYSTEM *Fs, PVOID Context, UINT32 Attr, UINT64 Created, UINT64 Accessed,
@@ -614,12 +633,14 @@ PROFILE_SAVE_STATUS(SetBasicInfo, CallbackSetBasic,
 
 static VOID ProfileCleanup(FSP_FILE_SYSTEM *Fs, PVOID Context, PCWSTR Name, ULONG Flags) {
   LONGLONG Start = Begin();
+  TraceCopyFlow(Context, "Cleanup", 0, 0, Flags, STATUS_SUCCESS);
   SaveCallbacks.Cleanup(Fs, Context, Name, Flags);
   Record(CallbackCleanup, Start);
 }
 
 static VOID ProfileCloseContext(FSP_FILE_SYSTEM *Fs, PVOID Context) {
   LONGLONG Start = Begin();
+  TraceCopyFlow(Context, "Close", 0, 0, 0, STATUS_SUCCESS);
   SaveCallbacks.Close(Fs, Context);
   Record(CallbackClose, Start);
 }

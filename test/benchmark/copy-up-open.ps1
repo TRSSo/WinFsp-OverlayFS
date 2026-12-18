@@ -18,19 +18,37 @@ $profile = Join-Path $WorkDir 'profile.exe'
 & cl.exe /nologo /utf-8 /O2 /W3 /DOVL_PROFILE_OVERWRITE_OPTIONS /I (Join-Path $Sdk 'inc') /I $srcDir $source "/Fo:$(Join-Path $WorkDir 'profile.obj')" /link "/LIBPATH:$(Join-Path $Sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$profile"
 if ($LASTEXITCODE -ne 0) { throw 'Could not build the copy-up profiler' }
 
-$cases = @('read-only', 'read-write-close', 'timestamp', 'truncate-existing', 'native-overwrite')
 $rounds = 5
+$layouts = [ordered]@{
+    'flow-truncate-write' = @{ Mode = 'Truncate'; Access = 'Write'; Length = 0; Resize = $false; Offset = 0 }
+    'flow-shrink-write' = @{ Mode = 'Open'; Access = 'ReadWrite'; Length = 8MB; Resize = $true; Offset = 8MB - 64 }
+    'flow-extend-write' = @{ Mode = 'Open'; Access = 'ReadWrite'; Length = 17MB; Resize = $true; Offset = 17MB - 64 }
+    'flow-partial-write' = @{ Mode = 'Open'; Access = 'ReadWrite'; Length = 16MB; Resize = $false; Offset = 4MB }
+    'flow-read-close' = @{ Mode = 'Open'; Access = 'ReadWrite'; Length = 16MB; Resize = $false; Offset = $null }
+}
+$cases = @('read-only', 'read-write-close', 'timestamp', 'truncate-existing', 'native-overwrite') + @($layouts.Keys)
+$patch = [Text.Encoding]::ASCII.GetBytes('OverlayFS retained write')
 $seed = [IO.Directory]::CreateDirectory((Join-Path $WorkDir 'seed')).FullName
 $template = Join-Path $WorkDir 'payload.bin'
 $data = [byte[]]::new(16MB)
 [Random]::new(265).NextBytes($data)
 [IO.File]::WriteAllBytes($template, $data)
-$data = $null
+$expectedFlowHash = @{}
+foreach ($operation in $layouts.Keys) {
+    $layout = $layouts[$operation]
+    $want = [byte[]]::new([Math]::Max($layout.Length, ($layout.Offset + $patch.Length)))
+    [Buffer]::BlockCopy($data, 0, $want, 0, [Math]::Min($layout.Length, $data.Length))
+    if ($null -ne $layout.Offset) { [Buffer]::BlockCopy($patch, 0, $want, $layout.Offset, $patch.Length) }
+    $expectedFlowHash[$operation] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($want))
+}
+$firstBytes = [Convert]::ToHexString($data, 0, 64)
+$data = $want = $null
 $digest = (Get-FileHash -LiteralPath $template).Hash
 $targetTime = [datetime]::new(2021, 5, 4, 3, 2, 0, [DateTimeKind]::Utc)
 [IO.File]::WriteAllText((Join-Path $seed 'ready.txt'), 'ready')
 foreach ($operation in $cases) {
-    foreach ($round in 1..$rounds) {
+    $caseRounds = if ($layouts.Contains($operation)) { 1 } else { $rounds }
+    foreach ($round in 1..$caseRounds) {
         [IO.File]::Copy($template, (Join-Path $seed "$operation-$round.bin"))
     }
 }
@@ -42,6 +60,7 @@ $rows = [Collections.Generic.List[object]]::new()
 
 function Measure-CopyOpen([string] $Pair, [string] $Lower, [string] $Upper) {
     foreach ($operation in $cases) {
+        $caseRounds = if ($layouts.Contains($operation)) { 1 } else { $rounds }
         $tag = "copy-open-$Pair-$operation"
         $path = Join-Path $root $tag
         $ready = Join-Path $path 'ready.txt'
@@ -59,7 +78,7 @@ function Measure-CopyOpen([string] $Pair, [string] $Lower, [string] $Upper) {
             Wait-Path $ready $process
             $null = $command.Set()
             if (!$ack.WaitOne(5000)) { throw "$tag profiler did not start" }
-            foreach ($round in 1..$rounds) {
+            foreach ($round in 1..$caseRounds) {
                 $name = "$operation-$round.bin"
                 $mounted = Join-Path $path $name
                 if ([IO.File]::Exists((Join-Path $backing $name))) { throw "$tag did not start on lower" }
@@ -69,6 +88,24 @@ function Measure-CopyOpen([string] $Pair, [string] $Lower, [string] $Upper) {
                     'read-write-close' { [IO.File]::Open($mounted, 'Open', 'ReadWrite', 'ReadWrite').Dispose() }
                     'timestamp' { [IO.File]::SetLastWriteTimeUtc($mounted, $targetTime) }
                     'truncate-existing' { [IO.File]::Open($mounted, 'Truncate', 'Write', 'ReadWrite').Dispose() }
+                    { $layouts.Contains($_) } {
+                        $layout = $layouts[$operation]
+                        $file = [IO.File]::Open($mounted, $layout.Mode, $layout.Access, 'ReadWrite')
+                        try {
+                            if ($layout.Resize) { $file.SetLength($layout.Length) }
+                            if ($null -ne $layout.Offset) {
+                                $file.Position = $layout.Offset
+                                $file.Write($patch, 0, $patch.Length)
+                                $file.Flush($true)
+                            } else {
+                                $read = [byte[]]::new(64)
+                                if ($file.Read($read, 0, $read.Length) -ne $read.Length -or
+                                    [Convert]::ToHexString($read) -cne $firstBytes) {
+                                    throw "$tag did not return the original bytes"
+                                }
+                            }
+                        } finally { $file.Dispose() }
+                    }
                     'native-overwrite' {
                         $elapsedUs = & $Probe '--measure-native-overwrite' $mounted
                         if ($LASTEXITCODE -ne 0 -or "$elapsedUs" -notmatch '^\d+$') { throw "$tag native overwrite probe failed" }
@@ -92,7 +129,7 @@ function Measure-CopyOpen([string] $Pair, [string] $Lower, [string] $Upper) {
         if ($operation -in @('read-only', 'native-overwrite') -and ($bytes -or $writes)) {
             throw "$tag copied old data: $bytes bytes in $writes writes"
         }
-        foreach ($round in 1..$rounds) {
+        foreach ($round in 1..$caseRounds) {
             $name = "$operation-$round.bin"
             $original = Join-Path $Lower $name
             $upperFile = Join-Path $backing $name
@@ -116,6 +153,12 @@ function Measure-CopyOpen([string] $Pair, [string] $Lower, [string] $Upper) {
                         throw "$tag did not preserve contents and update the timestamp"
                     }
                 }
+                { $layouts.Contains($_) } {
+                    if ((!$exists -and $operation -ne 'flow-read-close') -or
+                        ($exists -and (Get-FileHash -LiteralPath $upperFile).Hash -ne $expectedFlowHash[$operation])) {
+                        throw "$tag unexpected bytes in the upper after the flow"
+                    }
+                }
                 { $_ -in @('truncate-existing', 'native-overwrite') } {
                     if (!$exists -or [IO.FileInfo]::new($upperFile).Length -ne 0) { throw "$tag did not truncate the upper file" }
                 }
@@ -127,11 +170,11 @@ function Measure-CopyOpen([string] $Pair, [string] $Lower, [string] $Upper) {
                 milliseconds = $times[$round - 1]
                 group_copy_bytes = $bytes
                 group_copy_writes = $writes
-                mean_copy_mib = $bytes / $rounds / 1MB
-                mean_copy_writes = $writes / $rounds
+                mean_copy_mib = $bytes / $caseRounds / 1MB
+                mean_copy_writes = $writes / $caseRounds
             })
         }
-        Write-Host "COPY-OPEN $Pair $operation operations=$rounds copied_bytes=$bytes backing_writes=$writes"
+        Write-Host "COPY-OPEN $Pair $operation operations=$caseRounds copied_bytes=$bytes backing_writes=$writes"
     }
 }
 
@@ -153,5 +196,5 @@ try {
 }
 Wait-Path $lowerReady $null -Unmounted
 if ((Get-FileHash -LiteralPath $image).Hash -ne $imageHash) { throw 'Copy-open DwarFS image changed' }
-if ($rows.Count -ne (3 * $cases.Count * $rounds)) { throw 'Incomplete copy-open matrix' }
+if ($rows.Count -ne (3 * (($cases.Count - $layouts.Count) * $rounds + $layouts.Count))) { throw 'Incomplete copy-open matrix' }
 $rows | Export-Csv -LiteralPath $ResultPath -NoTypeInformation

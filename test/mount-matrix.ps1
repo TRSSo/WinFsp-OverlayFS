@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)] [string] $OverlayPath,
     [Parameter(Mandatory)] [string] $CopyProbePath,
     [switch] $Posix,
-    [ValidateSet('none', 'core', 'full', 'copy-up', 'small-io', 'large-directory', 'directory-names', 'directory-entry-init')] [string] $BenchmarkScope = 'none',
+    [ValidateSet('none', 'core', 'full', 'copy-up', 'small-io', 'large-directory', 'directory-names', 'directory-entry-init', 'dwarfs-directory-hash')] [string] $BenchmarkScope = 'none',
     [switch] $StandardUser,
     [string] $WinFspVersion = $env:WINFSP_VER,
     [string] $WinFspArchive = $env:WINFSP_TESTS_NAME,
@@ -981,11 +981,13 @@ public static class MatrixWinFsp {
             -WorkDir (Join-Path $root 'small-io') `
             -ResultPath (Join-Path $env:GITHUB_WORKSPACE 'windows-mount-bench.profile-small-io.csv')
     }
-    if ($BenchmarkScope -in @('full', 'large-directory')) {
-        & (Join-Path $PSScriptRoot 'benchmark/large-directory.ps1') -OverlayPath $overlayExe -Dwarfs $portable.Dwarfs `
+    if ($BenchmarkScope -in @('full', 'large-directory', 'dwarfs-directory-hash')) {
+        $compareHash = $BenchmarkScope -eq 'dwarfs-directory-hash'
+        $resultName = if ($compareHash) { 'dwarfs-directory-hash' } else { 'large-directory' }
+        & (Join-Path $PSScriptRoot 'benchmark/large-directory.ps1') -OverlayPath $overlayExe -Dwarfs $portable.Dwarfs -Sdk $sdk -CompareHash:$compareHash `
             -MkDwarfs $portable.MkDwarfs -FixtureOwner $owner -FixtureGroup $group `
             -WorkDir (Join-Path $root 'large-directory') `
-            -ResultPath (Join-Path $env:GITHUB_WORKSPACE 'windows-mount-bench.profile-large-directory.csv')
+            -ResultPath (Join-Path $env:GITHUB_WORKSPACE "windows-mount-bench.profile-$resultName.csv")
     }
     if ($BenchmarkScope -in @('directory-names', 'directory-entry-init')) {
         $entryInit = $BenchmarkScope -eq 'directory-entry-init'

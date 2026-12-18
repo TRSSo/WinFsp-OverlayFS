@@ -29,7 +29,7 @@ static int Seed(PCWSTR Directory, BOOL Upper, BOOL Mixed) {
   return 0;
 }
 
-static int Enumerate(PCWSTR Directory, BOOL Merged, BOOL Mixed) {
+static int Enumerate(PCWSTR Directory, BOOL Merged, BOOL Mixed, BOOL FuseFixture) {
   WCHAR Path[1024];
   if (swprintf_s(Path, ARRAYSIZE(Path), L"%ls\\*", Directory) < 0)
     return 4;
@@ -64,7 +64,8 @@ static int Enumerate(PCWSTR Directory, BOOL Merged, BOOL Mixed) {
       }
       PCWSTR Prefix = Merged && (Id < Shadowed || Id >= LowerCount) ? L"ENTRY-" : L"entry-";
       if (!NamesOk || Id >= Limit || Seen[Id] || wcsncmp(Name, Prefix, 6) ||
-          wcscmp(Name + 12, Suffix(Id, Mixed))) {
+          wcscmp(Name + 12, Suffix(Id, Mixed)) ||
+          (FuseFixture && (Entry.nFileSizeHigh || Entry.nFileSizeLow != 31u + Id % 127u))) {
         NamesOk = FALSE;
         break;
       }
@@ -95,12 +96,14 @@ int wmain(int argc, WCHAR **argv) {
   if (!wcscmp(argv[1], L"seed-upper"))
     return Seed(argv[2], TRUE, FALSE);
   if (!wcscmp(argv[1], L"single"))
-    return Enumerate(argv[2], FALSE, FALSE);
+    return Enumerate(argv[2], FALSE, FALSE, FALSE);
   if (!wcscmp(argv[1], L"seed-mixed"))
     return Seed(argv[2], FALSE, TRUE);
   if (!wcscmp(argv[1], L"single-mixed"))
-    return Enumerate(argv[2], FALSE, TRUE);
+    return Enumerate(argv[2], FALSE, TRUE, FALSE);
+  if (!wcscmp(argv[1], L"fuse-fixture"))
+    return Enumerate(argv[2], FALSE, FALSE, TRUE);
   if (!wcscmp(argv[1], L"merged"))
-    return Enumerate(argv[2], TRUE, FALSE);
+    return Enumerate(argv[2], TRUE, FALSE, FALSE);
   return 1;
 }

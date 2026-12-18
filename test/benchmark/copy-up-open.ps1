@@ -1,6 +1,7 @@
 # Run inside mount-matrix.ps1 so WinFsp, DwarFS and fixture ownership match CI.
 param(
     [Parameter(Mandatory)] [string] $Sdk,
+    [Parameter(Mandatory)] [string] $OverlayPath,
     [Parameter(Mandatory)] [string] $Probe,
     [Parameter(Mandatory)] [string] $Dwarfs,
     [Parameter(Mandatory)] [string] $MkDwarfs,
@@ -25,6 +26,10 @@ $layouts = [ordered]@{
     'flow-extend-write' = @{ Mode = 'Open'; Access = 'ReadWrite'; Length = 17MB; Resize = $true; Offset = 17MB - 64 }
     'flow-partial-write' = @{ Mode = 'Open'; Access = 'ReadWrite'; Length = 16MB; Resize = $false; Offset = 4MB }
     'flow-read-close' = @{ Mode = 'Open'; Access = 'ReadWrite'; Length = 16MB; Resize = $false; Offset = $null }
+    'flow-lazy-truncate-write' = @{ Mode = 'Truncate'; Access = 'Write'; Length = 0; Resize = $false; Offset = 0; Lazy = $true }
+    'flow-lazy-write-close' = @{ Mode = 'Open'; Access = 'Write'; Length = 16MB; Resize = $false; Offset = $null; Lazy = $true; NoIo = $true }
+    'flow-lazy-partial-write' = @{ Mode = 'Open'; Access = 'Write'; Length = 16MB; Resize = $false; Offset = 4MB; Lazy = $true }
+    'flow-lazy-two-writers' = @{ Mode = 'Open'; Access = 'Write'; Length = 16MB; Resize = $false; Offset = 4MB; OtherOffset = 8MB; Lazy = $true }
 }
 $cases = @('read-only', 'read-write-close', 'timestamp', 'truncate-existing', 'native-overwrite') + @($layouts.Keys)
 $patch = [Text.Encoding]::ASCII.GetBytes('OverlayFS retained write')
@@ -39,6 +44,7 @@ foreach ($operation in $layouts.Keys) {
     $want = [byte[]]::new([Math]::Max($layout.Length, ($layout.Offset + $patch.Length)))
     [Buffer]::BlockCopy($data, 0, $want, 0, [Math]::Min($layout.Length, $data.Length))
     if ($null -ne $layout.Offset) { [Buffer]::BlockCopy($patch, 0, $want, $layout.Offset, $patch.Length) }
+    if ($layout.OtherOffset) { [Buffer]::BlockCopy($patch, 0, $want, $layout.OtherOffset, $patch.Length) }
     $expectedFlowHash[$operation] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($want))
 }
 $firstBytes = [Convert]::ToHexString($data, 0, 64)
@@ -46,6 +52,7 @@ $data = $want = $null
 $digest = (Get-FileHash -LiteralPath $template).Hash
 $targetTime = [datetime]::new(2021, 5, 4, 3, 2, 0, [DateTimeKind]::Utc)
 [IO.File]::WriteAllText((Join-Path $seed 'ready.txt'), 'ready')
+[IO.File]::Copy($template, (Join-Path $seed 'lazy-failure.bin'))
 foreach ($operation in $cases) {
     $caseRounds = if ($layouts.Contains($operation)) { 1 } else { $rounds }
     foreach ($round in 1..$caseRounds) {
@@ -74,7 +81,9 @@ function Measure-CopyOpen([string] $Pair, [string] $Lower, [string] $Upper) {
         $process = $null
         $times = [Collections.Generic.List[double]]::new()
         try {
-            $process = Start-Filesystem $profile @('-l', $Lower, '-u', $backing, '-m', $tag, $beginName, $ackName, $csv)
+            $options = @('-l', $Lower, '-u', $backing, '-m', $tag)
+            if ($layouts[$operation].Lazy) { $options += '--lazy-write-copy-up' }
+            $process = Start-Filesystem $profile ($options + @($beginName, $ackName, $csv))
             Wait-Path $ready $process
             $null = $command.Set()
             if (!$ack.WaitOne(5000)) { throw "$tag profiler did not start" }
@@ -91,20 +100,32 @@ function Measure-CopyOpen([string] $Pair, [string] $Lower, [string] $Upper) {
                     { $layouts.Contains($_) } {
                         $layout = $layouts[$operation]
                         $file = [IO.File]::Open($mounted, $layout.Mode, $layout.Access, 'ReadWrite')
+                        $other = $null
                         try {
+                            if ($layout.OtherOffset) { $other = [IO.File]::Open($mounted, 'Open', 'Write', 'ReadWrite') }
+                            if ($layout.Lazy -and $layout.Mode -eq 'Open' -and
+                                [IO.File]::Exists((Join-Path $backing $name))) { throw "$tag copied during open" }
                             if ($layout.Resize) { $file.SetLength($layout.Length) }
                             if ($null -ne $layout.Offset) {
                                 $file.Position = $layout.Offset
                                 $file.Write($patch, 0, $patch.Length)
                                 $file.Flush($true)
-                            } else {
+                                if ($other) {
+                                    $other.Position = $layout.OtherOffset
+                                    $other.Write($patch, 0, $patch.Length)
+                                    $other.Flush($true)
+                                }
+                            } elseif (!$layout.NoIo) {
                                 $read = [byte[]]::new(64)
                                 if ($file.Read($read, 0, $read.Length) -ne $read.Length -or
                                     [Convert]::ToHexString($read) -cne $firstBytes) {
                                     throw "$tag did not return the original bytes"
                                 }
                             }
-                        } finally { $file.Dispose() }
+                        } finally {
+                            try { if ($other) { $other.Dispose() } }
+                            finally { $file.Dispose() }
+                        }
                     }
                     'native-overwrite' {
                         $elapsedUs = & $Probe '--measure-native-overwrite' $mounted
@@ -126,8 +147,12 @@ function Measure-CopyOpen([string] $Pair, [string] $Lower, [string] $Upper) {
         if (!$copy -or 'bytes' -notin $copy.PSObject.Properties.Name) { throw "$tag missing copy counters" }
         $bytes = [long]$copy.bytes
         $writes = [long]$copy.calls
-        if ($operation -in @('read-only', 'native-overwrite') -and ($bytes -or $writes)) {
+        if ($operation -in @('read-only', 'native-overwrite', 'flow-lazy-truncate-write', 'flow-lazy-write-close') -and
+            ($bytes -or $writes)) {
             throw "$tag copied old data: $bytes bytes in $writes writes"
+        }
+        if ($operation -in @('flow-lazy-partial-write', 'flow-lazy-two-writers') -and $bytes -ne 16MB) {
+            throw "$tag expected one full copy, got $bytes bytes"
         }
         foreach ($round in 1..$caseRounds) {
             $name = "$operation-$round.bin"
@@ -152,6 +177,9 @@ function Measure-CopyOpen([string] $Pair, [string] $Lower, [string] $Upper) {
                         (Get-FileHash -LiteralPath $upperFile).Hash -ne $digest) {
                         throw "$tag did not preserve contents and update the timestamp"
                     }
+                }
+                'flow-lazy-write-close' {
+                    if ($exists) { throw "$tag published an upper file without a mutation" }
                 }
                 { $layouts.Contains($_) } {
                     if ((!$exists -and $operation -ne 'flow-read-close') -or
@@ -178,6 +206,43 @@ function Measure-CopyOpen([string] $Pair, [string] $Lower, [string] $Upper) {
     }
 }
 
+function Test-LazyLowCapacity([string] $Lower, [string] $Upper) {
+    $tag = 'lazy-capacity-check'
+    $mount = Join-Path $root $tag
+    $mounted = Join-Path $mount 'lazy-failure.bin'
+    $backing = Join-Path $Upper 'lazy-failure.bin'
+    $server = Start-Filesystem $OverlayPath @('-l', $Lower, '-u', $Upper, '-m', $tag, '--lazy-write-copy-up')
+    try {
+        Wait-Path $mounted $server
+        $handle = [IO.FileStream]::new($mounted, 'Open', 'Write', 'ReadWrite', 1)
+        $code = 0
+        try {
+            if ([IO.File]::Exists($backing)) { throw 'Low-capacity lazy open published data' }
+            try {
+                $handle.Position = 64
+                $handle.Write($patch, 0, $patch.Length)
+                $handle.Flush($true)
+            } catch { $code = $_.Exception.GetBaseException().HResult -band 0xffff }
+        } finally { $handle.Dispose() }
+        if ($code -notin @(39, 112) -or [IO.File]::Exists($backing)) {
+            throw "Lazy partial write did not fail cleanly on a 1 MiB upper: Win32 $code"
+        }
+        if (@(Get-ChildItem -LiteralPath $Upper -Force -File -Recurse |
+                Where-Object Name -ne '.ready').Count) { throw 'Failed lazy copy left files in upper staging' }
+        $handle = [IO.File]::Open($mounted, 'Truncate', 'Write', 'ReadWrite')
+        try {
+            $handle.Write($patch, 0, $patch.Length)
+            $handle.Flush($true)
+        } finally { $handle.Dispose() }
+        if ((Get-FileHash -LiteralPath (Join-Path $Lower 'lazy-failure.bin')).Hash -ne $digest -or
+            (Get-FileHash -LiteralPath $backing).Hash -ne [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($patch))) {
+            throw 'Low-capacity truncate retry changed lower data or lost the new upper content'
+        }
+        Write-Host "PASS lazy full-copy disk-full rollback and truncate retry / DwarFS-MemFS / Win32 $code"
+    } finally { Stop-Filesystem $server }
+    Wait-Path $mounted $null -Unmounted
+}
+
 $disk = [IO.Directory]::CreateDirectory((Join-Path $WorkDir 'disk-upper')).FullName
 $diskDwarfs = [IO.Directory]::CreateDirectory((Join-Path $WorkDir 'dwarfs-upper')).FullName
 Measure-CopyOpen 'ntfs-ntfs' $seed $disk
@@ -190,6 +255,10 @@ try {
     Invoke-Memfs 'copy-open-memory' -Body {
         param($Memory)
         Measure-CopyOpen 'dwarfs-memfs' $lower $Memory
+    }
+    Invoke-Memfs 'copy-open-low-capacity' -MaxFileBytes 1MB -Body {
+        param($Memory)
+        Test-LazyLowCapacity $lower $Memory
     }
 } finally {
     Stop-Filesystem $process

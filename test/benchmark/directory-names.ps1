@@ -208,7 +208,9 @@ foreach ($workload in @('ascii', 'mixed')) {
 if ($rows.Count -ne (12 * $arms.Count)) { throw 'Incomplete directory names comparisons' }
 $rows | Export-Csv -LiteralPath $ResultPath -NoTypeInformation
 if ($EntryInit) {
-    if ($phaseRows.Count -ne 6) { throw 'Incomplete directory phase traces' }
-    $report = Join-Path (Split-Path -Parent $ResultPath) 'windows-mount-bench.profile-directory-phases.csv'
-    $phaseRows | Export-Csv -LiteralPath $report -NoTypeInformation
+    if ($phaseRows.Count -ne 12) { throw 'Incomplete directory phase traces' }
+    foreach ($mode in @('phases', 'detail')) {
+        $report = Join-Path (Split-Path -Parent $ResultPath) "windows-mount-bench.profile-directory-$mode.csv"
+        $phaseRows | Where-Object mode -eq $mode | Export-Csv -LiteralPath $report -NoTypeInformation
+    }
 }

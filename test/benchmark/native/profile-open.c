@@ -77,7 +77,10 @@
   X(EnumPhaseFill, "DirectoryPhase.fill") \
   X(EnumPhaseFinalize, "DirectoryPhase.finalize") \
   X(EnumPhaseEmit, "DirectoryPhase.emit") \
-  X(EnumPhaseSnapshot, "DirectoryPhase.snapshot")
+  X(EnumPhaseSnapshot, "DirectoryPhase.snapshot") \
+  X(EnumPhaseDedup, "DirectoryPhase.dedup") \
+  X(EnumPhaseConvert, "DirectoryPhase.convert") \
+  X(EnumPhasePack, "DirectoryPhase.pack")
 
 #define ENUM(Id, Name) Id,
 typedef enum { PROFILE_BUCKETS(ENUM) BucketCount } BUCKET_ID;
@@ -106,6 +109,9 @@ static __declspec(thread) BOOL InSecurityByName;
 #ifdef OVL_PROFILE_SMALL_IO
 static __declspec(thread) int InSmallIo; /* 1: Read, 2: Write */
 static __declspec(thread) HANDLE SmallIoEvent;
+#endif
+#ifdef OVL_PROFILE_DIRECTORY_DETAIL
+static __declspec(thread) LONGLONG DetailCalls[3], DetailTicks[3];
 #endif
 static HANDLE Command, Ack;
 static PCWSTR ReportPath, NameReportPath;
@@ -234,6 +240,18 @@ static VOID ProfileDirEmit(PVOID *, PWSTR, PVOID, ULONG, PULONG);
 #define FspFileSystemFillDirectoryBuffer ProfileDirFill
 #define FspFileSystemReleaseDirectoryBuffer ProfileDirFinalize
 #define FspFileSystemReadDirectoryBuffer ProfileDirEmit
+#endif
+#ifdef OVL_PROFILE_DIRECTORY_DETAIL
+static LONGLONG DirectoryDetailBegin(void) {
+  return InDirectory ? Now() : 0;
+}
+
+static void DirectoryDetailEnd(BUCKET_ID Id, LONGLONG Start) {
+  if (Start) {
+    DetailTicks[Id - EnumPhaseDedup] += Now() - Start;
+    ++DetailCalls[Id - EnumPhaseDedup];
+  }
+}
 #endif
 #define malloc ProfileMalloc
 #define calloc ProfileCalloc
@@ -762,6 +780,10 @@ static NTSTATUS ProfileDirectory(FSP_FILE_SYSTEM *Fs, PVOID Context, PWSTR Patte
   PhaseFillCalls = PhaseFillTicks = 0;
   PhaseFinalized = FALSE;
 #endif
+#ifdef OVL_PROFILE_DIRECTORY_DETAIL
+  memset(DetailCalls, 0, sizeof DetailCalls);
+  memset(DetailTicks, 0, sizeof DetailTicks);
+#endif
   NTSTATUS R = OvlReadDirectory(Fs, Context, Pattern, Marker, Buffer, Size, Bytes);
   InDirectory = FALSE;
   Record(CallbackDirectory, Start);
@@ -771,6 +793,14 @@ static NTSTATUS ProfileDirectory(FSP_FILE_SYSTEM *Fs, PVOID Context, PWSTR Patte
   if (PhaseFillCalls) {
     InterlockedAdd64(&Profile[EnumPhaseFill].Calls, PhaseFillCalls);
     InterlockedAdd64(&Profile[EnumPhaseFill].Ticks, PhaseFillTicks);
+  }
+#endif
+#ifdef OVL_PROFILE_DIRECTORY_DETAIL
+  for (unsigned I = 0; I < ARRAYSIZE(DetailCalls); ++I) {
+    if (DetailCalls[I]) {
+      InterlockedAdd64(&Profile[EnumPhaseDedup + I].Calls, DetailCalls[I]);
+      InterlockedAdd64(&Profile[EnumPhaseDedup + I].Ticks, DetailTicks[I]);
+    }
   }
 #endif
   return R;

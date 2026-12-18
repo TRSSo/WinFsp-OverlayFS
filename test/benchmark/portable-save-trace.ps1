@@ -93,6 +93,7 @@ function Trace-Save([string] $Arm, [string] $Phase, [int] $Round, [string] $Uppe
             $row = [pscustomobject]@{
                 arm = $Arm; round = $Round; save_ms = $elapsed
                 write_opens = [long]($profileRows | Where-Object category -eq 'Open.document_write').calls
+                read_write_opens = [long]($profileRows | Where-Object category -eq 'Open.document_read_write').calls
                 lazy_opens = [long]($profileRows | Where-Object category -eq 'Open.document_lazy').calls
                 copied_bytes = [long]($profileRows | Where-Object category -eq 'Copy.document_data').bytes
             }
@@ -100,8 +101,8 @@ function Trace-Save([string] $Arm, [string] $Phase, [int] $Round, [string] $Uppe
                 throw "$tag inconsistent document open counters"
             }
             $lazyRows.Add($row)
-            Write-Host ('PORTABLE-LAZY-SAVE {0} round={1} save_ms={2:F3} write_opens={3} lazy_opens={4} copied_bytes={5}' -f
-                $Arm, $Round, $elapsed, $row.write_opens, $row.lazy_opens, $row.copied_bytes)
+            Write-Host ('PORTABLE-LAZY-SAVE {0} round={1} save_ms={2:F3} write_opens={3} read_write_opens={4} lazy_opens={5} copied_bytes={6}' -f
+                $Arm, $Round, $elapsed, $row.write_opens, $row.read_write_opens, $row.lazy_opens, $row.copied_bytes)
             Close-PortableEditor $app
             $app = $null
             return

@@ -21,6 +21,7 @@
   X(CopyWrite, "Copy.write_data") \
   X(DocumentCopy, "Copy.document_data") \
   X(DocumentWriteOpen, "Open.document_write") \
+  X(DocumentReadWriteOpen, "Open.document_read_write") \
   X(DocumentLazyOpen, "Open.document_lazy") \
   X(CopyMetadata, "Copy.set_basic_info") \
   X(CopyPublish, "Copy.publish_rename") \
@@ -519,6 +520,8 @@ static NTSTATUS ProfileOpen(FSP_FILE_SYSTEM *Fs, PCWSTR Name, UINT32 Options,
   NTSTATUS R = OvlOpen(Fs, Name, Options, Granted, Context, Info);
   if (DocumentCopyContext && NT_SUCCESS(R) && (Granted & FILE_WRITE_DATA)) {
     InterlockedIncrement64(&Profile[DocumentWriteOpen].Calls);
+    if (Granted & FILE_READ_DATA)
+      InterlockedIncrement64(&Profile[DocumentReadWriteOpen].Calls);
     if (((OVL_DESC *)*Context)->LazyWrite)
       InterlockedIncrement64(&Profile[DocumentLazyOpen].Calls);
   }

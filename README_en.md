@@ -81,12 +81,12 @@ ovlfs -u C:\upper -l C:\lower -m O:
 
 ### Using DwarFS as the lower layer
 
-DwarFS on Windows is case-sensitive by default. Use the [DwarFS mount option](https://github.com/mhx/dwarfs/blob/main/doc/dwarfs.md#options) `-o case_insensitive` when using it as a lower layer, so children remain accessible after a case-only directory rename. No directory in the image should contain two entries whose names differ only in case.
+DwarFS on Windows is case-sensitive by default, and users lack write permissions. Use the [DwarFS mount option](https://github.com/mhx/dwarfs/blob/main/doc/dwarfs.md#options) `-o case_insensitive,uid=-1,gid=-1` when using it as a lower layer, so children remain accessible after a case-only directory rename; it also allows for writing to existing files when used in conjunction with OverlayFS. No directory in the image should contain two entries whose names differ only in case.
 
 Create a writable `C:\upper` and make sure `C:\dwarfs-lower` does not already exist. Mount the image in one terminal:
 
 ```cmd
-dwarfs.exe app.dwarfs C:\dwarfs-lower -o case_insensitive
+dwarfs.exe app.dwarfs C:\dwarfs-lower -o case_insensitive,uid=-1,gid=-1
 ```
 
 Leave it running and mount OverlayFS in another terminal:

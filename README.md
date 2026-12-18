@@ -78,12 +78,12 @@ ovlfs -u C:\upper -l C:\lower -m O:
 
 ### 使用 DwarFS 作为下层
 
-Windows 上的 DwarFS 默认区分大小写。作为 OverlayFS 的下层时，使用 [DwarFS 的挂载选项](https://github.com/mhx/dwarfs/blob/main/doc/dwarfs.md#options) `-o case_insensitive`，这样仅改目录大小写后仍可访问下层子文件。镜像内同一目录不能存在仅大小写不同的重名条目。
+Windows 上的 DwarFS 默认区分大小写、用户没有写入权限。作为 OverlayFS 的下层时，使用 [DwarFS 的挂载选项](https://github.com/mhx/dwarfs/blob/main/doc/dwarfs.md#options) `-o case_insensitive,uid=-1,gid=-1`，这样仅改目录大小写后仍可访问下层子文件、搭配 OverlayFS 时可写入已存在文件。镜像内同一目录不能存在仅大小写不同的重名条目。
 
 先准备可写的 `C:\upper`，并确保 DwarFS 挂载点 `C:\dwarfs-lower` 尚不存在。在一个窗口挂载镜像：
 
 ```cmd
-dwarfs.exe app.dwarfs C:\dwarfs-lower -o case_insensitive
+dwarfs.exe app.dwarfs C:\dwarfs-lower -o case_insensitive,uid=-1,gid=-1
 ```
 
 保持该窗口运行，在另一个窗口挂载 OverlayFS：

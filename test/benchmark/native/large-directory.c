@@ -5,13 +5,18 @@
 enum { LowerCount = 100000, Shadowed = 6250, MergedCount = LowerCount + Shadowed };
 static BYTE Seen[MergedCount];
 
-static int Seed(PCWSTR Directory, BOOL Upper) {
+static PCWSTR Suffix(unsigned Id, BOOL Mixed) {
+  return Mixed && Id % 4 == 0 ? L"-abcd\u00e9fghijklmnopqrstuvwx\u03c9z.dat"
+                             : L"-abcdefghijklmnopqrstuvwxyz.dat";
+}
+
+static int Seed(PCWSTR Directory, BOOL Upper, BOOL Mixed) {
   WCHAR Path[1024];
   unsigned Count = Upper ? 2 * Shadowed : LowerCount;
   for (unsigned I = 0; I < Count; ++I) {
     unsigned Id = Upper && I >= Shadowed ? LowerCount + I - Shadowed : I;
-    if (swprintf_s(Path, ARRAYSIZE(Path), L"%ls\\%ls-%06u-abcdefghijklmnopqrstuvwxyz.dat",
-                   Directory, Upper ? L"ENTRY" : L"entry", Id) < 0)
+    if (swprintf_s(Path, ARRAYSIZE(Path), L"%ls\\%ls-%06u%ls",
+                   Directory, Upper ? L"ENTRY" : L"entry", Id, Suffix(Id, Mixed)) < 0)
       return 2;
     HANDLE H = CreateFileW(Path, GENERIC_WRITE, 0, NULL, CREATE_NEW,
                            FILE_ATTRIBUTE_NORMAL, NULL);
@@ -24,7 +29,7 @@ static int Seed(PCWSTR Directory, BOOL Upper) {
   return 0;
 }
 
-static int Enumerate(PCWSTR Directory, BOOL Merged) {
+static int Enumerate(PCWSTR Directory, BOOL Merged, BOOL Mixed) {
   WCHAR Path[1024];
   if (swprintf_s(Path, ARRAYSIZE(Path), L"%ls\\*", Directory) < 0)
     return 4;
@@ -59,7 +64,7 @@ static int Enumerate(PCWSTR Directory, BOOL Merged) {
       }
       PCWSTR Prefix = Merged && (Id < Shadowed || Id >= LowerCount) ? L"ENTRY-" : L"entry-";
       if (!NamesOk || Id >= Limit || Seen[Id] || wcsncmp(Name, Prefix, 6) ||
-          wcscmp(Name + 12, L"-abcdefghijklmnopqrstuvwxyz.dat")) {
+          wcscmp(Name + 12, Suffix(Id, Mixed))) {
         NamesOk = FALSE;
         break;
       }
@@ -86,12 +91,16 @@ int wmain(int argc, WCHAR **argv) {
   if (argc != 3)
     return 1;
   if (!wcscmp(argv[1], L"seed"))
-    return Seed(argv[2], FALSE);
+    return Seed(argv[2], FALSE, FALSE);
   if (!wcscmp(argv[1], L"seed-upper"))
-    return Seed(argv[2], TRUE);
+    return Seed(argv[2], TRUE, FALSE);
   if (!wcscmp(argv[1], L"single"))
-    return Enumerate(argv[2], FALSE);
+    return Enumerate(argv[2], FALSE, FALSE);
+  if (!wcscmp(argv[1], L"seed-mixed"))
+    return Seed(argv[2], FALSE, TRUE);
+  if (!wcscmp(argv[1], L"single-mixed"))
+    return Enumerate(argv[2], FALSE, TRUE);
   if (!wcscmp(argv[1], L"merged"))
-    return Enumerate(argv[2], TRUE);
+    return Enumerate(argv[2], TRUE, FALSE);
   return 1;
 }

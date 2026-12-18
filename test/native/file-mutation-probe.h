@@ -54,8 +54,10 @@ static int TestStagedOverwrite(void) {
   Desc = NULL;
   WIN32_FIND_DATAW Data;
   HANDLE Find = FindFirstFileW(Pattern, &Data);
-  if (Find != INVALID_HANDLE_VALUE)
+  if (Find != INVALID_HANDLE_VALUE) {
+    fwprintf(stderr, L"Unexpected leftover during staged overwrite rollback: %ls\n", Data.cFileName);
     FindClose(Find);
+  }
   if (!SawRejectedStagedOverwrite || R != STATUS_DISK_FULL ||
       GetFileAttributesW(Upper) != INVALID_FILE_ATTRIBUTES || Find != INVALID_HANDLE_VALUE)
     goto done;

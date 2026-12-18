@@ -243,8 +243,13 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 & $copyProbe $Lower $Upper 'allocation'
                 if ($LASTEXITCODE -ne 0) { throw "Allocation cleanup failed its checks: $LASTEXITCODE" }
                 Write-Host "PASS last-handle allocation cleanup / $Label"
-                & $copyProbe $Lower $Upper 'overwrite-staged'
-                if ($LASTEXITCODE -ne 0) { throw "Staged overwrite cancellation, rollback or retry failed: $LASTEXITCODE" }
+                $stagedUpper = [IO.Directory]::CreateDirectory((Join-Path $Upper 'overwrite-probe-upper')).FullName
+                try {
+                    & $copyProbe $Lower $stagedUpper 'overwrite-staged'
+                    if ($LASTEXITCODE -ne 0) { throw "Staged overwrite cancellation, rollback or retry failed: $LASTEXITCODE" }
+                } finally {
+                    Remove-Item -LiteralPath $stagedUpper -Recurse -Force
+                }
                 Write-Host "PASS lower overwrite defers publication and cleans failed staging / $Label"
                 & $copyProbe $Lower $Upper 'overwrite-allocation'
                 if ($LASTEXITCODE -ne 0) { throw "Overwrite allocation failed its checks: $LASTEXITCODE" }

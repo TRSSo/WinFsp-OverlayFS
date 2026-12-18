@@ -90,16 +90,18 @@ static VOID GetFileInfoFromFullDir(const FILE_FULL_DIR_INFO *Entry, BOOLEAN With
 
 static NTSTATUS EnumBulkLayer(PCWSTR DirPath, BOOLEAN IsUpper, PBOOLEAN HasMarkers,
                               NAMESET *Set, PVOID *PDirBuf, PNTSTATUS PResult,
-                              PBOOLEAN Unsupported) {
+                              PBOOLEAN Unsupported, BYTE **Scratch) {
   HANDLE H = OpenUnderlying(DirPath, TRUE, FILE_LIST_DIRECTORY | SYNCHRONIZE, FILE_OPEN_REPARSE_POINT);
   if (H == INVALID_HANDLE_VALUE)
     return W32Err(GetLastError());
   const DWORD Capacity = 64 * 1024;
-  BYTE *Buffer = malloc(Capacity);
-  if (!Buffer) {
+  if (!*Scratch)
+    *Scratch = malloc(Capacity);
+  if (!*Scratch) {
     CloseHandle(H);
     return STATUS_NO_MEMORY;
   }
+  BYTE *Buffer = *Scratch;
   NTSTATUS R = STATUS_SUCCESS;
   BOOLEAN WithId = TRUE, Restart = TRUE;
   while (NT_SUCCESS(R)) {
@@ -150,15 +152,14 @@ static NTSTATUS EnumBulkLayer(PCWSTR DirPath, BOOLEAN IsUpper, PBOOLEAN HasMarke
       Offset += EntrySize;
     }
   }
-  free(Buffer);
   CloseHandle(H);
   return R;
 }
 
 static NTSTATUS OvlEnumLayer(PCWSTR DirPath, BOOLEAN IsUpper, NAMESET *Set,
-                             PVOID *PDirBuf, PNTSTATUS PResult) {
+                             PVOID *PDirBuf, PNTSTATUS PResult, BYTE **Scratch) {
   BOOLEAN HasMarkers = FALSE, Unsupported = FALSE;
-  NTSTATUS R = EnumBulkLayer(DirPath, IsUpper, &HasMarkers, Set, PDirBuf, PResult, &Unsupported);
+  NTSTATUS R = EnumBulkLayer(DirPath, IsUpper, &HasMarkers, Set, PDirBuf, PResult, &Unsupported, Scratch);
   if (Unsupported)
     R = EnumLegacyLayer(DirPath, IsUpper, &HasMarkers, Set, PDirBuf, PResult);
   if (NT_SUCCESS(R) && HasMarkers) {
@@ -216,15 +217,18 @@ static NTSTATUS OvlReadDirectory(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   /* TRUE means populate while locked; FALSE/STATUS_SUCCESS means reuse. */
   if (FspFileSystemAcquireDirectoryBuffer(&Desc->DirBuffer, Reset, &R)) {
     NAMESET Set;
+    /* Both layer scans are synchronous; retain one scratch buffer for this rebuild only. */
+    BYTE *Scratch = NULL;
     if (!NameSetInit(&Set, 256)) {
       R = STATUS_NO_MEMORY;
     } else {
       if (Desc->UpperExists)
-        R = OvlEnumLayer(Desc->UpperPath, TRUE, &Set, &Desc->DirBuffer, &R);
+        R = OvlEnumLayer(Desc->UpperPath, TRUE, &Set, &Desc->DirBuffer, &R, &Scratch);
       if (NT_SUCCESS(R) && HasLowerDirectory(Desc))
-        R = OvlEnumLayer(Desc->LowerPath, FALSE, &Set, &Desc->DirBuffer, &R);
+        R = OvlEnumLayer(Desc->LowerPath, FALSE, &Set, &Desc->DirBuffer, &R, &Scratch);
       NameSetFree(&Set);
     }
+    free(Scratch);
     FspFileSystemReleaseDirectoryBuffer(&Desc->DirBuffer);
     /* WinFsp serializes QueryDirectory on the file node. Discard the
        partial snapshot so a retry with a marker will rebuild it. */

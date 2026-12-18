@@ -71,7 +71,12 @@ function Measure-CopyOpen([string] $Pair, [string] $Lower, [string] $Upper) {
                     'truncate-existing' { [IO.File]::Open($mounted, 'Truncate', 'Write', 'ReadWrite').Dispose() }
                     'native-overwrite' {
                         $elapsedUs = & $Probe '--measure-native-overwrite' $mounted
-                        if ($LASTEXITCODE -ne 0 -or "$elapsedUs" -notmatch '^\d+
+                        if ($LASTEXITCODE -ne 0 -or "$elapsedUs" -notmatch '^\d+$') { throw "$tag native overwrite probe failed" }
+                    }
+                }
+                $elapsed = if ($operation -eq 'native-overwrite') { [long]$elapsedUs / 1000.0 }
+                           else { $clock.Elapsed.TotalMilliseconds }
+                $times.Add($elapsed)
             }
             $null = $command.Set()
             if (!$ack.WaitOne(5000)) { throw "$tag profiler did not finish" }
@@ -112,88 +117,6 @@ function Measure-CopyOpen([string] $Pair, [string] $Lower, [string] $Upper) {
                     }
                 }
                 { $_ -in @('truncate-existing', 'native-overwrite') } {
-                    if (!$exists -or [IO.FileInfo]::new($upperFile).Length -ne 0) { throw "$tag did not truncate the upper file" }
-                }
-            }
-            $rows.Add([pscustomobject]@{
-                pair = $Pair
-                operation = $operation
-                round = $round
-                milliseconds = $times[$round - 1]
-                group_copy_bytes = $bytes
-                group_copy_writes = $writes
-                mean_copy_mib = $bytes / $rounds / 1MB
-                mean_copy_writes = $writes / $rounds
-            })
-        }
-        Write-Host "COPY-OPEN $Pair $operation operations=$rounds copied_bytes=$bytes backing_writes=$writes"
-    }
-}
-
-$disk = [IO.Directory]::CreateDirectory((Join-Path $WorkDir 'disk-upper')).FullName
-$diskDwarfs = [IO.Directory]::CreateDirectory((Join-Path $WorkDir 'dwarfs-upper')).FullName
-Measure-CopyOpen 'ntfs-ntfs' $seed $disk
-$lower = Join-Path $root 'copy-open-lower'
-$lowerReady = Join-Path $lower 'ready.txt'
-$process = Start-Filesystem $Dwarfs @($image, 'copy-open-lower', '-o', 'case_insensitive')
-try {
-    Wait-Path $lowerReady $process
-    Measure-CopyOpen 'dwarfs-ntfs' $lower $diskDwarfs
-    Invoke-Memfs 'copy-open-memory' -Body {
-        param($Memory)
-        Measure-CopyOpen 'dwarfs-memfs' $lower $Memory
-    }
-} finally {
-    Stop-Filesystem $process
-}
-Wait-Path $lowerReady $null -Unmounted
-if ((Get-FileHash -LiteralPath $image).Hash -ne $imageHash) { throw 'Copy-open DwarFS image changed' }
-if ($rows.Count -ne (3 * $cases.Count * $rounds)) { throw 'Incomplete copy-open matrix' }
-$rows | Export-Csv -LiteralPath $ResultPath -NoTypeInformation
-) { throw "$tag native overwrite probe failed" }
-                    }
-                }
-                $elapsed = if ($operation -eq 'native-overwrite') { [long]$elapsedUs / 1000.0 }
-                           else { $clock.Elapsed.TotalMilliseconds }
-                $times.Add($elapsed)
-            }
-            $null = $command.Set()
-            if (!$ack.WaitOne(5000)) { throw "$tag profiler did not finish" }
-        } finally {
-            try { Stop-Filesystem $process }
-            finally { $command.Dispose(); $ack.Dispose() }
-        }
-        Wait-Path $ready $null -Unmounted
-        $copy = Import-Csv -LiteralPath $csv | Where-Object category -eq 'Copy.write_data'
-        if (!$copy -or 'bytes' -notin $copy.PSObject.Properties.Name) { throw "$tag missing copy counters" }
-        $bytes = [long]$copy.bytes
-        $writes = [long]$copy.calls
-        if ($operation -eq 'read-only' -and ($bytes -or $writes)) { throw "$tag copied on a read-only open" }
-        foreach ($round in 1..$rounds) {
-            $name = "$operation-$round.bin"
-            $original = Join-Path $Lower $name
-            $upperFile = Join-Path $backing $name
-            if ((Get-FileHash -LiteralPath $original).Hash -ne $digest -or
-                [IO.File]::GetLastWriteTimeUtc($original) -eq $targetTime) {
-                throw "$tag modified the lower file"
-            }
-            $exists = [IO.File]::Exists($upperFile)
-            switch ($operation) {
-                'read-only' {
-                    if ($exists) { throw "$tag published an upper file on a read-only open" }
-                }
-                'read-write-close' {
-                    if ($exists -and (Get-FileHash -LiteralPath $upperFile).Hash -ne $digest) {
-                        throw "$tag changed contents while opening for write"
-                    }
-                }
-                'timestamp' {
-                    if (!$exists -or [IO.File]::GetLastWriteTimeUtc($upperFile) -ne $targetTime -or
-                        (Get-FileHash -LiteralPath $upperFile).Hash -ne $digest) {
-                        throw "$tag did not preserve contents and update the timestamp"
-                    }
-                }
-                'truncate-existing' {
                     if (!$exists -or [IO.FileInfo]::new($upperFile).Length -ne 0) { throw "$tag did not truncate the upper file" }
                 }
             }

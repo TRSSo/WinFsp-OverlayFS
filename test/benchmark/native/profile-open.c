@@ -699,7 +699,8 @@ static DWORD WINAPI Collect(LPVOID Unused) {
     fprintf(Report, "%s,%lld,%lld,%lld,%lld\n", BucketNames[i],
             InterlockedCompareExchange64(&Profile[i].Calls, 0, 0),
             InterlockedCompareExchange64(&Profile[i].Ticks, 0, 0),
-            Frequency.QuadPart);
+            Frequency.QuadPart,
+            i == CopyWrite ? InterlockedCompareExchange64(&CopyWrittenBytes, 0, 0) : (LONG64)0);
   fclose(Report);
   if (!WriteNameReport(Frequency.QuadPart))
     return 4;

@@ -88,9 +88,55 @@ static int Enumerate(PCWSTR Directory, BOOL Merged, BOOL Mixed, BOOL FuseFixture
   return 0;
 }
 
+/* Use a single '?' inside a known name, so the wildcard and the literal
+   have exactly the same visible match. Validate completion and misses too. */
+static int QueryPatterns(PCWSTR Directory) {
+  static const struct {
+    PCWSTR Label, Tail, Expected;
+  } Cases[] = {
+    {L"exact-hit", L"entry-099999-abcdefghijklmnopqrstuvwxyz.dat", L"entry-099999-abcdefghijklmnopqrstuvwxyz.dat"},
+    {L"wildcard-hit", L"entry-099999-?bcdefghijklmnopqrstuvwxyz.dat", L"entry-099999-abcdefghijklmnopqrstuvwxyz.dat"},
+    {L"exact-miss", L"entry-999999-abcdefghijklmnopqrstuvwxyz.dat", NULL},
+    {L"wildcard-miss", L"entry-999999-?bcdefghijklmnopqrstuvwxyz.dat", NULL},
+  };
+  WCHAR Path[1024];
+  LARGE_INTEGER Frequency;
+  QueryPerformanceFrequency(&Frequency);
+  puts("pattern,search_ms");
+  for (unsigned I = 0; I < ARRAYSIZE(Cases); ++I) {
+    if (swprintf_s(Path, ARRAYSIZE(Path), L"%ls\\%ls", Directory, Cases[I].Tail) < 0)
+      return 7;
+    WIN32_FIND_DATAW Entry;
+    LARGE_INTEGER Start, End;
+    QueryPerformanceCounter(&Start);
+    HANDLE Search = FindFirstFileExW(Path, FindExInfoBasic, &Entry,
+                                    FindExSearchNameMatch, NULL, 0);
+    DWORD Error = Search == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    QueryPerformanceCounter(&End);
+    BOOL Ok;
+    if (Search == INVALID_HANDLE_VALUE) {
+      Ok = !Cases[I].Expected && (Error == ERROR_FILE_NOT_FOUND || Error == ERROR_NO_MORE_FILES);
+    } else {
+      Ok = Cases[I].Expected && !wcscmp(Entry.cFileName, Cases[I].Expected);
+      if (FindNextFileW(Search, &Entry) || GetLastError() != ERROR_NO_MORE_FILES)
+        Ok = FALSE;
+      FindClose(Search);
+    }
+    if (!Ok) {
+      fwprintf(stderr, L"Unexpected directory search result: %ls Win32=%lu\n", Cases[I].Label, Error);
+      return 8;
+    }
+    printf("%ls,%.3f\n", Cases[I].Label,
+           1000.0 * (End.QuadPart - Start.QuadPart) / Frequency.QuadPart);
+  }
+  return 0;
+}
+
 int wmain(int argc, WCHAR **argv) {
   if (argc != 3)
     return 1;
+  if (!wcscmp(argv[1], L"patterns"))
+    return QueryPatterns(argv[2]);
   if (!wcscmp(argv[1], L"seed"))
     return Seed(argv[2], FALSE, FALSE);
   if (!wcscmp(argv[1], L"seed-upper"))

@@ -1,6 +1,6 @@
 param([string] $OverlayPath, [string] $Dwarfs, [string] $MkDwarfs,
       [uint16] $FixtureOwner, [uint16] $FixtureGroup, [string] $WorkDir, [string] $ResultPath,
-      [string] $Sdk, [switch] $CompareHash)
+      [string] $Sdk, [switch] $CompareHash, [switch] $ComparePattern)
 $ErrorActionPreference = 'Stop'
 $null = [IO.Directory]::CreateDirectory($WorkDir)
 $probe = Join-Path $WorkDir 'large-directory.exe'
@@ -50,6 +50,7 @@ $image = Join-Path $WorkDir 'large-dir.dwarfs'
 if ($LASTEXITCODE -ne 0) { throw 'Could not build large-directory DwarFS fixture' }
 $hash = (Get-FileHash -LiteralPath $image).Hash
 $rows = [Collections.Generic.List[object]]::new()
+$patterns = [Collections.Generic.List[object]]::new()
 
 function Measure-LargeDirectory([string] $Arm, [int] $Round, [string] $Lower,
                                 [string] $Upper = '', [switch] $Merged, [string] $Pair = '', [int] $Order = 0) {
@@ -66,6 +67,17 @@ function Measure-LargeDirectory([string] $Arm, [int] $Round, [string] $Lower,
             Wait-Path $ready $process
             $process.Refresh()
             $before = $process.PeakWorkingSet64
+        }
+        if ($ComparePattern) {
+            $patternOutput = & $probe patterns (Join-Path $mount 'entries')
+            if ($LASTEXITCODE -ne 0) { throw "Directory pattern probe failed for $tag" }
+            $samples = @($patternOutput | ConvertFrom-Csv)
+            if ($samples.Count -ne 4) { throw "Incomplete pattern results for $tag" }
+            foreach ($sample in $samples) {
+                $patterns.Add([pscustomobject]@{ arm = $Arm; round = $Round; pattern = $sample.pattern; search_ms = $sample.search_ms })
+                Write-Host "DIR-PATTERN $Arm round=$Round pattern=$($sample.pattern) search_ms=$($sample.search_ms)"
+            }
+            return
         }
         $result = & $probe $options (Join-Path $mount 'entries')
         if ($LASTEXITCODE -ne 0) { throw "Large directory probe failed for $tag" }
@@ -140,6 +152,11 @@ try {
 }
 Wait-Path $lowerReady $null -Unmounted
 if ((Get-FileHash -LiteralPath $image).Hash -ne $hash) { throw 'Large directory DwarFS fixture changed' }
+if ($ComparePattern) {
+    if ($patterns.Count -ne 72) { throw 'Incomplete paired directory pattern benchmark' }
+    $patterns | Export-Csv -LiteralPath $ResultPath -NoTypeInformation
+    return
+}
 $expected = if ($CompareHash) { 42 } else { 18 }
 if ($rows.Count -ne $expected) { throw 'Incomplete large-directory benchmark' }
 if ($CompareHash) {

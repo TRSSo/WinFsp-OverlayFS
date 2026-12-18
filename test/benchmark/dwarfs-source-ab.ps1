@@ -61,6 +61,8 @@ $sub = [IO.Directory]::CreateDirectory((Join-Path $metadata 'Sub')).FullName
 [IO.File]::WriteAllText((Join-Path $sub 'child.txt'), 'known directory contents')
 $referenceTime = [datetime]::new(2023, 1, 2, 3, 4, 5, [DateTimeKind]::Utc)
 [IO.File]::SetLastWriteTimeUtc((Join-Path $metadata 'MixedCase.txt'), $referenceTime)
+# Keep this regular entry independent of both symlink targets for the trace.
+[IO.File]::WriteAllText((Join-Path $metadata 'Unlinked.txt'), 'ordinary entry')
 $null = [IO.File]::CreateSymbolicLink((Join-Path $metadata 'FileLink'), 'MixedCase.txt')
 $null = [IO.Directory]::CreateSymbolicLink((Join-Path $metadata 'DirectoryLink'), 'Sub')
 Seed-Large $seed 'seed'
@@ -72,7 +74,7 @@ $digest = (Get-FileHash -LiteralPath $image).Hash
 function Compare-Metadata([string] $Mount, [string] $Pair, [string] $Arm) {
     $dir = Join-Path $Mount 'metadata'
     $entries = @(Get-ChildItem -LiteralPath $dir -Force | Sort-Object Name)
-    if ($entries.Count -ne 4 -or
+    if ($entries.Count -ne 5 -or
         [IO.File]::ReadAllText((Join-Path $dir 'mIxEdCaSe.TxT')) -cne 'known file contents' -or
         [IO.File]::ReadAllText((Join-Path $dir 'FileLink')) -cne 'known file contents' -or
         [IO.File]::ReadAllText((Join-Path $dir 'DirectoryLink/child.txt')) -cne 'known directory contents') {
@@ -104,7 +106,7 @@ function Test-RealDwarfsFallback([string] $Arm) {
     try {
         Wait-Path $ready $process
         $names = @([IO.Directory]::GetFileSystemEntries((Join-Path $path 'metadata')))
-        if ($names.Count -ne 4) { throw "Could not enumerate the trace fixture for $Arm" }
+        if ($names.Count -ne 5) { throw "Could not enumerate the trace fixture for $Arm" }
         Start-Sleep -Milliseconds 150
     } finally {
         try {
@@ -114,11 +116,13 @@ function Test-RealDwarfsFallback([string] $Arm) {
     }
     Wait-Path $ready $null -Unmounted
     $listing = [regex]::Matches($log, '\bop_readdir\(/metadata,\s*0\)').Count
-    $normal = [regex]::Matches($log, '\bop_getattr\(/metadata/MixedCase\.txt\)').Count
-    $links = [regex]::Matches($log, '\bop_getattr\(/metadata/(?:FileLink|DirectoryLink)\)').Count
+    $normal = [regex]::Matches($log, '\bop_getattr\(/metadata/Unlinked\.txt\)').Count
+    $fileLink = [regex]::Matches($log, '\bop_getattr\(/metadata/FileLink\)').Count
+    $dirLink = [regex]::Matches($log, '\bop_getattr\(/metadata/DirectoryLink\)').Count
+    $linkedTarget = [regex]::Matches($log, '\bop_getattr\(/metadata/MixedCase\.txt\)').Count
     $expected = if ($Arm -eq 'plus') { 0 } else { 1 }
-    Write-Host "REAL-READDIR-TRACE $Arm readdir=$listing regular_getattr=$normal link_getattr=$links"
-    if ($listing -ne 1 -or $normal -ne $expected -or $links -lt 2) {
+    Write-Host "REAL-READDIR-TRACE $Arm readdir=$listing regular_getattr=$normal file_link_getattr=$fileLink dir_link_getattr=$dirLink linked_target_getattr=$linkedTarget"
+    if ($listing -ne 1 -or $normal -ne $expected -or $fileLink -lt 1 -or $dirLink -lt 1) {
         Write-Host ($log -split '\r?\n' | Select-Object -Last 15 | Out-String)
         throw "Unexpected READDIRPLUS fallback behavior for $Arm"
     }

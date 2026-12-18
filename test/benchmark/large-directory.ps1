@@ -1,6 +1,6 @@
 param([string] $OverlayPath, [string] $Dwarfs, [string] $MkDwarfs,
       [uint16] $FixtureOwner, [uint16] $FixtureGroup, [string] $WorkDir, [string] $ResultPath,
-      [string] $Sdk, [switch] $CompareHash)
+      [string] $Sdk, [switch] $CompareHash, [switch] $CompareScratch)
 $ErrorActionPreference = 'Stop'
 $null = [IO.Directory]::CreateDirectory($WorkDir)
 $probe = Join-Path $WorkDir 'large-directory.exe'
@@ -33,6 +33,29 @@ if ($CompareHash) {
     }
 }
 
+if ($CompareScratch) {
+    . (Join-Path $PSScriptRoot '../../scripts/download.ps1')
+    $baseline = $env:BENCHMARK_BASELINE
+    if ($baseline -notmatch '^[0-9a-fA-F]{40}$') { throw 'Directory scratch comparison needs a full baseline commit SHA' }
+    $archive = Join-Path $WorkDir 'baseline.zip'
+    $checkout = Join-Path $WorkDir 'baseline-src'
+    Get-VerifiedDownload -Uri "https://github.com/TRSSo/WinFsp-OverlayFS/archive/$baseline.zip" -Path $archive
+    Expand-Archive -LiteralPath $archive -DestinationPath $checkout
+    $roots = @(Get-ChildItem -LiteralPath $checkout -Directory)
+    if ($roots.Count -ne 1) { throw 'Expected one baseline source directory' }
+    $sources = @{
+        baseline = Join-Path $roots[0].FullName 'src/ovlfs.c'
+        reuse = Join-Path $PSScriptRoot '../../src/ovlfs.c'
+    }
+    foreach ($arm in @('baseline', 'reuse')) {
+        $exe = Join-Path $WorkDir "large-dir-$arm.exe"
+        $obj = Join-Path $WorkDir "$arm.obj"
+        & cl.exe /nologo /utf-8 /O2 /W3 /I (Join-Path $Sdk 'inc') $sources[$arm] "/Fo:$obj" /link "/LIBPATH:$(Join-Path $Sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$exe"
+        if ($LASTEXITCODE -ne 0) { throw "Could not build directory scratch arm: $arm" }
+        $hashServers[$arm] = $exe
+    }
+}
+
 function New-DirectoryFixture([string] $Path, [switch] $MergedUpper) {
     $dir = [IO.Directory]::CreateDirectory((Join-Path $Path 'entries')).FullName
     $mode = if ($MergedUpper) { 'seed-upper' } else { 'seed' }
@@ -61,7 +84,7 @@ function Measure-LargeDirectory([string] $Arm, [int] $Round, [string] $Lower,
     $peakGrowth = $null
     try {
         if ($Upper) {
-            $exe = if ($CompareHash) { $hashServers[$Arm] } else { $OverlayPath }
+            $exe = if ($CompareHash -or $CompareScratch) { $hashServers[$Arm] } else { $OverlayPath }
             $process = Start-Filesystem $exe @('-l', $Lower, '-u', $Upper, '-m', $tag)
             Wait-Path $ready $process
             $process.Refresh()
@@ -78,7 +101,7 @@ function Measure-LargeDirectory([string] $Arm, [int] $Round, [string] $Lower,
             pair = $Pair; arm = $Arm; round = $Round; order = $Order; entries = [long]$sample.entries
             first_ms = $sample.first_ms; full_ms = $sample.full_ms; peak_ws_growth_mib = $peakGrowth
         })
-        $label = if ($CompareHash) { "DWARFS-DIR-HASH $Pair $Arm" } else { "LARGE-DIR $Arm" }
+        $label = if ($CompareHash) { "DWARFS-DIR-HASH $Pair $Arm" } elseif ($CompareScratch) { "DIR-SCRATCH $Pair $Arm" } else { "LARGE-DIR $Arm" }
         Write-Host "$label round=$Round entries=$($sample.entries) first_ms=$($sample.first_ms) full_ms=$($sample.full_ms) peak_ws_growth_mib=$peakGrowth"
     } finally {
         if ($process) {
@@ -96,7 +119,7 @@ try {
     Invoke-Memfs 'large-dir-memory' -Body {
         param($Memory)
         New-DirectoryFixture $Memory -MergedUpper
-        if ($CompareHash) {
+        if ($CompareHash -or $CompareScratch) {
             # Warm only the shared backing mount; each overlay sample gets a fresh process.
             $null = & $probe single (Join-Path $lower 'entries')
             if ($LASTEXITCODE -ne 0) { throw 'DwarFS hash fixture failed the direct control' }
@@ -105,14 +128,15 @@ try {
                 @{ Pair = 'lower-only'; Upper = $empty; Merged = $false },
                 @{ Pair = 'merged-ntfs'; Upper = $mergedDisk; Merged = $true },
                 @{ Pair = 'merged-memfs'; Upper = $Memory; Merged = $true })
+            $variants = if ($CompareScratch) { @('baseline', 'reuse') } else { @('uncached', 'cached') }
             # Alternate which build goes first within a pair, while rotating the workloads.
             foreach ($round in 1..6) {
                 $order = 0
                 for ($slot = 0; $slot -lt $cases.Count; ++$slot) {
                     $case = $cases[($round - 1 + $slot) % $cases.Count]
                     $arms = if (!$case.Upper) { @('direct') }
-                            elseif ($round % 2) { @('uncached', 'cached') }
-                            else { @('cached', 'uncached') }
+                            elseif ($round % 2) { $variants }
+                            else { @($variants[1], $variants[0]) }
                     foreach ($arm in $arms) {
                         $order++
                         Measure-LargeDirectory $arm $round $lower $case.Upper -Merged:$case.Merged -Pair $case.Pair -Order $order
@@ -140,9 +164,9 @@ try {
 }
 Wait-Path $lowerReady $null -Unmounted
 if ((Get-FileHash -LiteralPath $image).Hash -ne $hash) { throw 'Large directory DwarFS fixture changed' }
-$expected = if ($CompareHash) { 42 } else { 18 }
+$expected = if ($CompareHash -or $CompareScratch) { 42 } else { 18 }
 if ($rows.Count -ne $expected) { throw 'Incomplete large-directory benchmark' }
-if ($CompareHash) {
+if ($CompareHash -or $CompareScratch) {
     $rows | Export-Csv -LiteralPath $ResultPath -NoTypeInformation
 
 } else {

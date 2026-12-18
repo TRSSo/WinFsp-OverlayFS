@@ -105,6 +105,10 @@ function Add-WindowsBenchmarkSummary($Lines, [string] $Directory, [hashtable] $I
     }
 
     $specs = [ordered]@{
+        'small-io' = @{ Title = '4 KiB mounted I/O (one request at a time; per-request µs)'; Keys = @('pair', 'operation', 'handle'); Metrics = [ordered]@{
+            'Requests' = 'operations'; 'Client P50 µs' = 'p50_us'; 'Client P95 µs' = 'p95_us';
+            'Mean callback µs' = 'callback_avg_us'; 'Event count' = 'event_count'; 'Mean event µs' = 'event_avg_us';
+            'Mean wait µs' = 'await_avg_us'; 'Mean write metadata µs' = 'info_avg_us'; 'Legacy calls' = 'legacy_calls' } }
         'copy-up-open' = @{ Title = 'Opening existing files: captured copy-up traffic (means per operation across each group)'; Keys = @('pair', 'operation'); Metrics = [ordered]@{
             'Operation ms' = 'milliseconds'; 'Copied MiB/op' = 'mean_copy_mib'; 'Backing writes/op' = 'mean_copy_writes' } }
         'portable-app' = @{ Title = 'Real Notepad++ startup'; Keys = @('phase', 'arm'); Metrics = [ordered]@{

@@ -56,6 +56,14 @@
   X(CallbackSetSize, "Callback.set_size_inclusive") \
   X(CallbackSetBasic, "Callback.set_basic_inclusive") \
   X(CallbackRead, "Callback.read_inclusive") \
+  X(IoCreateEvent, "Io.create_event") \
+  X(IoCloseEvent, "Io.close_event") \
+  X(IoAwait, "Io.await_completion") \
+  X(IoWriteAll, "Io.write_all_info") \
+  X(IoWriteAllNonzero, "Io.write_all_info_nonzero_status") \
+  X(IoWriteOtherNative, "Io.write_other_native_info") \
+  X(IoWriteLegacy, "Io.write_legacy_info") \
+  X(IoWriteExtended, "Io.write_extended_info") \
   X(CallbackDirectory, "Callback.directory_inclusive") \
   X(OpenAllocate, "Open.malloc") \
   X(EnumAllocate, "Enum.malloc") \
@@ -80,6 +88,10 @@ static volatile LONG Enabled;
 static __declspec(thread) BOOL InOpen, InDirectory;
 static __declspec(thread) PCWSTR CallbackName;
 static __declspec(thread) BOOL InSecurityByName;
+#ifdef OVL_PROFILE_SMALL_IO
+static __declspec(thread) int InSmallIo; /* 1: Read, 2: Write */
+static __declspec(thread) HANDLE SmallIoEvent;
+#endif
 static HANDLE Command, Ack;
 static PCWSTR ReportPath, NameReportPath;
 
@@ -194,6 +206,12 @@ static void *ProfileCalloc(size_t, size_t);
 static NTSTATUS ProfileFsCreate(PWSTR, const FSP_FSCTL_VOLUME_PARAMS *,
                                 const FSP_FILE_SYSTEM_INTERFACE *, FSP_FILE_SYSTEM **);
 
+#ifdef OVL_PROFILE_SMALL_IO
+static HANDLE WINAPI ProfileIoCreateEvent(LPSECURITY_ATTRIBUTES, BOOL, BOOL, LPCWSTR);
+static BOOL WINAPI ProfileIoAwait(HANDLE, LPOVERLAPPED, LPDWORD, BOOL);
+#define CreateEventW ProfileIoCreateEvent
+#define GetOverlappedResult ProfileIoAwait
+#endif
 #define malloc ProfileMalloc
 #define calloc ProfileCalloc
 #define wmain OverlayMain
@@ -210,6 +228,10 @@ static NTSTATUS ProfileFsCreate(PWSTR, const FSP_FSCTL_VOLUME_PARAMS *,
 #define SetFileInformationByHandle ProfileSetFileInfo
 #define FspFileSystemCreate ProfileFsCreate
 #include "ovlfs.c"
+#ifdef OVL_PROFILE_SMALL_IO
+#undef GetOverlappedResult
+#undef CreateEventW
+#endif
 #undef FspFileSystemCreate
 #undef SetFileInformationByHandle
 #undef WriteFile
@@ -368,10 +390,31 @@ static DWORD WINAPI ProfileAttributes(PCWSTR Path) {
   return Result;
 }
 
+#ifdef OVL_PROFILE_SMALL_IO
+static HANDLE WINAPI ProfileIoCreateEvent(LPSECURITY_ATTRIBUTES Security, BOOL Manual,
+                                         BOOL Initial, LPCWSTR Name) {
+  LONGLONG Start = InSmallIo ? Begin() : 0;
+  HANDLE H = CreateEventW(Security, Manual, Initial, Name);
+  TIMED_END_DETAIL(IoCreateEvent, SmallIoEvent = H);
+  return H;
+}
+
+static BOOL WINAPI ProfileIoAwait(HANDLE H, LPOVERLAPPED Ov, LPDWORD Bytes, BOOL Wait) {
+  LONGLONG Start = InSmallIo ? Begin() : 0;
+  BOOL Result = GetOverlappedResult(H, Ov, Bytes, Wait);
+  TIMED_END(IoAwait);
+  return Result;
+}
+#endif
+
 static BOOL WINAPI ProfileHandleInfo(HANDLE H, LPBY_HANDLE_FILE_INFORMATION Data) {
   TIMED_BEGIN;
   BOOL Result = GetFileInformationByHandle(H, Data);
-  TIMED_END_DETAIL(HandleInfo,
+  BUCKET_ID Bucket = HandleInfo;
+#ifdef OVL_PROFILE_SMALL_IO
+  if (InSmallIo == 2) Bucket = IoWriteLegacy;
+#endif
+  TIMED_END_DETAIL(Bucket,
       RecordNamedApi("handle attributes", Result ? ERROR_SUCCESS : Error, Delta));
   return Result;
 }
@@ -380,7 +423,11 @@ static BOOL WINAPI ProfileAllocation(HANDLE H, FILE_INFO_BY_HANDLE_CLASS Class,
                                      LPVOID Data, DWORD Size) {
   TIMED_BEGIN;
   BOOL Result = GetFileInformationByHandleEx(H, Class, Data, Size);
-  TIMED_END_DETAIL(InDirectory ? EnumBacking : Allocation,
+  BUCKET_ID Bucket = InDirectory ? EnumBacking : Allocation;
+#ifdef OVL_PROFILE_SMALL_IO
+  if (InSmallIo == 2) Bucket = IoWriteExtended;
+#endif
+  TIMED_END_DETAIL(Bucket,
       RecordNamedApi("extended handle information", Result ? ERROR_SUCCESS : Error, Delta));
   return Result;
 }
@@ -413,8 +460,13 @@ static BOOL WINAPI ProfileSecurity(HANDLE H, SECURITY_INFORMATION Flags,
 static BOOL WINAPI ProfileClose(HANDLE H) {
   TIMED_BEGIN;
   BOOL Result = CloseHandle(H);
+#ifdef OVL_PROFILE_SMALL_IO
+  TIMED_END_DETAIL(InSmallIo && H == SmallIoEvent ? IoCloseEvent : Close,
+      do { if (H == SmallIoEvent) SmallIoEvent = NULL; } while (0));
+#else
   TIMED_END_DETAIL(Close,
       RecordNamedApi("close backing handle", Result ? ERROR_SUCCESS : Error, Delta));
+#endif
   return Result;
 }
 
@@ -473,7 +525,14 @@ static NTSTATUS ProfileSecurityByName(FSP_FILE_SYSTEM *Fs, PCWSTR Name, PUINT32 
 static NTSTATUS ProfileRead(FSP_FILE_SYSTEM *Fs, PVOID Context, PVOID Buffer,
                             UINT64 Offset, ULONG Size, PULONG Bytes) {
   LONGLONG Start = Begin();
+#ifdef OVL_PROFILE_SMALL_IO
+  InSmallIo = Start ? 1 : 0;
+#endif
   NTSTATUS R = OvlRead(Fs, Context, Buffer, Offset, Size, Bytes);
+#ifdef OVL_PROFILE_SMALL_IO
+  InSmallIo = 0;
+  SmallIoEvent = NULL;
+#endif
   Record(CallbackRead, Start);
   return R;
 }
@@ -511,10 +570,21 @@ PROFILE_SAVE_STATUS(OverwriteEx, CallbackOverwrite,
      PFILE_FULL_EA_INFORMATION Ea, ULONG Length, FSP_FSCTL_FILE_INFO *Info),
     (Fs, Context, Attr, Replace, Allocation, Ea, Length, Info))
 
-PROFILE_SAVE_STATUS(Write, CallbackWrite,
-    (FSP_FILE_SYSTEM *Fs, PVOID Context, PVOID Buffer, UINT64 Offset, ULONG Length,
-     BOOLEAN WriteToEnd, BOOLEAN Constrained, PULONG Bytes, FSP_FSCTL_FILE_INFO *Info),
-    (Fs, Context, Buffer, Offset, Length, WriteToEnd, Constrained, Bytes, Info))
+static NTSTATUS ProfileWrite(FSP_FILE_SYSTEM *Fs, PVOID Context, PVOID Buffer,
+                             UINT64 Offset, ULONG Size, BOOLEAN WriteToEnd,
+                             BOOLEAN Constrained, PULONG Bytes, FSP_FSCTL_FILE_INFO *Info) {
+  LONGLONG Start = Begin();
+#ifdef OVL_PROFILE_SMALL_IO
+  InSmallIo = Start ? 2 : 0;
+#endif
+  NTSTATUS R = SaveCallbacks.Write(Fs, Context, Buffer, Offset, Size, WriteToEnd, Constrained, Bytes, Info);
+#ifdef OVL_PROFILE_SMALL_IO
+  InSmallIo = 0;
+  SmallIoEvent = NULL;
+#endif
+  Record(CallbackWrite, Start);
+  return R;
+}
 
 PROFILE_SAVE_STATUS(Flush, CallbackFlush,
     (FSP_FILE_SYSTEM *Fs, PVOID Context, FSP_FSCTL_FILE_INFO *Info),
@@ -613,10 +683,30 @@ static NTSTATUS NTAPI ProfileQueryInfo(HANDLE Handle, PIO_STATUS_BLOCK Io,
 }
 #endif
 
+#ifdef OVL_PROFILE_SMALL_IO
+static OVL_QUERY_INFO SmallIoUnderlyingQuery;
+static NTSTATUS NTAPI ProfileIoQueryInfo(HANDLE H, PIO_STATUS_BLOCK Io, PVOID Info,
+                                        ULONG Size, FILE_INFORMATION_CLASS Class) {
+  LONGLONG Start = InSmallIo == 2 ? Begin() : 0;
+  NTSTATUS R = SmallIoUnderlyingQuery(H, Io, Info, Size, Class);
+  BOOL All = Class == OVL_FILE_ALL_CLASS;
+  Record(All ? IoWriteAll : IoWriteOtherNative, Start);
+  if (Start && All && R != STATUS_SUCCESS)
+    InterlockedIncrement64(&Profile[IoWriteAllNonzero].Calls);
+  return R;
+}
+#endif
+
 static NTSTATUS ProfileFsCreate(PWSTR Device, const FSP_FSCTL_VOLUME_PARAMS *Params,
                                 const FSP_FILE_SYSTEM_INTERFACE *Original, FSP_FILE_SYSTEM **Fs) {
   static FSP_FILE_SYSTEM_INTERFACE Wrapped;
   SaveCallbacks = Wrapped = *Original;
+#ifdef OVL_PROFILE_SMALL_IO
+  if (g_QueryInfo && g_QueryInfo != ProfileIoQueryInfo) {
+    SmallIoUnderlyingQuery = g_QueryInfo;
+    g_QueryInfo = ProfileIoQueryInfo;
+  }
+#endif
 #ifdef OVL_PROFILE_SAVE_APIS
   if (NameReportPath && g_QueryInfo && g_QueryInfo != ProfileQueryInfo) {
     UnprofiledQueryInfo = g_QueryInfo;

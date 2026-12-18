@@ -116,10 +116,12 @@ C 测试源码集中在 `test/native/`，由 `copy-up-probe.c` 统一分发，�
 
 ### 性能基准
 
-在 Actions 手动运行 Windows 工作流，打开 `benchmark`。可用 `benchmark_baseline` 指定完整的对照提交 SHA；普通 `perf/windows-*` PR 自动跑核心基准，以 PR 的基底提交作对照。用 `perf/windows-copy-up-*` 只跑写打开专项；用 `perf/windows-full-*` 或手动开启 `benchmark` 重跑全套诊断，包括历史父目录、目录缓冲区、复制缓冲区扫描，以及 Notepad++ 回调追踪。三种模式都保留完整 Windows 功能回归。
+在 Actions 手动运行 Windows 工作流，打开 `benchmark`。可用 `benchmark_baseline` 指定完整的对照提交 SHA；普通 `perf/windows-*` PR 自动跑核心基准，以 PR 的基底提交作对照。用 `perf/windows-copy-up-*` 只跑写打开专项，`perf/windows-small-io-*` 只跑 4 KiB 小块读写专项；用 `perf/windows-full-*` 或手动开启 `benchmark` 重跑全套诊断，包括历史父目录、目录缓冲区、复制缓冲区扫描，以及 Notepad++ 回调追踪。三种模式都保留完整 Windows 功能回归。
 
 写打开专项用 NTFS→NTFS、DwarFS→NTFS、DwarFS→MemFS，分别测只读、读写打开后关闭、只改时间和覆盖截断。每组 5 个首次触及的普通文件，直接统计成功写进上层暂存的字节，不用截断后的文件大小推算。
 
 同一台 Windows runner 轮换测量基底、当前版本和直接挂载 DwarFS 三组。读侧覆盖热启动、批量打开小文件、深目录命中和不存在文件、目录枚举、顺序读取。首次写入 copy-up 用独立文件批次，仅比较两个 OverlayFS 版本，不测持久化刷新，不拿只读 DwarFS 作写入对照。
+
+4 KiB 专项在挂载卷上以单个在途请求访问随机偏移，分别使用有、无 `SYNCHRONIZE` 的句柄。读下层、写预置的上层文件，不把首次复制混进结果。记录客户端 P50/P95、事件创建与关闭、等待完成，以及写后原生和传统元数据调用；后端本身仍可缓存，数字不代表冷盘吞吐。
 
 `windows-mount-benchmark` 工件包含每轮耗时和单独的诊断计数。日志报告中位数及范围，诊断计时包含嵌套调用，不能相加。共享 runner 的数据用于同机相对比较，不做固定耗时门槛。

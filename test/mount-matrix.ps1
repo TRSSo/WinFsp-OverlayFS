@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)] [string] $OverlayPath,
     [Parameter(Mandatory)] [string] $CopyProbePath,
     [switch] $Posix,
-    [switch] $Benchmark,
+    [ValidateSet('none', 'core', 'full', 'copy-up')] [string] $BenchmarkScope = 'none',
     [switch] $StandardUser,
     [string] $WinFspVersion = $env:WINFSP_VER,
     [string] $WinFspArchive = $env:WINFSP_TESTS_NAME,
@@ -923,6 +923,7 @@ public static class MatrixWinFsp {
     if ((Get-FileHash -LiteralPath $image).Hash -ne $hash) { throw 'DwarFS image changed' }
     Assert-Pristine $seed
     if ($failures.Count) { throw "Mount matrix failures:`n$($failures -join [Environment]::NewLine)" }
+    $benchWatch = [Diagnostics.Stopwatch]::StartNew()
     $portable = @{
         OverlayPath = $overlayExe
         Dwarfs = $dwarfsExe[0].FullName
@@ -931,17 +932,20 @@ public static class MatrixWinFsp {
         FixtureGroup = $group
         WorkDir = (Join-Path $root 'portable-app')
     }
-    if ($Benchmark) {
+    if ($BenchmarkScope -in @('core', 'full')) {
         $portable.Sdk = $sdk
+        $portable.ExtendedTrace = ($BenchmarkScope -eq 'full')
         $portable.ResultPath = Join-Path $env:GITHUB_WORKSPACE 'windows-mount-bench.profile-portable-app.csv'
     }
     if ($CiSummary) { $portable.CheckReport = $CiSummary.Portable }
     & (Join-Path $PSScriptRoot 'overlay/portable-app.ps1') @portable
 
-    if ($Benchmark) {
-        & (Join-Path $PSScriptRoot 'benchmark/mount.ps1') -OverlayPath $overlayExe -BenchmarkSummary $CiSummary.Benchmark `
+    if ($BenchmarkScope -in @('core', 'full')) {
+        & (Join-Path $PSScriptRoot 'benchmark/mount.ps1') -Extended:($BenchmarkScope -eq 'full') -OverlayPath $overlayExe -BenchmarkSummary $CiSummary.Benchmark `
             -Dwarfs $dwarfsExe[0].FullName -MkDwarfs $mkdwarfsExe[0].FullName -Sdk $sdk -FixtureOwner $owner `
             -WorkDir (Join-Path $root 'benchmark') -ResultPath (Join-Path $env:GITHUB_WORKSPACE 'windows-mount-bench.csv')
+    }
+    if ($BenchmarkScope -eq 'full') {
         & (Join-Path $PSScriptRoot 'benchmark/copy-buffer.ps1') -OverlayPath $overlayExe `
             -Dwarfs $dwarfsExe[0].FullName -MkDwarfs $mkdwarfsExe[0].FullName -Sdk $sdk -FixtureOwner $owner `
             -WorkDir (Join-Path $root 'buffer-benchmark') `
@@ -949,6 +953,15 @@ public static class MatrixWinFsp {
         & (Join-Path $PSScriptRoot 'benchmark/upper-parent-query.ps1') -Probe $copyProbe `
             -WorkDir (Join-Path $root 'upper-parent-benchmark') `
             -ResultPath (Join-Path $env:GITHUB_WORKSPACE 'windows-mount-bench.profile-upper-parent-query.csv')
+    }
+    if ($BenchmarkScope -in @('full', 'copy-up')) {
+        & (Join-Path $PSScriptRoot 'benchmark/copy-up-open.ps1') -Sdk $sdk -Dwarfs $portable.Dwarfs `
+            -MkDwarfs $portable.MkDwarfs -FixtureOwner $owner -FixtureGroup $group `
+            -WorkDir (Join-Path $root 'copy-up-open') `
+            -ResultPath (Join-Path $env:GITHUB_WORKSPACE 'windows-mount-bench.profile-copy-up-open.csv')
+    }
+    if ($BenchmarkScope -ne 'none' -and $CiSummary) {
+        $CiSummary.Benchmark.PortableAndBenchmarkSeconds = $benchWatch.Elapsed.TotalSeconds
     }
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue

@@ -49,6 +49,10 @@ function Add-WindowsBenchmarkSummary($Lines, [string] $Directory, [hashtable] $I
         $Lines.Add('No benchmark CSV was produced. See the failed or interrupted stage above.')
         return
     }
+    $Lines.Add("- Scope: **$($Info.Scope)**. The filesystem regression matrix is unchanged.")
+    if ($Info.ContainsKey('PortableAndBenchmarkSeconds')) {
+        $Lines.Add(('- Portable checks and benchmark phase: {0:F1}s.' -f $Info.PortableAndBenchmarkSeconds))
+    }
     if ($Info.Baseline) {
         $configuration = if ($Info.BaselineBatch) { 'both OverlayFS builds use batched parent lookup' }
                          else { 'the historical baseline has no batching flag; the current build uses it' }
@@ -101,6 +105,8 @@ function Add-WindowsBenchmarkSummary($Lines, [string] $Directory, [hashtable] $I
     }
 
     $specs = [ordered]@{
+        'copy-up-open' = @{ Title = 'Opening existing files: captured copy-up traffic (means per operation across each group)'; Keys = @('pair', 'operation'); Metrics = [ordered]@{
+            'Operation ms' = 'milliseconds'; 'Copied MiB/op' = 'mean_copy_mib'; 'Backing writes/op' = 'mean_copy_writes' } }
         'portable-app' = @{ Title = 'Real Notepad++ startup'; Keys = @('phase', 'arm'); Metrics = [ordered]@{
             'Total ms' = 'total_ms'; 'Mount ms' = 'mount_ms'; 'Editor ms' = 'app_ms' } }
         'portable-save' = @{ Title = 'Real Notepad++ saves (warm mounts, exact content checked)'; Keys = @('size', 'arm'); Metrics = [ordered]@{

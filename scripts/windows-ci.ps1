@@ -6,12 +6,13 @@ $repo = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'windows-test-summary.ps1')
 . (Join-Path $PSScriptRoot 'windows-benchmark-summary.ps1')
 . (Join-Path $PSScriptRoot 'download.ps1')
+$scope = if ($env:BENCHMARK_SCOPE) { $env:BENCHMARK_SCOPE } else { 'none' }
 $report = @{
     Matrix = [Collections.Generic.List[object]]::new()
     WinFsp = [Collections.Generic.List[object]]::new()
     Inventory = $null
     Portable = [Collections.Generic.List[object]]::new()
-    Benchmark = @{ Enabled = ($env:RUN_MOUNT_BENCHMARK -eq 'true') }
+    Benchmark = @{ Enabled = ($scope -ne 'none'); Scope = $scope }
 }
 $stage = 'CI download checks'
 $failure = $null
@@ -49,7 +50,7 @@ try {
         CopyProbePath = $probe
         Posix = $true
         StandardUser = ($env:RUNNER_ENVIRONMENT -eq 'github-hosted')
-        Benchmark = $report.Benchmark.Enabled
+        BenchmarkScope = $scope
     }
     & (Join-Path $repo 'test/mount-matrix.ps1') @matrix
 } catch {

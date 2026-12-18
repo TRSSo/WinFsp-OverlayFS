@@ -7,7 +7,8 @@ param(
     [Parameter(Mandatory)] [uint16] $FixtureOwner,
     [Parameter(Mandatory)] [string] $WorkDir,
     [Parameter(Mandatory)] [string] $ResultPath,
-    [hashtable] $BenchmarkSummary
+    [hashtable] $BenchmarkSummary,
+    [switch] $Extended
 )
 
 $ErrorActionPreference = 'Stop'
@@ -513,21 +514,23 @@ try {
         -Image $image -WorkDir (Join-Path $WorkDir 'fresh-app') `
         -ResultPath ([IO.Path]::ChangeExtension($ResultPath, '.profile-app-mount-startup.csv'))
 
-    & (Join-Path $PSScriptRoot 'parent-root-change.ps1') -Dwarfs $Dwarfs -MkDwarfs $MkDwarfs `
-        -WorkDir (Join-Path $WorkDir 'parent-root-change')
+    if ($Extended) {
+        & (Join-Path $PSScriptRoot 'parent-root-change.ps1') -Dwarfs $Dwarfs -MkDwarfs $MkDwarfs `
+            -WorkDir (Join-Path $WorkDir 'parent-root-change')
 
-    & (Join-Path $PSScriptRoot 'parent-query.ps1') -Lower $mounts.direct -NtfsLower $fixture `
-        -OverlayPath $OverlayPath -BaselinePath $baseline -Sdk $Sdk `
-        -BaselineSupportsBatch:$baselineSupportsBatch `
-        -CurrentMount $mounts.current -CurrentUpper (Join-Path $WorkDir 'current-upper') `
-        -BaselineMount $mounts.baseline -BaselineUpper (Join-Path $WorkDir 'baseline-upper') `
-        -WorkDir (Join-Path $WorkDir 'parent-query') `
-        -ResultPath ([IO.Path]::ChangeExtension($ResultPath, '.profile-parent-depth.csv'))
+        & (Join-Path $PSScriptRoot 'parent-query.ps1') -Lower $mounts.direct -NtfsLower $fixture `
+            -OverlayPath $OverlayPath -BaselinePath $baseline -Sdk $Sdk `
+            -BaselineSupportsBatch:$baselineSupportsBatch `
+            -CurrentMount $mounts.current -CurrentUpper (Join-Path $WorkDir 'current-upper') `
+            -BaselineMount $mounts.baseline -BaselineUpper (Join-Path $WorkDir 'baseline-upper') `
+            -WorkDir (Join-Path $WorkDir 'parent-query') `
+            -ResultPath ([IO.Path]::ChangeExtension($ResultPath, '.profile-parent-depth.csv'))
 
-    & (Join-Path $PSScriptRoot 'directory-batch.ps1') -OverlayPath $OverlayPath `
-        -ProfilePath $profileBinaries.current -Lower $mounts.direct -Upper (Join-Path $WorkDir 'current-upper') `
-        -Mount $mounts.current -Sdk $Sdk -WorkDir (Join-Path $WorkDir 'directory-batch') `
-        -ResultPath ([IO.Path]::ChangeExtension($ResultPath, '.profile-directory-batch.csv'))
+        & (Join-Path $PSScriptRoot 'directory-batch.ps1') -OverlayPath $OverlayPath `
+            -ProfilePath $profileBinaries.current -Lower $mounts.direct -Upper (Join-Path $WorkDir 'current-upper') `
+            -Mount $mounts.current -Sdk $Sdk -WorkDir (Join-Path $WorkDir 'directory-batch') `
+            -ResultPath ([IO.Path]::ChangeExtension($ResultPath, '.profile-directory-batch.csv'))
+    }
 } finally {
     for ($i = $processes.Count - 1; $i -ge 0; $i--) {
         $process = $processes[$i]

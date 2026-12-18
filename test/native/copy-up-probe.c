@@ -759,7 +759,8 @@ int wmain(int argc, wchar_t **argv) {
         Result = TestDirectoryReadFailure(FALSE);
     } else if (!wcscmp(argv[3], L"overwrite-staged")) {
       InitializeCriticalSection(&g_CopyUpCs);
-      Result = QueryVolumeFeatures(g_UpperRoot, NULL, &g_UpperHasStreams, &g_UpperHasEas) ?
+      BOOLEAN UpperHasAcls;
+      Result = QueryVolumeFeatures(g_UpperRoot, &UpperHasAcls, &g_UpperHasStreams, &g_UpperHasEas) ?
           TestStagedOverwrite() : 3;
       DeleteCriticalSection(&g_CopyUpCs);
     } else if (!wcscmp(argv[3], L"overwrite-allocation")) {

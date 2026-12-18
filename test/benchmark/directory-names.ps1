@@ -30,14 +30,43 @@ $variant = Replace-VariantAnchor $variant '    if (!NameSetInit(&Set, 256)) {' @
     } else if (!NameSetInit(&Set, 256)) {
 '@
 
-$arms = @('stock', 'no-nameset')
+# The compact candidate is built from a scratch copy and never shipped.
+$names = [IO.File]::ReadAllText((Join-Path $sourceDir 'directory-names.inc')).Replace([string][char]13, '')
+$helpers = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'directory-names-compact.inc') -Raw
+$compact = Replace-VariantAnchor $names 'static PWSTR NameSetStore' ($helpers + [Environment]::NewLine + 'static PWSTR NameSetStore')
+$compact = Replace-VariantAnchor $compact '  SIZE_T Chars = wcslen(Name) + 1;' @'
+  SIZE_T Length = 0;
+  USHORT CharacterBits = 0;
+  for (; Name[Length]; ++Length)
+    CharacterBits |= (USHORT)Name[Length];
+  BOOLEAN Ascii = CharacterBits < 0x80;
+  SIZE_T Chars = Ascii ? 1 + (Length + 2) / 2 : Length + 1;
+'@
+$compact = Replace-VariantAnchor $compact '  memcpy(Stored, Name, Chars * sizeof(WCHAR));' @'
+  if (Ascii) {
+    *Stored = 0;
+    BYTE *Key = (BYTE *)(Stored + 1);
+    for (SIZE_T Index = 0; Index < Length; ++Index)
+      Key[Index] = (BYTE)FoldDirectoryChar(Name[Index]);
+    Key[Length] = 0;
+  } else {
+    memcpy(Stored, Name, Chars * sizeof(WCHAR));
+  }
+'@
+$compact = Replace-VariantAnchor $compact 'ULONG j = NameHash(e)' 'ULONG j = StoredNameHash(e)'
+$compact = Replace-VariantAnchor $compact 'if (SameDirectoryName(e, Name))' 'if (SameStoredName(e, Name))'
+
+$arms = @('stock', 'no-nameset', 'compact')
 $servers = @{}
 foreach ($arm in $arms) {
     $dir = [IO.Directory]::CreateDirectory((Join-Path $WorkDir "src-$arm")).FullName
     Copy-Item -LiteralPath (Join-Path $sourceDir 'ovlfs.c') -Destination $dir
-    $query = if ($arm -eq 'stock') { $implementation } else { $variant }
+    $query = if ($arm -eq 'no-nameset') { $variant } else { $implementation }
     [IO.File]::WriteAllText((Join-Path $dir 'directory-query.inc'), $query)
     $exe = Join-Path $WorkDir "directory-$arm.exe"
+    if ($arm -eq 'compact') {
+        [IO.File]::WriteAllText((Join-Path $dir 'directory-names.inc'), $compact)
+    }
     & cl.exe /nologo /utf-8 /O2 /W3 /I (Join-Path $Sdk 'inc') /I $sourceDir (Join-Path $dir 'ovlfs.c') "/Fo:$(Join-Path $dir 'ovlfs.obj')" /link "/LIBPATH:$(Join-Path $Sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$exe"
     if ($LASTEXITCODE -ne 0) { throw "Could not build directory server: $arm" }
     $servers[$arm] = $exe
@@ -59,62 +88,90 @@ foreach ($case in @(@{ Mode = 'ordinary'; Path = $ordinary }, @{ Mode = 'sensiti
     & $caseProbe $case.Mode $case.Path
     if ($LASTEXITCODE -ne 0) { throw "Directory case probe failed for $($case.Mode): $LASTEXITCODE" }
 }
-$tag = 'directory-case-stock'
-$caseMount = Join-Path $root $tag
-[IO.File]::WriteAllText((Join-Path $upper 'ready.txt'), 'ready')
-$ready = Join-Path $caseMount 'ready.txt'
-$server = Start-Filesystem $servers.stock @('-l', $lower, '-u', $upper, '-m', $tag)
-try {
-    Wait-Path $ready $server
-    foreach ($mode in @('ordinary', 'sensitive')) {
-        $files = @([IO.Directory]::GetFiles((Join-Path $caseMount $mode)) | ForEach-Object { [IO.Path]::GetFileName($_) })
-        $accent = ([string][char]0xE9) + 'tage.txt'
-        if ($files.Count -ne 2 -or @($files | Where-Object { $_ -ieq 'name.txt' }).Count -ne 1 -or
-            @($files | Where-Object { $_ -ieq $accent }).Count -ne 1) {
-            throw ('Unexpected stock OverlayFS deduplication for {0}: {1}' -f $mode, ($files -join ', '))
-        }
-        Write-Host "CASE-OVERLAY $mode names=$($files.Count)"
-    }
-} finally {
-    Stop-Filesystem $server
-    Wait-Path $ready $null -Unmounted
+$upperMerged = [IO.Directory]::CreateDirectory((Join-Path $upper 'merged')).FullName
+$lowerMerged = [IO.Directory]::CreateDirectory((Join-Path $lower 'merged')).FullName
+$upperAccent = ([string][char]0xC9) + 'tage.txt'
+$lowerAccent = ([string][char]0xE9) + 'tage.txt'
+$decomposed = 'e' + ([string][char]0x301) + 'tage.txt'
+foreach ($name in @('SHADOW.txt', $upperAccent)) {
+    [IO.File]::WriteAllText((Join-Path $upperMerged $name), 'upper')
+}
+foreach ($name in @('shadow.txt', $lowerAccent, $decomposed, 'hidden.txt')) {
+    [IO.File]::WriteAllText((Join-Path $lowerMerged $name), 'lower')
 }
 
-$entries = [IO.Directory]::CreateDirectory((Join-Path $upper 'entries')).FullName
-& $probe seed $entries
-if ($LASTEXITCODE -ne 0) { throw 'Could not seed 100,000 unique upper NTFS names' }
-# Warm the backing directory once. Every OverlayFS sample starts with a fresh mount and process.
-$null = & $probe single $entries
-if ($LASTEXITCODE -ne 0) { throw 'The direct NTFS fixture did not enumerate all names' }
+foreach ($caseArm in @('stock', 'compact')) {
+    $tag = "directory-case-$caseArm"
+    $caseMount = Join-Path $root $tag
+    [IO.File]::WriteAllText((Join-Path $upper 'ready.txt'), 'ready')
+    $ready = Join-Path $caseMount 'ready.txt'
+    $server = Start-Filesystem $servers[$caseArm] @('-l', $lower, '-u', $upper, '-m', $tag)
+    try {
+        Wait-Path $ready $server
+        foreach ($mode in @('ordinary', 'sensitive')) {
+            $files = @([IO.Directory]::GetFiles((Join-Path $caseMount $mode)) | ForEach-Object { [IO.Path]::GetFileName($_) })
+            $accent = ([string][char]0xE9) + 'tage.txt'
+            if ($files.Count -ne 2 -or @($files | Where-Object { $_ -ieq 'name.txt' }).Count -ne 1 -or
+                @($files | Where-Object { $_ -ieq $accent }).Count -ne 1) {
+                throw ('Unexpected deduplication in {0}/{1}: {2}' -f $caseArm, $mode, ($files -join ', '))
+            }
+            Write-Host "CASE-OVERLAY $caseArm $mode names=$($files.Count)"
+        }
+        $view = Join-Path $caseMount 'merged'
+        $hidden = Join-Path $view 'hidden.txt'
+        if ($caseArm -eq 'stock') { [IO.File]::Delete($hidden) }
+        $actual = @([IO.Directory]::GetFiles($view) | ForEach-Object { [IO.Path]::GetFileName($_) })
+        if ($actual.Count -ne 3 -or 'SHADOW.txt' -cnotin $actual -or $upperAccent -cnotin $actual -or
+            $decomposed -cnotin $actual -or [IO.File]::Exists($hidden) -or
+            [IO.File]::ReadAllText((Join-Path $lowerMerged 'hidden.txt')) -ne 'lower') {
+            throw "Merged names or persisted whiteout changed for $caseArm"
+        }
+        Write-Host "CASE-MERGE $caseArm preserved upper spelling, distinct decomposed name and whiteout"
+    } finally {
+        Stop-Filesystem $server
+        Wait-Path $ready $null -Unmounted
+    }
+}
 
 $rows = [Collections.Generic.List[object]]::new()
-foreach ($round in 1..6) {
-    for ($slot = 0; $slot -lt $arms.Count; ++$slot) {
-        $arm = $arms[($round - 1 + $slot) % $arms.Count]
-        $tag = "directory-names-$arm-$round"
-        $path = Join-Path $root $tag
-        $ready = Join-Path $path 'ready.txt'
-        $server = Start-Filesystem $servers[$arm] @('-l', $lower, '-u', $upper, '-m', $tag)
-        try {
-            Wait-Path $ready $server
-            $server.Refresh()
-            $before = $server.PeakWorkingSet64
-            $line = & $probe single (Join-Path $path 'entries')
-            if ($LASTEXITCODE -ne 0) { throw "Directory names probe failed for $tag" }
-            $sample = $line | ConvertFrom-Csv
-            if ([long]$sample.entries -ne 100000) { throw "Incorrect enumeration count for $tag" }
-            $server.Refresh()
-            $peak = ($server.PeakWorkingSet64 - $before) / 1MB
-            $rows.Add([pscustomobject]@{
-                arm = $arm; round = $round; order = 1 + $slot; entries = [long]$sample.entries
-                first_ms = $sample.first_ms; full_ms = $sample.full_ms; peak_ws_growth_mib = $peak
-            })
-            Write-Host "DIR-NAMESET $arm round=$round entries=$($sample.entries) first_ms=$($sample.first_ms) full_ms=$($sample.full_ms) peak_ws_growth_mib=$peak"
-        } finally {
-            Stop-Filesystem $server
-            Wait-Path $ready $null -Unmounted
+foreach ($workload in @('ascii', 'mixed')) {
+    # Use the same name and backing directory for all arms of this workload.
+    $entries = [IO.Directory]::CreateDirectory((Join-Path $upper 'entries')).FullName
+    $seed = if ($workload -eq 'mixed') { 'seed-mixed' } else { 'seed' }
+    $scan = if ($workload -eq 'mixed') { 'single-mixed' } else { 'single' }
+    & $probe $seed $entries
+    if ($LASTEXITCODE -ne 0) { throw "Could not seed 100,000 $workload NTFS names" }
+    $null = & $probe $scan $entries
+    if ($LASTEXITCODE -ne 0) { throw "The direct NTFS fixture did not enumerate all $workload names" }
+    foreach ($round in 1..6) {
+        for ($slot = 0; $slot -lt $arms.Count; ++$slot) {
+            $arm = $arms[($round - 1 + $slot) % $arms.Count]
+            $tag = "directory-names-$workload-$arm-$round"
+            $path = Join-Path $root $tag
+            $ready = Join-Path $path 'ready.txt'
+            $server = Start-Filesystem $servers[$arm] @('-l', $lower, '-u', $upper, '-m', $tag)
+            try {
+                Wait-Path $ready $server
+                $server.Refresh()
+                $before = $server.PeakWorkingSet64
+                $line = & $probe $scan (Join-Path $path 'entries')
+                if ($LASTEXITCODE -ne 0) { throw "Directory names probe failed for $tag" }
+                $sample = $line | ConvertFrom-Csv
+                if ([long]$sample.entries -ne 100000) { throw "Incorrect enumeration count for $tag" }
+                $server.Refresh()
+                $peak = ($server.PeakWorkingSet64 - $before) / 1MB
+                $rows.Add([pscustomobject]@{
+                    workload = $workload; arm = $arm; round = $round; order = 1 + $slot; entries = [long]$sample.entries
+                    first_ms = $sample.first_ms; full_ms = $sample.full_ms; peak_ws_growth_mib = $peak
+                })
+                Write-Host "DIR-NAMESET $workload $arm round=$round entries=$($sample.entries) first_ms=$($sample.first_ms) full_ms=$($sample.full_ms) peak_ws_growth_mib=$peak"
+            } finally {
+                Stop-Filesystem $server
+                Wait-Path $ready $null -Unmounted
+            }
         }
     }
+    [IO.Directory]::Delete($entries, $true)
 }
-if ($rows.Count -ne 12) { throw 'Incomplete directory names comparisons' }
+if ($rows.Count -ne 36) { throw 'Incomplete directory names comparisons' }
 $rows | Export-Csv -LiteralPath $ResultPath -NoTypeInformation

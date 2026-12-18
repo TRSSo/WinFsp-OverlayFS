@@ -1,6 +1,6 @@
 # OverlayFS for WinFsp (ovlfs)
 
-[简体中文](README.md) | English
+[简体中文](README.md) | English | [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/TRSSo/WinFsp-OverlayFS)
 
 A Windows overlay filesystem built on [WinFsp](https://winfsp.dev). Like Linux OverlayFS, it combines a writable upper layer with a read-only lower layer.
 

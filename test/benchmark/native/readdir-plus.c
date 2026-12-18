@@ -68,7 +68,7 @@ static int GetAttr(const char *Path, struct fuse_stat *St, struct fuse_file_info
 
 static int Open(const char *Path, struct fuse_file_info *Fi) {
   (void)Fi;
-  return strcmp(Path, "/metrics.txt") ? -ENOENT : 0;
+  return strcmp(Path, "/metrics.txt") && strcmp(Path, "/ready.txt") ? -ENOENT : 0;
 }
 
 static int Read(const char *Path, char *Out, size_t Size, fuse_off_t Offset, struct fuse_file_info *Fi) {

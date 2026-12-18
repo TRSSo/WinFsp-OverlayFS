@@ -7,6 +7,12 @@ $probe = Join-Path $WorkDir 'large-directory.exe'
 & cl.exe /nologo /utf-8 /O2 /W3 (Join-Path $PSScriptRoot 'native/large-directory.c') "/Fo:$(Join-Path $WorkDir 'large-directory.obj')" "/Fe:$probe"
 if ($LASTEXITCODE -ne 0) { throw 'Could not build large-directory probe' }
 
+if ($CompareHash) {
+    $plusReport = Join-Path (Split-Path -Parent $ResultPath) 'windows-mount-bench.profile-fuse-readdir-plus.csv'
+    & (Join-Path $PSScriptRoot 'dwarfs-readdir-plus.ps1') -Dwarfs $Dwarfs -MkDwarfs $MkDwarfs -Sdk $Sdk -Probe $probe `
+        -FixtureOwner $FixtureOwner -FixtureGroup $FixtureGroup -WorkDir (Join-Path $WorkDir 'readdir-plus') -ResultPath $plusReport
+}
+
 # Build both arms with identical options. The cached arm uses the shipped
 # source; the uncached arm reconstructs the old representation in scratch.
 $hashServers = @{}
@@ -138,9 +144,7 @@ $expected = if ($CompareHash) { 42 } else { 18 }
 if ($rows.Count -ne $expected) { throw 'Incomplete large-directory benchmark' }
 if ($CompareHash) {
     $rows | Export-Csv -LiteralPath $ResultPath -NoTypeInformation
-    $plusReport = Join-Path (Split-Path -Parent $ResultPath) 'windows-mount-bench.profile-fuse-readdir-plus.csv'
-    & (Join-Path $PSScriptRoot 'dwarfs-readdir-plus.ps1') -Dwarfs $Dwarfs -MkDwarfs $MkDwarfs -Sdk $Sdk -Probe $probe `
-        -FixtureOwner $FixtureOwner -FixtureGroup $FixtureGroup -WorkDir (Join-Path $WorkDir 'readdir-plus') -ResultPath $plusReport
+
 } else {
     $rows | Select-Object arm, round, entries, first_ms, full_ms, peak_ws_growth_mib |
         Export-Csv -LiteralPath $ResultPath -NoTypeInformation

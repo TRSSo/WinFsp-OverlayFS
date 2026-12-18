@@ -66,10 +66,10 @@ foreach ($round in 1..6) {
     foreach ($arm in $arms) {
         $tag = "readdir-$arm-$round"
         $mount = Join-Path $root $tag
-        $ready = Join-Path $mount 'ready.txt'
+        $ready = Join-Path $mount 'entries'
         $server = Start-Filesystem $fuseExe @($arm, $tag)
         try {
-            Wait-Path $ready $server
+            Wait-Path $ready $server -Directory
             $values = & $Probe fuse-fixture (Join-Path $mount 'entries')
             if ($LASTEXITCODE -ne 0) { throw "FUSE3 directory names or file sizes changed in $tag" }
             $sample = $values | ConvertFrom-Csv
@@ -87,7 +87,7 @@ foreach ($round in 1..6) {
             Write-Host "FUSE-READDIR-PLUS $arm round=$round entries=$($sample.entries) readdir=$($counters[0]) plus_requests=$($counters[1]) getattr=$($counters[2]) first_ms=$($sample.first_ms) full_ms=$($sample.full_ms)"
         } finally {
             Stop-Filesystem $server
-            Wait-Path $ready $null -Unmounted
+            Wait-Path $ready $null -Unmounted -Directory
         }
     }
 }

@@ -105,6 +105,9 @@ function Add-WindowsBenchmarkSummary($Lines, [string] $Directory, [hashtable] $I
     }
 
     $specs = [ordered]@{
+        'directory-detail' = @{ Title = 'Instrumented first snapshot: deduplication, file-info conversion and record packing'; Keys = @('workload'); Metrics = [ordered]@{
+            'First callback ms' = 'snapshot_ms'; 'Name set ms' = 'dedup_ms'; 'File-info conversion ms' = 'convert_ms';
+            'Record packing ms' = 'pack_ms'; 'Unattributed first callback ms' = 'unattributed_ms' } }
         'directory-phases' = @{ Title = 'Instrumented upper NTFS directory phases (cumulative callback ms, not wall-clock)'; Keys = @('workload'); Metrics = [ordered]@{
             'First callback ms' = 'snapshot_ms'; 'Backing queries ms' = 'backing_ms'; 'Buffer fills ms' = 'fill_ms';
             'Finalize/index/sort ms' = 'finalize_ms'; 'Other first callback ms' = 'other_snapshot_ms';

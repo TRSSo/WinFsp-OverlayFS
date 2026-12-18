@@ -1,3 +1,95 @@
+static OVL_NT_CREATE RealOverwriteCreate;
+static BOOL SawRejectedStagedOverwrite;
+
+static NTSTATUS NTAPI FailStagedOverwrite(PHANDLE Handle, ACCESS_MASK Access,
+    POBJECT_ATTRIBUTES Object, PIO_STATUS_BLOCK Io, PLARGE_INTEGER Allocation,
+    ULONG Attr, ULONG Share, ULONG Disposition, ULONG Options, PVOID Ea, ULONG Length) {
+  if (Object->RootDirectory && !Object->ObjectName->Length && Disposition == FILE_OVERWRITE) {
+    SawRejectedStagedOverwrite = TRUE;
+    return STATUS_DISK_FULL;
+  }
+  return RealOverwriteCreate(Handle, Access, Object, Io, Allocation, Attr, Share,
+                             Disposition, Options, Ea, Length);
+}
+
+static int TestStagedOverwrite(void) {
+  const WCHAR Name[] = L"\\overwrite-lower.txt";
+  const ULONG Options = (FILE_OVERWRITE << 24) | FILE_NON_DIRECTORY_FILE |
+                        FILE_SYNCHRONOUS_IO_NONALERT;
+  PWSTR Upper = StrCat2(g_UpperRoot, Name), Lower = StrCat2(g_LowerRoot, Name);
+  PWSTR Pattern = StrCat3(g_UpperRoot, L"\\" COPY_STAGE_DIR, L"\\*.tmp");
+  OVL_DESC *Desc = NULL;
+  FSP_FSCTL_OPEN_FILE_INFO OpenInfo = {0};
+  FSP_FSCTL_FILE_INFO Info = {0};
+  int Result = 1;
+  NTSTATUS R = STATUS_NO_MEMORY;
+  if (!Upper || !Lower || !Pattern)
+    goto done;
+  WIN32_FILE_ATTRIBUTE_DATA Original;
+  Result = 2;
+  if (!GetFileAttributesExW(Lower, GetFileExInfoStandard, &Original) || !Original.nFileSizeLow ||
+      GetFileAttributesW(Upper) != INVALID_FILE_ATTRIBUTES)
+    goto done;
+
+  Result = 3;
+  R = OvlOpen(NULL, Name, Options, FILE_GENERIC_WRITE, (PVOID *)&Desc, &OpenInfo.FileInfo);
+  if (!NT_SUCCESS(R) || !Desc || !Desc->PendingOverwrite ||
+      OpenInfo.FileInfo.FileSize != Original.nFileSizeLow ||
+      GetFileAttributesW(Upper) != INVALID_FILE_ATTRIBUTES)
+    goto done;
+  /* Cancellation between the two WinFsp callbacks never publishes. */
+  OvlClose(NULL, Desc);
+  Desc = NULL;
+  R = OvlOpen(NULL, Name, Options, FILE_GENERIC_WRITE, (PVOID *)&Desc, &OpenInfo.FileInfo);
+  if (!NT_SUCCESS(R) || !Desc || !Desc->PendingOverwrite)
+    goto done;
+
+  Result = 4;
+  RealOverwriteCreate = g_NtCreate;
+  SawRejectedStagedOverwrite = FALSE;
+  g_NtCreate = FailStagedOverwrite;
+  R = OvlOverwrite(NULL, Desc, FILE_ATTRIBUTE_NORMAL, FALSE, 4096, &Info);
+  g_NtCreate = RealOverwriteCreate;
+  OvlClose(NULL, Desc);
+  Desc = NULL;
+  WIN32_FIND_DATAW Data;
+  HANDLE Find = FindFirstFileW(Pattern, &Data);
+  if (Find != INVALID_HANDLE_VALUE)
+    FindClose(Find);
+  if (!SawRejectedStagedOverwrite || R != STATUS_DISK_FULL ||
+      GetFileAttributesW(Upper) != INVALID_FILE_ATTRIBUTES || Find != INVALID_HANDLE_VALUE)
+    goto done;
+
+  Result = 5;
+  R = OvlOpen(NULL, Name, Options, FILE_GENERIC_WRITE, (PVOID *)&Desc, &OpenInfo.FileInfo);
+  if (!NT_SUCCESS(R) || !Desc || !Desc->PendingOverwrite)
+    goto done;
+  Result = 6;
+  R = OvlOverwrite(NULL, Desc, FILE_ATTRIBUTE_NORMAL, FALSE, 4096, &Info);
+  if (!NT_SUCCESS(R) || !Desc->UpperExists || Info.FileSize || Info.AllocationSize < 4096)
+    goto done;
+  OvlClose(NULL, Desc);
+  Desc = NULL;
+  WIN32_FILE_ATTRIBUTE_DATA After, Output;
+  Result = 7;
+  if (!GetFileAttributesExW(Lower, GetFileExInfoStandard, &After) ||
+      After.nFileSizeLow != Original.nFileSizeLow ||
+      CompareFileTime(&Original.ftLastWriteTime, &After.ftLastWriteTime) ||
+      !GetFileAttributesExW(Upper, GetFileExInfoStandard, &Output) ||
+      Output.nFileSizeLow || Output.nFileSizeHigh || !DeleteFileW(Upper))
+    goto done;
+  Result = 0;
+done:
+  if (Desc)
+    OvlClose(NULL, Desc);
+  if (Result)
+    fprintf(stderr, "Staged overwrite probe %d: status=0x%08lX\n", Result, (ULONG)R);
+  free(Pattern);
+  free(Lower);
+  free(Upper);
+  return Result;
+}
+
 /* File overwrite, write, timestamps and create rollback probes. */
 static int TestOverwriteAllocation(BOOL RealLimit) {
   PWSTR Path = StrCat2(g_UpperRoot, L"\\overwrite-allocation-probe");

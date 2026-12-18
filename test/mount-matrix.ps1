@@ -243,6 +243,9 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 & $copyProbe $Lower $Upper 'allocation'
                 if ($LASTEXITCODE -ne 0) { throw "Allocation cleanup failed its checks: $LASTEXITCODE" }
                 Write-Host "PASS last-handle allocation cleanup / $Label"
+                & $copyProbe $Lower $Upper 'overwrite-staged'
+                if ($LASTEXITCODE -ne 0) { throw "Staged overwrite cancellation, rollback or retry failed: $LASTEXITCODE" }
+                Write-Host "PASS lower overwrite defers publication and cleans failed staging / $Label"
                 & $copyProbe $Lower $Upper 'overwrite-allocation'
                 if ($LASTEXITCODE -ne 0) { throw "Overwrite allocation failed its checks: $LASTEXITCODE" }
                 if ($Label -eq 'dwarfs-memfs-live') {
@@ -509,6 +512,7 @@ try {
     $fs = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($seed)).DriveFormat
     if ($fs -ne 'NTFS') { throw "Expected NTFS runner backing volume, got $fs" }
     [IO.File]::WriteAllText((Join-Path $seed 'config.txt'), 'seed')
+    [IO.File]::WriteAllText((Join-Path $seed 'overwrite-lower.txt'), 'original lower content')
     [IO.File]::WriteAllText((Join-Path $seed 'ads-live.txt'), 'ADS host main data')
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'ordinary-cross-left'))
     $null = [IO.Directory]::CreateDirectory((Join-Path $seed 'ordinary-cross-right'))

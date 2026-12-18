@@ -429,7 +429,9 @@ static BOOL WINAPI ProfileReadFile(HANDLE H, LPVOID Buffer, DWORD Size, LPDWORD 
 
 static BOOL WINAPI ProfileWriteFile(HANDLE H, LPCVOID Buffer, DWORD Size, LPDWORD Bytes,
                                     LPOVERLAPPED Overlapped) {
-  LONGLONG Start = InOpen ? Begin() : 0;
+  /* Backing copies use synchronous writes without OVERLAPPED; caller I/O
+     always supplies one. Count copies in Overwrite as well as Open. */
+  LONGLONG Start = !Overlapped ? Begin() : 0;
   BOOL Result = WriteFile(H, Buffer, Size, Bytes, Overlapped);
   TIMED_END_DETAIL(CopyWrite, do {
     if (Result && Bytes && !Overlapped)

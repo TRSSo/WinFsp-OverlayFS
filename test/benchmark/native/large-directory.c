@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <winternl.h>
 #include <stdio.h>
 #include <wchar.h>
 
@@ -139,9 +140,71 @@ static int QueryPatterns(PCWSTR Directory) {
   return 0;
 }
 
+/* Untimed controls: compare the exact NT query used by OverlayFS with the
+   Win32 caller path, against both spellings, on each backing and overlay. */
+typedef NTSTATUS (NTAPI *QUERY_EXACT_FN)(HANDLE, HANDLE, PIO_APC_ROUTINE, PVOID,
+    PIO_STATUS_BLOCK, PVOID, ULONG, FILE_INFORMATION_CLASS, BOOLEAN,
+    PUNICODE_STRING, BOOLEAN);
+
+static int ProbeExactSpelling(PCWSTR Directory) {
+  static WCHAR Names[][64] = {
+    L"entry-099999-abcdefghijklmnopqrstuvwxyz.dat",
+    L"ENTRY-099999-ABCDEFGHIJKLMNOPQRSTUVWXYZ.DAT",
+  };
+  QUERY_EXACT_FN Query = (QUERY_EXACT_FN)GetProcAddress(
+      GetModuleHandleW(L"ntdll.dll"), "NtQueryDirectoryFile");
+  if (!Query)
+    return 9;
+  for (unsigned I = 0; I < ARRAYSIZE(Names); ++I) {
+    for (unsigned K = 0; K < 2; ++K) {
+      HANDLE H = CreateFileW(Directory, FILE_LIST_DIRECTORY | SYNCHRONIZE,
+          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+          OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+      if (H == INVALID_HANDLE_VALUE) {
+        printf("native-open win32=%lu\n", GetLastError());
+        return 9;
+      }
+      DWORD Header = K ? FIELD_OFFSET(FILE_FULL_DIR_INFO, FileName)
+                       : FIELD_OFFSET(FILE_ID_BOTH_DIR_INFO, FileName);
+      UINT64 Buffer[128] = {0};
+      USHORT Bytes = (USHORT)(wcslen(Names[I]) * sizeof(WCHAR));
+      UNICODE_STRING Exact = {Bytes, (USHORT)(Bytes + sizeof(WCHAR)), Names[I]};
+      IO_STATUS_BLOCK Io = {0};
+      unsigned Class = K ? 2 : 37;
+      NTSTATUS Status = Query(H, NULL, NULL, NULL, &Io, Buffer, sizeof Buffer,
+          (FILE_INFORMATION_CLASS)Class, TRUE, &Exact, TRUE);
+      CloseHandle(H);
+      if (Status >= 0 && Io.Information >= Header) {
+        DWORD Length = ((FILE_FULL_DIR_INFO *)Buffer)->FileNameLength;
+        if (!Length || Length % sizeof(WCHAR) || Length > Io.Information - Header ||
+            Length > sizeof Buffer - Header)
+          return 9;
+        printf("native class=%u pattern=%ls name=%.*ls\n", Class, Names[I],
+            (int)(Length / sizeof(WCHAR)), (WCHAR *)((BYTE *)Buffer + Header));
+      } else {
+        printf("native class=%u pattern=%ls status=0x%08lX\n", Class, Names[I], (ULONG)Status);
+      }
+    }
+    WCHAR Path[1024];
+    if (swprintf_s(Path, ARRAYSIZE(Path), L"%ls\\%ls", Directory, Names[I]) < 0)
+      return 9;
+    WIN32_FIND_DATAW Entry;
+    HANDLE H = FindFirstFileExW(Path, FindExInfoBasic, &Entry, FindExSearchNameMatch, NULL, 0);
+    if (H == INVALID_HANDLE_VALUE)
+      printf("win32 pattern=%ls error=%lu\n", Names[I], GetLastError());
+    else {
+      printf("win32 pattern=%ls name=%ls\n", Names[I], Entry.cFileName);
+      FindClose(H);
+    }
+  }
+  return 0;
+}
+
 int wmain(int argc, WCHAR **argv) {
   if (argc != 3)
     return 1;
+  if (!wcscmp(argv[1], L"exact-spelling"))
+    return ProbeExactSpelling(argv[2]);
   if (!wcscmp(argv[1], L"patterns"))
     return QueryPatterns(argv[2]);
   if (!wcscmp(argv[1], L"seed"))

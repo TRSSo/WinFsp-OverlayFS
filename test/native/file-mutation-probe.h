@@ -140,6 +140,61 @@ done:
   return Result;
 }
 
+typedef struct {
+  HANDLE Start, File;
+  LONGLONG Offset;
+} LAZY_WRITER;
+
+static DWORD WINAPI RunLazyWriter(PVOID Argument) {
+  static const char Bytes[] = "OverlayFS retained write";
+  const LAZY_WRITER *Writer = Argument;
+  LARGE_INTEGER Offset;
+  Offset.QuadPart = Writer->Offset;
+  DWORD Transferred;
+  if (WaitForSingleObject(Writer->Start, 10000) != WAIT_OBJECT_0 ||
+      !SetFilePointerEx(Writer->File, Offset, NULL, FILE_BEGIN) ||
+      !WriteFile(Writer->File, Bytes, sizeof Bytes - 1, &Transferred, NULL) ||
+      Transferred != sizeof Bytes - 1 || !FlushFileBuffers(Writer->File))
+    return 1;
+  return 0;
+}
+
+static int TestMountedLazyWriters(PCWSTR Path) {
+  HANDLE Start = CreateEventW(NULL, TRUE, FALSE, NULL);
+  LAZY_WRITER Writers[2] = {{Start, INVALID_HANDLE_VALUE, 4 * 1024 * 1024},
+                           {Start, INVALID_HANDLE_VALUE, 8 * 1024 * 1024}};
+  HANDLE Threads[2] = {0};
+  int Result = Start ? 0 : 1;
+  for (int I = 0; !Result && I < 2; ++I) {
+    Writers[I].File = CreateFileW(Path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                  NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (Writers[I].File == INVALID_HANDLE_VALUE)
+      Result = 2;
+  }
+  for (int I = 0; !Result && I < 2; ++I) {
+    Threads[I] = CreateThread(NULL, 0, RunLazyWriter, &Writers[I], 0, NULL);
+    if (!Threads[I])
+      Result = 3;
+  }
+  if (Start)
+    SetEvent(Start);
+  for (int I = 0; I < 2; ++I) {
+    if (Threads[I]) {
+      DWORD Code = 1;
+      if (WaitForSingleObject(Threads[I], 15000) != WAIT_OBJECT_0)
+        ExitProcess(4); /* Keep stack and file handles alive until the process stops. */
+      if (!GetExitCodeThread(Threads[I], &Code) || Code)
+        Result = 5;
+      CloseHandle(Threads[I]);
+    }
+    if (Writers[I].File != INVALID_HANDLE_VALUE)
+      CloseHandle(Writers[I].File);
+  }
+  if (Start)
+    CloseHandle(Start);
+  return Result;
+}
+
 /* File overwrite, write, timestamps and create rollback probes. */
 static int TestOverwriteAllocation(BOOL RealLimit) {
   PWSTR Path = StrCat2(g_UpperRoot, L"\\overwrite-allocation-probe");

@@ -30,6 +30,7 @@ $layouts = [ordered]@{
     'flow-lazy-write-close' = @{ Mode = 'Open'; Access = 'Write'; Length = 16MB; Resize = $false; Offset = $null; Lazy = $true; NoIo = $true }
     'flow-lazy-partial-write' = @{ Mode = 'Open'; Access = 'Write'; Length = 16MB; Resize = $false; Offset = 4MB; Lazy = $true }
     'flow-lazy-two-writers' = @{ Mode = 'Open'; Access = 'Write'; Length = 16MB; Resize = $false; Offset = 4MB; OtherOffset = 8MB; Lazy = $true }
+    'flow-lazy-racing-writers' = @{ Length = 16MB; Offset = 4MB; OtherOffset = 8MB; Lazy = $true }
     'flow-lazy-shrink-write' = @{ Mode = 'Open'; Access = 'Write'; Length = 8MB; Resize = $true; Offset = 8MB - 64; Lazy = $true }
     'flow-lazy-delete-share' = @{ Mode = 'Open'; Access = 'Write'; Share = 'ReadWrite, Delete'; Length = 16MB; Resize = $false; Offset = $null; Lazy = $true; Eager = $true; NoIo = $true }
     'flow-lazy-readable' = @{ Mode = 'Open'; Access = 'ReadWrite'; Length = 16MB; Resize = $false; Offset = $null; Lazy = $true; Eager = $true }
@@ -100,7 +101,11 @@ function Measure-CopyOpen([string] $Pair, [string] $Lower, [string] $Upper) {
                     'read-write-close' { [IO.File]::Open($mounted, 'Open', 'ReadWrite', 'ReadWrite').Dispose() }
                     'timestamp' { [IO.File]::SetLastWriteTimeUtc($mounted, $targetTime) }
                     'truncate-existing' { [IO.File]::Open($mounted, 'Truncate', 'Write', 'ReadWrite').Dispose() }
-                    { $layouts.Contains($_) } {
+                    'flow-lazy-racing-writers' {
+                        & $Probe '--mounted-lazy-writers' $mounted
+                        if ($LASTEXITCODE -ne 0) { throw "$tag overlapping writers failed: $LASTEXITCODE" }
+                    }
+                    { $_ -ne 'flow-lazy-racing-writers' -and $layouts.Contains($_) } {
                         $layout = $layouts[$operation]
                         $share = if ($layout.Share) { $layout.Share } else { 'ReadWrite' }
                         $file = [IO.File]::Open($mounted, $layout.Mode, $layout.Access, $share)
@@ -154,6 +159,9 @@ function Measure-CopyOpen([string] $Pair, [string] $Lower, [string] $Upper) {
         if ($operation -in @('read-only', 'native-overwrite', 'flow-lazy-truncate-write', 'flow-lazy-write-close') -and
             ($bytes -or $writes)) {
             throw "$tag copied old data: $bytes bytes in $writes writes"
+        }
+        if ($operation -eq 'flow-lazy-racing-writers' -and $bytes -notin @(16MB, 32MB)) {
+            throw "$tag unexpected copy traffic from overlapping writers: $bytes"
         }
         if ($operation -in @('flow-lazy-partial-write', 'flow-lazy-two-writers', 'flow-lazy-shrink-write',
                             'flow-lazy-delete-share', 'flow-lazy-readable') -and $bytes -ne 16MB) {
@@ -240,18 +248,43 @@ function Test-LazyLowCapacity([string] $Lower, [string] $Upper) {
             $handle.Write($patch, 0, $patch.Length)
             $handle.Flush($true)
         } finally { $handle.Dispose() }
-        if ((Get-FileHash -LiteralPath (Join-Path $Lower 'lazy-failure.bin')).Hash -ne $digest -or
-            (Get-FileHash -LiteralPath $backing).Hash -ne [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($patch))) {
-            throw 'Low-capacity truncate retry changed lower data or lost the new upper content'
-        }
-        Write-Host "PASS lazy full-copy disk-full rollback and truncate retry / DwarFS-MemFS / Win32 $code"
     } finally { Stop-Filesystem $server }
     Wait-Path $mounted $null -Unmounted
+    if ((Get-FileHash -LiteralPath (Join-Path $Lower 'lazy-failure.bin')).Hash -ne $digest -or
+        (Get-FileHash -LiteralPath $backing).Hash -ne [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($patch))) {
+        throw 'Low-capacity truncate retry changed lower data or lost the new upper content'
+    }
+    Write-Host "PASS lazy full-copy disk-full rollback and truncate retry / DwarFS-MemFS / Win32 $code"
 }
 
 $disk = [IO.Directory]::CreateDirectory((Join-Path $WorkDir 'disk-upper')).FullName
 $diskDwarfs = [IO.Directory]::CreateDirectory((Join-Path $WorkDir 'dwarfs-upper')).FullName
 Measure-CopyOpen 'ntfs-ntfs' $seed $disk
+
+# Size-zero materialization must retain named streams and EAs.
+$metadataName = 'lazy-metadata.bin'
+$metadataLower = Join-Path $seed $metadataName
+$metadataUpper = [IO.Directory]::CreateDirectory((Join-Path $disk 'lazy-metadata')).FullName
+[IO.File]::Copy($template, $metadataLower)
+Set-Content -LiteralPath $metadataLower -Stream 'keep' -Value 'retained ADS' -NoNewline
+& $Probe '--native-ea' 'set' $metadataLower
+if ($LASTEXITCODE -ne 0) { throw 'Could not seed lazy overwrite EAs' }
+$metadataTag = 'copy-open-lazy-metadata'
+$metadataPath = Join-Path (Join-Path $root $metadataTag) $metadataName
+$metadataProcess = Start-Filesystem $OverlayPath @('-l', $seed, '-u', $metadataUpper, '-m', $metadataTag, '--lazy-write-copy-up')
+try {
+    Wait-Path $metadataPath $metadataProcess
+    [IO.File]::Open($metadataPath, 'Truncate', 'Write', 'ReadWrite').Dispose()
+} finally { Stop-Filesystem $metadataProcess }
+Wait-Path $metadataPath $null -Unmounted
+$metadataBacking = Join-Path $metadataUpper $metadataName
+& $Probe '--match-eas' $metadataLower $metadataBacking
+if ($LASTEXITCODE -ne 0 -or [IO.FileInfo]::new($metadataBacking).Length -ne 0 -or
+    (Get-Content -LiteralPath $metadataBacking -Stream 'keep' -Raw) -cne 'retained ADS' -or
+    (Get-FileHash -LiteralPath $metadataLower).Hash -ne $digest) {
+    throw 'Lazy zero-size materialization changed ADS, EAs or original data'
+}
+Write-Host 'PASS lazy size-zero materialization preserves ADS and EAs / NTFS-NTFS'
 $lower = Join-Path $root 'copy-open-lower'
 $lowerReady = Join-Path $lower 'ready.txt'
 $process = Start-Filesystem $Dwarfs @($image, 'copy-open-lower', '-o', 'case_insensitive')

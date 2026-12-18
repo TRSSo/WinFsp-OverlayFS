@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)] [string] $OverlayPath,
     [Parameter(Mandatory)] [string] $CopyProbePath,
     [switch] $Posix,
-    [ValidateSet('none', 'core', 'full', 'copy-up', 'small-io', 'large-directory', 'directory-names', 'directory-entry-init', 'dwarfs-directory-hash')] [string] $BenchmarkScope = 'none',
+    [ValidateSet('none', 'core', 'full', 'copy-up', 'small-io', 'large-directory', 'directory-names', 'directory-entry-init', 'dwarfs-directory-hash', 'compiler-toolchains')] [string] $BenchmarkScope = 'none',
     [switch] $StandardUser,
     [string] $WinFspVersion = $env:WINFSP_VER,
     [string] $WinFspArchive = $env:WINFSP_TESTS_NAME,
@@ -994,6 +994,12 @@ public static class MatrixWinFsp {
         & (Join-Path $PSScriptRoot 'benchmark/directory-names.ps1') -Sdk $sdk -EntryInit:$entryInit `
             -WorkDir (Join-Path $root 'directory-names') `
             -ResultPath (Join-Path $env:GITHUB_WORKSPACE "windows-mount-bench.profile-$BenchmarkScope.csv")
+    }
+    if ($BenchmarkScope -eq 'compiler-toolchains') {
+        & (Join-Path $PSScriptRoot 'benchmark/compiler-toolchains.ps1') -Sdk $sdk -OverlayPath $overlayExe -Dwarfs $portable.Dwarfs `
+            -MkDwarfs $portable.MkDwarfs -FixtureOwner $owner -FixtureGroup $group `
+            -WorkDir (Join-Path $root 'compiler-toolchains') `
+            -ResultPath (Join-Path $env:GITHUB_WORKSPACE 'windows-mount-bench.profile-compiler-toolchains.csv')
     }
     if ($BenchmarkScope -ne 'none' -and $CiSummary) {
         $CiSummary.Benchmark.PortableAndBenchmarkSeconds = $benchWatch.Elapsed.TotalSeconds

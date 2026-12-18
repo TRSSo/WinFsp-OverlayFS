@@ -8,6 +8,7 @@ param(
     [Parameter(Mandatory)] [string] $WorkDir,
     [string] $Sdk,
     [switch] $ExtendedTrace,
+    [string] $LazyTracePath,
     [string] $ResultPath,
     [System.Collections.Generic.List[object]] $CheckReport
 )
@@ -393,6 +394,7 @@ function New-PortableMount([string] $Arm, [string] $Tag, [string] $UpperPath = '
             $options = @('-l', $lower, '-u', $upper, '-m', $name)
             if ($Arm -eq 'batch') { $options += '--batch-lower-parents' }
             if ($Arm -eq 'batch-upper') { $options += '--batch-upper-parents' }
+            if ($Arm -eq 'lazy-write') { $options += '--lazy-write-copy-up' }
             $exe = $OverlayPath
             if ($ProfileExe) {
                 $exe = $ProfileExe
@@ -434,6 +436,14 @@ if ($ResultPath) {
             }
         } catch { $failures.Add($_.Exception.GetBaseException().Message) }
     }
+}
+if ($LazyTracePath) {
+    try {
+        Invoke-PortableCheck 'All' 'Optional lazy first Save comparison' {
+            & (Join-Path $PSScriptRoot '../benchmark/portable-save-trace.ps1') -Sdk $Sdk -LazyOnly `
+                -ResultPath $LazyTracePath
+        }
+    } catch { $failures.Add($_.Exception.GetBaseException().Message) }
 }
 function Test-PortableUpper([string] $Arm, [string] $Tag, [string] $UpperPath = '') {
     $state = Invoke-PortableCheck $arm 'Initial mount' { New-PortableMount $arm "save-$Tag" $UpperPath }

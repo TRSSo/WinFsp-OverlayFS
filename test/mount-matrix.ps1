@@ -946,6 +946,10 @@ public static class MatrixWinFsp {
         $portable.ExtendedTrace = ($BenchmarkScope -eq 'full')
         $portable.ResultPath = Join-Path $env:GITHUB_WORKSPACE 'windows-mount-bench.profile-portable-app.csv'
     }
+    if ($BenchmarkScope -in @('full', 'copy-up')) {
+        $portable.Sdk = $sdk
+        $portable.LazyTracePath = Join-Path $env:GITHUB_WORKSPACE 'windows-mount-bench.profile-portable-lazy-save.csv'
+    }
     if ($CiSummary) { $portable.CheckReport = $CiSummary.Portable }
     & (Join-Path $PSScriptRoot 'overlay/portable-app.ps1') @portable
 

@@ -718,6 +718,8 @@ int wmain(int argc, wchar_t **argv) {
     free(g_UpperRoot);
     return Result;
   }
+  if (argc == 3 && !wcscmp(argv[1], L"--lazy-retained-reader"))
+    return TestLazyRetainedReader(argv[2]);
   if (argc == 3 && !wcscmp(argv[1], L"--mounted-lazy-writers"))
     return TestMountedLazyWriters(argv[2]);
   if (argc == 3 && !wcscmp(argv[1], L"--measure-native-overwrite"))

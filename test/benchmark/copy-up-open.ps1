@@ -34,6 +34,8 @@ $layouts = [ordered]@{
     'flow-lazy-shrink-write' = @{ Mode = 'Open'; Access = 'Write'; Length = 8MB; Resize = $true; Offset = 8MB - 64; Lazy = $true }
     'flow-lazy-delete-share' = @{ Mode = 'Open'; Access = 'Write'; Share = 'ReadWrite, Delete'; Length = 16MB; Resize = $false; Offset = $null; Lazy = $true; Eager = $true; NoIo = $true }
     'flow-lazy-readable' = @{ Mode = 'Open'; Access = 'ReadWrite'; Length = 16MB; Resize = $false; Offset = $null; Lazy = $true; Eager = $true }
+    'flow-retained-reader' = @{ Length = 16MB; Retained = $true }
+    'flow-lazy-retained-reader' = @{ Length = 16MB; Retained = $true; Lazy = $true }
 }
 $cases = @('read-only', 'read-write-close', 'timestamp', 'truncate-existing', 'native-overwrite') + @($layouts.Keys)
 $patch = [Text.Encoding]::ASCII.GetBytes('OverlayFS retained write')
@@ -49,6 +51,7 @@ foreach ($operation in $layouts.Keys) {
     [Buffer]::BlockCopy($data, 0, $want, 0, [Math]::Min($layout.Length, $data.Length))
     if ($null -ne $layout.Offset) { [Buffer]::BlockCopy($patch, 0, $want, $layout.Offset, $patch.Length) }
     if ($layout.OtherOffset) { [Buffer]::BlockCopy($patch, 0, $want, $layout.OtherOffset, $patch.Length) }
+    if ($layout.Retained) { $want[0] = $want[0] -bxor 255 }
     $expectedFlowHash[$operation] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($want))
 }
 $firstBytes = [Convert]::ToHexString($data, 0, 64)
@@ -105,7 +108,11 @@ function Measure-CopyOpen([string] $Pair, [string] $Lower, [string] $Upper) {
                         & $Probe '--mounted-lazy-writers' $mounted
                         if ($LASTEXITCODE -ne 0) { throw "$tag overlapping writers failed: $LASTEXITCODE" }
                     }
-                    { $_ -ne 'flow-lazy-racing-writers' -and $layouts.Contains($_) } {
+                    { $layouts[$_].Retained } {
+                        & $Probe '--lazy-retained-reader' $mounted
+                        if ($LASTEXITCODE -ne 0) { throw "$tag old/new reader visibility did not match: $LASTEXITCODE" }
+                    }
+                    { $_ -ne 'flow-lazy-racing-writers' -and $layouts.Contains($_) -and !$layouts[$_].Retained } {
                         $layout = $layouts[$operation]
                         $share = if ($layout.Share) { $layout.Share } else { 'ReadWrite' }
                         $file = [IO.File]::Open($mounted, $layout.Mode, $layout.Access, $share)
@@ -164,7 +171,8 @@ function Measure-CopyOpen([string] $Pair, [string] $Lower, [string] $Upper) {
             throw "$tag unexpected copy traffic from overlapping writers: $bytes"
         }
         if ($operation -in @('flow-lazy-partial-write', 'flow-lazy-two-writers', 'flow-lazy-shrink-write',
-                            'flow-lazy-delete-share', 'flow-lazy-readable') -and $bytes -ne 16MB) {
+                            'flow-lazy-delete-share', 'flow-lazy-readable', 'flow-retained-reader',
+                            'flow-lazy-retained-reader') -and $bytes -ne 16MB) {
             throw "$tag expected one full copy, got $bytes bytes"
         }
         foreach ($round in 1..$caseRounds) {

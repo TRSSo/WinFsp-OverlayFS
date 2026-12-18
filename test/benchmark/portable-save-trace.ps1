@@ -1,5 +1,6 @@
 # Optional diagnostic runs, separate from the uninstrumented save benchmark.
-param([Parameter(Mandatory)] [string] $Sdk, [Parameter(Mandatory)] [string] $ResultPath)
+param([Parameter(Mandatory)] [string] $Sdk, [Parameter(Mandatory)] [string] $ResultPath,
+      [switch] $LazyOnly)
 
 $traceRoot = [IO.Directory]::CreateDirectory((Join-Path $WorkDir 'save-trace')).FullName
 $source = Join-Path $PSScriptRoot 'native/profile-open.c'
@@ -16,6 +17,7 @@ $rows = [Collections.Generic.List[object]]::new()
 $named = [Collections.Generic.List[object]]::new()
 $byRole = [Collections.Generic.List[object]]::new()
 $parentRows = [Collections.Generic.List[object]]::new()
+$lazyRows = [Collections.Generic.List[object]]::new()
 $documentPath = "\$relative\$traceDocument"
 $editorDirectory = "\$relative\"
 $caseMode = [StringComparison]::OrdinalIgnoreCase
@@ -50,8 +52,11 @@ function Trace-Save([string] $Arm, [string] $Phase, [int] $Round, [string] $Uppe
     $ack = [Threading.EventWaitHandle]::new($false, 'AutoReset', $ackName)
     $state = $app = $null
     try {
-        $mode = if ($Arm -eq 'memfs-batch-upper') { 'batch-upper' } else { 'default' }
-        $state = New-PortableMount $mode $tag -UpperPath $Upper -ProfileExe $profile -ProfileArgs @("--profile-names=$nameCapture", $cmd, $ackName, $capture)
+        $mode = if ($Arm -like '*-lazy') { 'lazy-write' }
+                elseif ($Arm -eq 'memfs-batch-upper') { 'batch-upper' } else { 'default' }
+        $profileArgs = if ($LazyOnly) { @("--profile-document=$documentPath", $cmd, $ackName, $capture) }
+                       else { @("--profile-names=$nameCapture", $cmd, $ackName, $capture) }
+        $state = New-PortableMount $mode $tag -UpperPath $Upper -ProfileExe $profile -ProfileArgs $profileArgs
         $file = Join-Path $relative $traceDocument
         $backing = Join-Path $state.Upper $file
         $app = Open-PortableEditor $state.Mount $settings -Name $traceDocument -Length $payload.Length
@@ -74,7 +79,8 @@ function Trace-Save([string] $Arm, [string] $Phase, [int] $Round, [string] $Uppe
         $null = $signal.Set()
         if (!$ack.WaitOne(5000)) { throw "Could not finish $tag" }
 
-        $buckets = @(Import-Csv -LiteralPath $capture | Where-Object category -like 'Callback.*_inclusive')
+        $profileRows = @(Import-Csv -LiteralPath $capture)
+        $buckets = @($profileRows | Where-Object category -like 'Callback.*_inclusive')
         $opens = ($buckets | Where-Object { $_.category -in @('Callback.open_inclusive', 'Callback.create_inclusive') } |
             Measure-Object -Property calls -Sum).Sum
         if (!$opens -or ![long]($buckets | Where-Object category -eq 'Callback.write_inclusive').calls) {
@@ -82,6 +88,23 @@ function Trace-Save([string] $Arm, [string] $Phase, [int] $Round, [string] $Uppe
         }
         if ([IO.File]::ReadAllText((Join-Path $state.Lower $file)) -cne $payload) {
             throw "$tag changed the original image document"
+        }
+        if ($LazyOnly) {
+            $row = [pscustomobject]@{
+                arm = $Arm; round = $Round; save_ms = $elapsed
+                write_opens = [long]($profileRows | Where-Object category -eq 'Open.document_write').calls
+                lazy_opens = [long]($profileRows | Where-Object category -eq 'Open.document_lazy').calls
+                copied_bytes = [long]($profileRows | Where-Object category -eq 'Copy.document_data').bytes
+            }
+            if ($row.lazy_opens -gt $row.write_opens -or ($mode -eq 'default' -and $row.lazy_opens)) {
+                throw "$tag inconsistent document open counters"
+            }
+            $lazyRows.Add($row)
+            Write-Host ('PORTABLE-LAZY-SAVE {0} round={1} save_ms={2:F3} write_opens={3} lazy_opens={4} copied_bytes={5}' -f
+                $Arm, $Round, $elapsed, $row.write_opens, $row.lazy_opens, $row.copied_bytes)
+            Close-PortableEditor $app
+            $app = $null
+            return
         }
         foreach ($row in $buckets) {
             $ms = 1000.0 * [long]$row.ticks / [long]$row.frequency
@@ -185,6 +208,25 @@ function Trace-Save([string] $Arm, [string] $Phase, [int] $Round, [string] $Uppe
             finally { $signal.Dispose(); $ack.Dispose() }
         }
     }
+}
+
+if ($LazyOnly) {
+    $arms = @('ntfs-default', 'ntfs-lazy', 'memfs-default', 'memfs-lazy')
+    foreach ($round in 1..3) {
+        for ($slot = 0; $slot -lt $arms.Count; ++$slot) {
+            $arm = $arms[($round - 1 + $slot) % $arms.Count]
+            if ($arm -like 'ntfs-*') { Trace-Save $arm 'first' $round }
+            else {
+                Invoke-Memfs "trace-$arm-$round" -Body {
+                    param($Memory)
+                    Trace-Save $arm 'first' $round $Memory
+                }
+            }
+        }
+    }
+    if ($lazyRows.Count -ne 12) { throw 'Incomplete portable lazy Save comparison' }
+    $lazyRows | Export-Csv -LiteralPath $ResultPath -NoTypeInformation
+    return
 }
 
 foreach ($round in 1..3) {

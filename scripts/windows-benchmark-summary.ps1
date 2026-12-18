@@ -115,6 +115,8 @@ function Add-WindowsBenchmarkSummary($Lines, [string] $Directory, [hashtable] $I
             'Operation ms' = 'milliseconds'; 'Copied MiB/op' = 'mean_copy_mib'; 'Backing writes/op' = 'mean_copy_writes' } }
         'portable-app' = @{ Title = 'Real Notepad++ startup'; Keys = @('phase', 'arm'); Metrics = [ordered]@{
             'Total ms' = 'total_ms'; 'Mount ms' = 'mount_ms'; 'Editor ms' = 'app_ms' } }
+        'portable-lazy-save' = @{ Title = 'Notepad++ first Save with write-only lazy copy-up off/on'; Keys = @('arm'); Metrics = [ordered]@{
+            'Save ms' = 'save_ms'; 'Document write opens' = 'write_opens'; 'Document lazy opens' = 'lazy_opens'; 'Document copy bytes' = 'copied_bytes' } }
         'portable-save' = @{ Title = 'Real Notepad++ saves (warm mounts, exact content checked)'; Keys = @('size', 'arm'); Metrics = [ordered]@{
             'Launch and open ms' = 'app_ms'; 'First save ms' = 'first_save_ms'; 'Overwrite ms' = 'overwrite_ms' } }
         'portable-save-query' = @{ Title = 'Standalone save preflight APIs (warm µs/call; not editor timings)'; Keys = @('arm'); Metrics = [ordered]@{

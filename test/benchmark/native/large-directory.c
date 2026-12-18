@@ -41,7 +41,7 @@ static int Enumerate(PCWSTR Directory, BOOL Merged) {
   BOOL More = TRUE, NamesOk = TRUE;
   while (More) {
     const WCHAR *Name = Entry.cFileName;
-    if (Name[0] != L'.') {
+    if (wcscmp(Name, L".") && wcscmp(Name, L"..")) {
       if (!Count)
         QueryPerformanceCounter(&First);
       unsigned Id = 0;
@@ -57,8 +57,9 @@ static int Enumerate(PCWSTR Directory, BOOL Merged) {
         }
         Id = Id * 10 + Digit;
       }
-      if (!NamesOk || Id >= Limit || Name[12] != L'-' || Seen[Id] ||
-          (Merged && (Id < Shadowed || Id >= LowerCount) && Name[0] != L'E')) {
+      PCWSTR Prefix = Merged && (Id < Shadowed || Id >= LowerCount) ? L"ENTRY-" : L"entry-";
+      if (!NamesOk || Id >= Limit || Seen[Id] || wcsncmp(Name, Prefix, 6) ||
+          wcscmp(Name + 12, L"-abcdefghijklmnopqrstuvwxyz.dat")) {
         NamesOk = FALSE;
         break;
       }

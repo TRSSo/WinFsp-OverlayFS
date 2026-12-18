@@ -1,6 +1,6 @@
 param([string] $OverlayPath, [string] $Dwarfs, [string] $MkDwarfs,
       [uint16] $FixtureOwner, [uint16] $FixtureGroup, [string] $WorkDir, [string] $ResultPath,
-      [string] $Sdk, [switch] $CompareHash)
+      [string] $Sdk, [switch] $CompareHash, [switch] $ComparePattern)
 $ErrorActionPreference = 'Stop'
 $null = [IO.Directory]::CreateDirectory($WorkDir)
 $probe = Join-Path $WorkDir 'large-directory.exe'
@@ -45,11 +45,17 @@ $mergedDisk = [IO.Directory]::CreateDirectory((Join-Path $WorkDir 'merged-disk')
 [IO.File]::WriteAllText((Join-Path $seed 'ready.txt'), 'ready')
 New-DirectoryFixture $seed
 New-DirectoryFixture $mergedDisk -MergedUpper
+if ($ComparePattern) {
+    $spellingFixture = [IO.Directory]::CreateDirectory((Join-Path $seed 'case-probe')).FullName
+    [IO.File]::WriteAllText((Join-Path $spellingFixture 'entry-099999-abcdefghijklmnopqrstuvwxyz.dat'), '')
+}
 $image = Join-Path $WorkDir 'large-dir.dwarfs'
 & $MkDwarfs -i $seed -o $image "--set-owner=$FixtureOwner" "--set-group=$FixtureGroup" '--chmod=u+w'
 if ($LASTEXITCODE -ne 0) { throw 'Could not build large-directory DwarFS fixture' }
 $hash = (Get-FileHash -LiteralPath $image).Hash
 $rows = [Collections.Generic.List[object]]::new()
+$patterns = [Collections.Generic.List[object]]::new()
+$patternFailures = [Collections.Generic.List[string]]::new()
 
 function Measure-LargeDirectory([string] $Arm, [int] $Round, [string] $Lower,
                                 [string] $Upper = '', [switch] $Merged, [string] $Pair = '', [int] $Order = 0) {
@@ -66,6 +72,28 @@ function Measure-LargeDirectory([string] $Arm, [int] $Round, [string] $Lower,
             Wait-Path $ready $process
             $process.Refresh()
             $before = $process.PeakWorkingSet64
+        }
+        if ($ComparePattern) {
+            $entryRoot = Join-Path $mount 'entries'
+            $patternOutput = & $probe patterns $entryRoot
+            $patternExit = $LASTEXITCODE
+            if ($Round -eq 1) {
+                $spelling = & $probe exact-spelling (Join-Path $mount 'case-probe')
+                $spellingExit = $LASTEXITCODE
+                foreach ($line in $spelling) { Write-Host "DIR-EXACT-CASE $Arm $line" }
+                if ($spellingExit -ne 0) { $patternFailures.Add("${tag}: spelling diagnostic exit $spellingExit") }
+            }
+            if ($patternExit -ne 0) {
+                $patternFailures.Add("${tag}: pattern probe exit $patternExit")
+                return
+            }
+            $samples = @($patternOutput | ConvertFrom-Csv)
+            if ($samples.Count -ne 4) { throw "Incomplete pattern results for $tag" }
+            foreach ($sample in $samples) {
+                $patterns.Add([pscustomobject]@{ arm = $Arm; round = $Round; pattern = $sample.pattern; search_ms = $sample.search_ms })
+                Write-Host "DIR-PATTERN $Arm round=$Round pattern=$($sample.pattern) search_ms=$($sample.search_ms)"
+            }
+            return
         }
         $result = & $probe $options (Join-Path $mount 'entries')
         if ($LASTEXITCODE -ne 0) { throw "Large directory probe failed for $tag" }
@@ -140,6 +168,14 @@ try {
 }
 Wait-Path $lowerReady $null -Unmounted
 if ((Get-FileHash -LiteralPath $image).Hash -ne $hash) { throw 'Large directory DwarFS fixture changed' }
+if ($ComparePattern) {
+    if ($patternFailures.Count) {
+        throw ("Directory pattern checks failed: " + ($patternFailures -join '; '))
+    }
+    if ($patterns.Count -ne 72) { throw 'Incomplete paired directory pattern benchmark' }
+    $patterns | Export-Csv -LiteralPath $ResultPath -NoTypeInformation
+    return
+}
 $expected = if ($CompareHash) { 42 } else { 18 }
 if ($rows.Count -ne $expected) { throw 'Incomplete large-directory benchmark' }
 if ($CompareHash) {

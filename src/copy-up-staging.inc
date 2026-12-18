@@ -162,8 +162,8 @@ static PWSTR NewStagePath(PCWSTR Dir, PCWSTR Suffix) {
   return StrCat3(Dir, L"\\", Name);
 }
 
-static NTSTATUS CreateCopyStage(SECURITY_ATTRIBUTES *Sa, HANDLE *PHandle,
-                                PWSTR *PStagePath) {
+static NTSTATUS CreateCopyStage(SECURITY_ATTRIBUTES *Sa, BOOL Overwrite,
+                                HANDLE *PHandle, PWSTR *PStagePath) {
   PWSTR Dir;
   NTSTATUS R = EnsureStageDirectory(&Dir);
   if (!NT_SUCCESS(R))
@@ -176,8 +176,11 @@ static NTSTATUS CreateCopyStage(SECURITY_ATTRIBUTES *Sa, HANDLE *PHandle,
       Error = ERROR_NOT_ENOUGH_MEMORY;
       break;
     }
-    HANDLE H = CreateFileW(Path, GENERIC_WRITE | DELETE,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE, Sa,
+    /* Recovery refuses to share DELETE with the live stage handle. An
+       overwrite needs a second handle to the same staged object. */
+    DWORD Access = GENERIC_WRITE | DELETE | (Overwrite ? FILE_READ_ATTRIBUTES : 0);
+    DWORD Share = Overwrite ? OVL_SHARE : FILE_SHARE_READ | FILE_SHARE_WRITE;
+    HANDLE H = CreateFileW(Path, Access, Share, Sa,
                            CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
     Error = H == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
     if (H != INVALID_HANDLE_VALUE) {

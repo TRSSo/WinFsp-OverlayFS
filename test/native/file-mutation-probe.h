@@ -1,12 +1,20 @@
 static OVL_NT_CREATE RealOverwriteCreate;
 static BOOL SawRejectedStagedOverwrite;
+static BOOL RejectStagedOverwrite;
 
 static NTSTATUS NTAPI FailStagedOverwrite(PHANDLE Handle, ACCESS_MASK Access,
     POBJECT_ATTRIBUTES Object, PIO_STATUS_BLOCK Io, PLARGE_INTEGER Allocation,
     ULONG Attr, ULONG Share, ULONG Disposition, ULONG Options, PVOID Ea, ULONG Length) {
   if (Object->RootDirectory && !Object->ObjectName->Length && Disposition == FILE_OVERWRITE) {
-    SawRejectedStagedOverwrite = TRUE;
-    return STATUS_DISK_FULL;
+    if (RejectStagedOverwrite) {
+      SawRejectedStagedOverwrite = TRUE;
+      return STATUS_DISK_FULL;
+    }
+    NTSTATUS R = RealOverwriteCreate(Handle, Access, Object, Io, Allocation, Attr, Share,
+                                     Disposition, Options, Ea, Length);
+    if (!NT_SUCCESS(R))
+      fprintf(stderr, "Backing staged overwrite: 0x%08lX\n", (ULONG)R);
+    return R;
   }
   return RealOverwriteCreate(Handle, Access, Object, Io, Allocation, Attr, Share,
                              Disposition, Options, Ea, Length);
@@ -47,6 +55,7 @@ static int TestStagedOverwrite(void) {
   Result = 4;
   RealOverwriteCreate = g_NtCreate;
   SawRejectedStagedOverwrite = FALSE;
+  RejectStagedOverwrite = TRUE;
   g_NtCreate = FailStagedOverwrite;
   R = OvlOverwrite(NULL, Desc, FILE_ATTRIBUTE_NORMAL, FALSE, 4096, &Info);
   g_NtCreate = RealOverwriteCreate;
@@ -67,9 +76,15 @@ static int TestStagedOverwrite(void) {
   if (!NT_SUCCESS(R) || !Desc || !Desc->PendingOverwrite)
     goto done;
   Result = 6;
+  RejectStagedOverwrite = FALSE;
+  g_NtCreate = FailStagedOverwrite;
   R = OvlOverwrite(NULL, Desc, FILE_ATTRIBUTE_NORMAL, FALSE, 4096, &Info);
-  if (!NT_SUCCESS(R) || !Desc->UpperExists || Info.FileSize || Info.AllocationSize < 4096)
+  g_NtCreate = RealOverwriteCreate;
+  if (!NT_SUCCESS(R) || !Desc->UpperExists || Info.FileSize || Info.AllocationSize < 4096) {
+    fprintf(stderr, "Staged retry: published=%d size=%llu allocation=%llu\n",
+            Desc->UpperExists, Info.FileSize, Info.AllocationSize);
     goto done;
+  }
   OvlClose(NULL, Desc);
   Desc = NULL;
   WIN32_FILE_ATTRIBUTE_DATA After, Output;

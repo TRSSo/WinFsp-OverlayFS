@@ -393,7 +393,7 @@ static NTSTATUS StageOpenedFile(PCWSTR Src, HANDLE Sh, DWORD SrcAttr,
   SECURITY_ATTRIBUTES Sa = {sizeof Sa, &Security.Descriptor, FALSE};
   HANDLE Dh;
   PWSTR StagePath;
-  R = CreateCopyStage(&Sa, &Dh, &StagePath);
+  R = CreateCopyStage(&Sa, !CopyData, &Dh, &StagePath);
   free(Security.Heap);
   if (!NT_SUCCESS(R)) {
     return R;

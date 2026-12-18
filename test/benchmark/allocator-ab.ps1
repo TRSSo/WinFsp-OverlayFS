@@ -34,7 +34,8 @@ $ar = @{
     rpmalloc = @{
         Root = (Get-AllocatorSource 'rpmalloc' 'mjansson/rpmalloc' 'beef233c176b235587c0145f765e4316e5ca60d1')
         Header = 'rpmalloc'; Source = 'rpmalloc/rpmalloc.c'
-        Opt = @('/experimental:c11atomics', '/DENABLE_OVERRIDE=0', '/DENABLE_VALIDATE_ARGS=1')
+        # The Windows overflow checks use SizeTMult from the SDK header.
+        Opt = @('/experimental:c11atomics', '/FIintsafe.h', '/DENABLE_OVERRIDE=0', '/DENABLE_VALIDATE_ARGS=1')
     }
 }
 $arms = @('ucrt', 'mimalloc', 'rpmalloc')

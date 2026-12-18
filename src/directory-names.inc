@@ -61,8 +61,19 @@ static VOID NameSetFree(NAMESET *Set) {
 
 /* The names live only while this directory snapshot is being assembled.
    Keep small sets inline and copy larger sets into stable, shared blocks. */
-static PWSTR NameSetStore(NAMESET *Set, PCWSTR Name) {
-  SIZE_T Chars = wcslen(Name) + 1;
+enum { NameHashChars = sizeof(ULONG) / sizeof(WCHAR) };
+C_ASSERT(sizeof(ULONG) % sizeof(WCHAR) == 0);
+
+/* Arena keys carry their cached FNV hash in front of the UTF-16 name.
+   The arena is WCHAR-aligned, so read/write the hash with memcpy. */
+static ULONG StoredDirectoryHash(PCWSTR Name) {
+  ULONG Hash;
+  memcpy(&Hash, Name - NameHashChars, sizeof Hash);
+  return Hash;
+}
+
+static PWSTR NameSetStore(NAMESET *Set, PCWSTR Name, ULONG Hash) {
+  SIZE_T Chars = wcslen(Name) + 1 + NameHashChars;
   PWSTR Stored;
   if (Chars <= ARRAYSIZE(Set->InlineText) - Set->InlineUsed) {
     Stored = Set->InlineText + Set->InlineUsed;
@@ -82,7 +93,9 @@ static PWSTR NameSetStore(NAMESET *Set, PCWSTR Name) {
     Stored = Block->Text + Block->Used;
     Block->Used += Chars;
   }
-  memcpy(Stored, Name, Chars * sizeof(WCHAR));
+  memcpy(Stored, &Hash, sizeof Hash);
+  Stored += NameHashChars;
+  memcpy(Stored, Name, (Chars - NameHashChars) * sizeof(WCHAR));
   return Stored;
 }
 
@@ -97,7 +110,7 @@ static char NameSetInsert(NAMESET *Set, PCWSTR Name) {
       PWSTR e = Set->Items[i];
       if (!e)
         continue;
-      ULONG j = NameHash(e) & (NewCap - 1);
+      ULONG j = StoredDirectoryHash(e) & (NewCap - 1);
       while (New[j])
         j = (j + 1) & (NewCap - 1);
       New[j] = e;
@@ -106,18 +119,19 @@ static char NameSetInsert(NAMESET *Set, PCWSTR Name) {
     Set->Items = New;
     Set->Capacity = NewCap;
   }
-  ULONG i = NameHash(Name) & (Set->Capacity - 1);
+  ULONG Hash = NameHash(Name);
+  ULONG i = Hash & (Set->Capacity - 1);
   for (;;) {
     PWSTR e = Set->Items[i];
     if (!e) {
-      PWSTR Dup = NameSetStore(Set, Name);
+      PWSTR Dup = NameSetStore(Set, Name, Hash);
       if (!Dup)
         return -1;
       Set->Items[i] = Dup;
       Set->Count++;
       return 0;
     }
-    if (SameDirectoryName(e, Name))
+    if (StoredDirectoryHash(e) == Hash && SameDirectoryName(e, Name))
       return 1;
     i = (i + 1) & (Set->Capacity - 1);
   }

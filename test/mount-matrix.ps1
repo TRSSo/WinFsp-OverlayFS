@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)] [string] $OverlayPath,
     [Parameter(Mandatory)] [string] $CopyProbePath,
     [switch] $Posix,
-    [ValidateSet('none', 'core', 'full', 'copy-up', 'small-io', 'large-directory', 'directory-names')] [string] $BenchmarkScope = 'none',
+    [ValidateSet('none', 'core', 'full', 'copy-up', 'small-io', 'large-directory', 'directory-names', 'directory-entry-init')] [string] $BenchmarkScope = 'none',
     [switch] $StandardUser,
     [string] $WinFspVersion = $env:WINFSP_VER,
     [string] $WinFspArchive = $env:WINFSP_TESTS_NAME,
@@ -578,6 +578,8 @@ try {
     $unicodeMerge = Join-Path $seed 'unicode-merge'
     $null = [IO.Directory]::CreateDirectory($unicodeMerge)
     [IO.File]::WriteAllText((Join-Path $unicodeMerge 'Étage.txt'), 'lower Unicode')
+    # Same folded 32-bit FNV hash as collision-lge63m.txt in the upper fixture.
+    [IO.File]::WriteAllText((Join-Path $unicodeMerge 'collision-o2zotx.txt'), 'lower collision')
     [IO.File]::WriteAllText((Join-Path $unicodeMerge 'Ömega.txt'), 'hidden lower Unicode')
     [IO.File]::WriteAllText((Join-Path $unicodeMerge 'Café.txt'), 'composed')
     [IO.File]::WriteAllText((Join-Path $unicodeMerge "Cafe$([char]0x0301).txt"), 'decomposed')
@@ -985,10 +987,11 @@ public static class MatrixWinFsp {
             -WorkDir (Join-Path $root 'large-directory') `
             -ResultPath (Join-Path $env:GITHUB_WORKSPACE 'windows-mount-bench.profile-large-directory.csv')
     }
-    if ($BenchmarkScope -eq 'directory-names') {
-        & (Join-Path $PSScriptRoot 'benchmark/directory-names.ps1') -Sdk $sdk `
+    if ($BenchmarkScope -in @('directory-names', 'directory-entry-init')) {
+        $entryInit = $BenchmarkScope -eq 'directory-entry-init'
+        & (Join-Path $PSScriptRoot 'benchmark/directory-names.ps1') -Sdk $sdk -EntryInit:$entryInit `
             -WorkDir (Join-Path $root 'directory-names') `
-            -ResultPath (Join-Path $env:GITHUB_WORKSPACE 'windows-mount-bench.profile-directory-names.csv')
+            -ResultPath (Join-Path $env:GITHUB_WORKSPACE "windows-mount-bench.profile-$BenchmarkScope.csv")
     }
     if ($BenchmarkScope -ne 'none' -and $CiSummary) {
         $CiSummary.Benchmark.PortableAndBenchmarkSeconds = $benchWatch.Elapsed.TotalSeconds

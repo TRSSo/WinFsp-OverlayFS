@@ -138,6 +138,9 @@ $expected = if ($CompareHash) { 42 } else { 18 }
 if ($rows.Count -ne $expected) { throw 'Incomplete large-directory benchmark' }
 if ($CompareHash) {
     $rows | Export-Csv -LiteralPath $ResultPath -NoTypeInformation
+    $plusReport = Join-Path (Split-Path -Parent $ResultPath) 'windows-mount-bench.profile-fuse-readdir-plus.csv'
+    & (Join-Path $PSScriptRoot 'dwarfs-readdir-plus.ps1') -Dwarfs $Dwarfs -MkDwarfs $MkDwarfs -Sdk $Sdk -Probe $probe `
+        -FixtureOwner $FixtureOwner -FixtureGroup $FixtureGroup -WorkDir (Join-Path $WorkDir 'readdir-plus') -ResultPath $plusReport
 } else {
     $rows | Select-Object arm, round, entries, first_ms, full_ms, peak_ws_growth_mib |
         Export-Csv -LiteralPath $ResultPath -NoTypeInformation

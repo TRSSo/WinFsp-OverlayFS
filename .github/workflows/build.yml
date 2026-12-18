@@ -68,3 +68,62 @@ jobs:
       uses: softprops/action-gh-release@v3
       with:
         files: ${{ env.OUTPUT_NAME }}
+
+  dwarfs-readdirplus-source-ab:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'perf/dwarfs-readdirplus-source-')
+    runs-on: windows-2025
+    timeout-minutes: 65
+    permissions:
+      contents: read
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}\dwarfs-vcpkg-cache
+      VCPKG_MAX_CONCURRENCY: '4'
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - uses: ilammy/msvc-dev-cmd@v1
+      with:
+        arch: x64
+    - name: Prepare local binary cache
+      shell: pwsh
+      run: $null = [IO.Directory]::CreateDirectory($env:VCPKG_DEFAULT_BINARY_CACHE)
+    - uses: actions/cache/restore@v4
+      id: dwarfs-ports-cache
+      with:
+        path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+        key: dwarfs-release-ports-windows-2025-${{ hashFiles('scripts/build-dwarfs-readdir-ab.ps1') }}
+    - name: Install the pinned WinFsp SDK
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        . ./scripts/download.ps1
+        $installer = Join-Path $env:RUNNER_TEMP 'dwarfs-winfspsdk.msi'
+        Get-VerifiedDownload -Uri "https://github.com/winfsp/winfsp/releases/download/$env:WINFSP_VER/$env:WINFSP_NAME" -Path $installer -Sha256 $env:WINFSP_SHA256
+        $install = Start-Process msiexec.exe -ArgumentList @('/qn', '/norestart', '/i', ('"{0}"' -f $installer), 'ADDLOCAL=F.Developer') -Wait -PassThru
+        if ($install.ExitCode -ne 0) { throw "WinFsp installation failed: $($install.ExitCode)" }
+    - name: Build DwarFS baseline and capability-only candidate
+      shell: pwsh
+      run: |
+        $sdk = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'WinFsp'
+        $vcpkg = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { 'C:\vcpkg' }
+        ./scripts/build-dwarfs-readdir-ab.ps1 -WorkDir (Join-Path $env:RUNNER_TEMP 'dwarfs-ab') -VcpkgRoot $vcpkg -WinFspSdk $sdk
+    - uses: actions/cache/save@v4
+      if: steps.dwarfs-ports-cache.outputs.cache-hit != 'true'
+      with:
+        path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+        key: dwarfs-release-ports-windows-2025-${{ hashFiles('scripts/build-dwarfs-readdir-ab.ps1') }}
+    - name: Verify metadata and measure Windows directory enumeration
+      shell: pwsh
+      run: |
+        $sdk = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'WinFsp'
+        ./test/benchmark/dwarfs-source-ab.ps1 -WorkDir (Join-Path $env:RUNNER_TEMP 'dwarfs-ab') -SDK $sdk
+    - uses: actions/upload-artifact@v7
+      if: always()
+      with:
+        name: dwarfs-readdirplus-source-ab
+        path: |
+          dwarfs-readdirplus.patch
+          dwarfs-readdirplus-build.txt
+          dwarfs-readdirplus-ab.csv
+          dwarfs-readdirplus-summary.md

@@ -30,6 +30,9 @@ $layouts = [ordered]@{
     'flow-lazy-write-close' = @{ Mode = 'Open'; Access = 'Write'; Length = 16MB; Resize = $false; Offset = $null; Lazy = $true; NoIo = $true }
     'flow-lazy-partial-write' = @{ Mode = 'Open'; Access = 'Write'; Length = 16MB; Resize = $false; Offset = 4MB; Lazy = $true }
     'flow-lazy-two-writers' = @{ Mode = 'Open'; Access = 'Write'; Length = 16MB; Resize = $false; Offset = 4MB; OtherOffset = 8MB; Lazy = $true }
+    'flow-lazy-shrink-write' = @{ Mode = 'Open'; Access = 'Write'; Length = 8MB; Resize = $true; Offset = 8MB - 64; Lazy = $true }
+    'flow-lazy-delete-share' = @{ Mode = 'Open'; Access = 'Write'; Share = 'ReadWrite, Delete'; Length = 16MB; Resize = $false; Offset = $null; Lazy = $true; Eager = $true; NoIo = $true }
+    'flow-lazy-readable' = @{ Mode = 'Open'; Access = 'ReadWrite'; Length = 16MB; Resize = $false; Offset = $null; Lazy = $true; Eager = $true }
 }
 $cases = @('read-only', 'read-write-close', 'timestamp', 'truncate-existing', 'native-overwrite') + @($layouts.Keys)
 $patch = [Text.Encoding]::ASCII.GetBytes('OverlayFS retained write')
@@ -99,11 +102,12 @@ function Measure-CopyOpen([string] $Pair, [string] $Lower, [string] $Upper) {
                     'truncate-existing' { [IO.File]::Open($mounted, 'Truncate', 'Write', 'ReadWrite').Dispose() }
                     { $layouts.Contains($_) } {
                         $layout = $layouts[$operation]
-                        $file = [IO.File]::Open($mounted, $layout.Mode, $layout.Access, 'ReadWrite')
+                        $share = if ($layout.Share) { $layout.Share } else { 'ReadWrite' }
+                        $file = [IO.File]::Open($mounted, $layout.Mode, $layout.Access, $share)
                         $other = $null
                         try {
                             if ($layout.OtherOffset) { $other = [IO.File]::Open($mounted, 'Open', 'Write', 'ReadWrite') }
-                            if ($layout.Lazy -and $layout.Mode -eq 'Open' -and
+                            if ($layout.Lazy -and !$layout.Eager -and $layout.Mode -eq 'Open' -and
                                 [IO.File]::Exists((Join-Path $backing $name))) { throw "$tag copied during open" }
                             if ($layout.Resize) { $file.SetLength($layout.Length) }
                             if ($null -ne $layout.Offset) {
@@ -151,7 +155,8 @@ function Measure-CopyOpen([string] $Pair, [string] $Lower, [string] $Upper) {
             ($bytes -or $writes)) {
             throw "$tag copied old data: $bytes bytes in $writes writes"
         }
-        if ($operation -in @('flow-lazy-partial-write', 'flow-lazy-two-writers') -and $bytes -ne 16MB) {
+        if ($operation -in @('flow-lazy-partial-write', 'flow-lazy-two-writers', 'flow-lazy-shrink-write',
+                            'flow-lazy-delete-share', 'flow-lazy-readable') -and $bytes -ne 16MB) {
             throw "$tag expected one full copy, got $bytes bytes"
         }
         foreach ($round in 1..$caseRounds) {
@@ -180,6 +185,7 @@ function Measure-CopyOpen([string] $Pair, [string] $Lower, [string] $Upper) {
                 }
                 'flow-lazy-write-close' {
                     if ($exists) { throw "$tag published an upper file without a mutation" }
+                    break
                 }
                 { $layouts.Contains($_) } {
                     if ((!$exists -and $operation -ne 'flow-read-close') -or

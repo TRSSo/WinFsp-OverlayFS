@@ -76,7 +76,6 @@ jobs:
     permissions:
       contents: read
     env:
-      VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}\dwarfs-vcpkg-cache
       VCPKG_MAX_CONCURRENCY: '4'
     steps:
     - uses: actions/checkout@v7
@@ -87,7 +86,10 @@ jobs:
         arch: x64
     - name: Prepare local binary cache
       shell: pwsh
-      run: $null = [IO.Directory]::CreateDirectory($env:VCPKG_DEFAULT_BINARY_CACHE)
+      run: |
+        $cache = Join-Path $env:RUNNER_TEMP 'dwarfs-vcpkg-cache'
+        $null = [IO.Directory]::CreateDirectory($cache)
+        Add-Content -LiteralPath $env:GITHUB_ENV -Value "VCPKG_DEFAULT_BINARY_CACHE=$cache" -Encoding utf8NoBOM
     - uses: actions/cache/restore@v4
       id: dwarfs-ports-cache
       with:

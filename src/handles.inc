@@ -160,6 +160,8 @@ static VOID FreeDesc(OVL_DESC *Desc) {
     CloseHandle(Desc->PendingRenameDirectory);
   if (Desc->Handle != INVALID_HANDLE_VALUE)
     CloseHandle(Desc->Handle);
+  if (Desc->RetainedLower)
+    CloseHandle(Desc->RetainedLower);
   FspFileSystemDeleteDirectoryBuffer(&Desc->DirBuffer);
   free(Desc->RelName);
   free(Desc->UpperPath);

@@ -1,3 +1,200 @@
+/* Explicit NT disposition, unlike Win32 TRUNCATE_EXISTING on this runner. */
+static int MeasureNativeOverwrite(PCWSTR Path) {
+  PWSTR Native = StrCat2(L"\\??\\", Path);
+  if (!Native)
+    return 1;
+  SIZE_T Bytes = wcslen(Native) * sizeof(WCHAR);
+  if (Bytes > USHRT_MAX) {
+    free(Native);
+    return 2;
+  }
+  UNICODE_STRING Name = { (USHORT)Bytes, (USHORT)Bytes, Native };
+  OBJECT_ATTRIBUTES Object;
+  InitializeObjectAttributes(&Object, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+  IO_STATUS_BLOCK Io = {0};
+  LARGE_INTEGER Qpf, Start, End;
+  QueryPerformanceFrequency(&Qpf);
+  QueryPerformanceCounter(&Start);
+  HANDLE H;
+  NTSTATUS R = g_NtCreate(&H, FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES, &Object, &Io,
+      NULL, FILE_ATTRIBUTE_NORMAL, OVL_SHARE, FILE_OVERWRITE,
+      FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+  if (NT_SUCCESS(R))
+    CloseHandle(H);
+  QueryPerformanceCounter(&End);
+  free(Native);
+  if (!NT_SUCCESS(R)) {
+    fprintf(stderr, "Mounted NtCreateFile(FILE_OVERWRITE) failed: 0x%08lX\n", (ULONG)R);
+    return 3;
+  }
+  printf("%lld\n", (End.QuadPart - Start.QuadPart) * 1000000 / Qpf.QuadPart);
+  return 0;
+}
+
+static OVL_NT_CREATE RealOverwriteCreate;
+static BOOL SawRejectedStagedOverwrite;
+static BOOL RejectStagedOverwrite;
+
+static NTSTATUS NTAPI FailStagedOverwrite(PHANDLE Handle, ACCESS_MASK Access,
+    POBJECT_ATTRIBUTES Object, PIO_STATUS_BLOCK Io, PLARGE_INTEGER Allocation,
+    ULONG Attr, ULONG Share, ULONG Disposition, ULONG Options, PVOID Ea, ULONG Length) {
+  if (Object->RootDirectory && !Object->ObjectName->Length && Disposition == FILE_OVERWRITE) {
+    if (RejectStagedOverwrite) {
+      SawRejectedStagedOverwrite = TRUE;
+      return STATUS_DISK_FULL;
+    }
+    NTSTATUS R = RealOverwriteCreate(Handle, Access, Object, Io, Allocation, Attr, Share,
+                                     Disposition, Options, Ea, Length);
+    if (!NT_SUCCESS(R))
+      fprintf(stderr, "Backing staged overwrite: 0x%08lX\n", (ULONG)R);
+    return R;
+  }
+  return RealOverwriteCreate(Handle, Access, Object, Io, Allocation, Attr, Share,
+                             Disposition, Options, Ea, Length);
+}
+
+static int TestStagedOverwrite(void) {
+  const WCHAR Name[] = L"\\overwrite-lower.txt";
+  const ULONG Options = (FILE_OVERWRITE << 24) | FILE_NON_DIRECTORY_FILE |
+                        FILE_SYNCHRONOUS_IO_NONALERT;
+  PWSTR Upper = StrCat2(g_UpperRoot, Name), Lower = StrCat2(g_LowerRoot, Name);
+  PWSTR Pattern = StrCat3(g_UpperRoot, L"\\" COPY_STAGE_DIR, L"\\*.tmp");
+  OVL_DESC *Desc = NULL;
+  FSP_FSCTL_OPEN_FILE_INFO OpenInfo = {0};
+  FSP_FSCTL_FILE_INFO Info = {0};
+  int Result = 1;
+  NTSTATUS R = STATUS_NO_MEMORY;
+  if (!Upper || !Lower || !Pattern)
+    goto done;
+  WIN32_FILE_ATTRIBUTE_DATA Original;
+  Result = 2;
+  if (!GetFileAttributesExW(Lower, GetFileExInfoStandard, &Original) || !Original.nFileSizeLow ||
+      GetFileAttributesW(Upper) != INVALID_FILE_ATTRIBUTES)
+    goto done;
+
+  Result = 3;
+  R = OvlOpen(NULL, Name, Options, FILE_GENERIC_WRITE, (PVOID *)&Desc, &OpenInfo.FileInfo);
+  if (!NT_SUCCESS(R) || !Desc || !Desc->PendingOverwrite ||
+      OpenInfo.FileInfo.FileSize != Original.nFileSizeLow ||
+      GetFileAttributesW(Upper) != INVALID_FILE_ATTRIBUTES)
+    goto done;
+  /* Cancellation between the two WinFsp callbacks never publishes. */
+  OvlClose(NULL, Desc);
+  Desc = NULL;
+  R = OvlOpen(NULL, Name, Options, FILE_GENERIC_WRITE, (PVOID *)&Desc, &OpenInfo.FileInfo);
+  if (!NT_SUCCESS(R) || !Desc || !Desc->PendingOverwrite)
+    goto done;
+
+  Result = 4;
+  RealOverwriteCreate = g_NtCreate;
+  SawRejectedStagedOverwrite = FALSE;
+  RejectStagedOverwrite = TRUE;
+  g_NtCreate = FailStagedOverwrite;
+  R = OvlOverwrite(NULL, Desc, FILE_ATTRIBUTE_NORMAL, FALSE, 4096, &Info);
+  g_NtCreate = RealOverwriteCreate;
+  OvlClose(NULL, Desc);
+  Desc = NULL;
+  WIN32_FIND_DATAW Data;
+  HANDLE Find = FindFirstFileW(Pattern, &Data);
+  if (Find != INVALID_HANDLE_VALUE) {
+    fwprintf(stderr, L"Unexpected leftover during staged overwrite rollback: %ls\n", Data.cFileName);
+    FindClose(Find);
+  }
+  if (!SawRejectedStagedOverwrite || R != STATUS_DISK_FULL ||
+      GetFileAttributesW(Upper) != INVALID_FILE_ATTRIBUTES || Find != INVALID_HANDLE_VALUE)
+    goto done;
+
+  Result = 5;
+  R = OvlOpen(NULL, Name, Options, FILE_GENERIC_WRITE, (PVOID *)&Desc, &OpenInfo.FileInfo);
+  if (!NT_SUCCESS(R) || !Desc || !Desc->PendingOverwrite)
+    goto done;
+  Result = 6;
+  RejectStagedOverwrite = FALSE;
+  g_NtCreate = FailStagedOverwrite;
+  R = OvlOverwrite(NULL, Desc, FILE_ATTRIBUTE_NORMAL, FALSE, 4096, &Info);
+  g_NtCreate = RealOverwriteCreate;
+  if (!NT_SUCCESS(R) || !Desc->UpperExists || Info.FileSize || Info.AllocationSize < 4096) {
+    fprintf(stderr, "Staged retry: published=%d size=%llu allocation=%llu\n",
+            Desc->UpperExists, Info.FileSize, Info.AllocationSize);
+    goto done;
+  }
+  OvlClose(NULL, Desc);
+  Desc = NULL;
+  WIN32_FILE_ATTRIBUTE_DATA After, Output;
+  Result = 7;
+  if (!GetFileAttributesExW(Lower, GetFileExInfoStandard, &After) ||
+      After.nFileSizeLow != Original.nFileSizeLow ||
+      CompareFileTime(&Original.ftLastWriteTime, &After.ftLastWriteTime) ||
+      !GetFileAttributesExW(Upper, GetFileExInfoStandard, &Output) ||
+      Output.nFileSizeLow || Output.nFileSizeHigh || !DeleteFileW(Upper))
+    goto done;
+  Result = 0;
+done:
+  if (Desc)
+    OvlClose(NULL, Desc);
+  if (Result)
+    fprintf(stderr, "Staged overwrite probe %d: status=0x%08lX\n", Result, (ULONG)R);
+  free(Pattern);
+  free(Lower);
+  free(Upper);
+  return Result;
+}
+
+typedef struct {
+  HANDLE Start, File;
+  LONGLONG Offset;
+} LAZY_WRITER;
+
+static DWORD WINAPI RunLazyWriter(PVOID Argument) {
+  static const char Bytes[] = "OverlayFS retained write";
+  const LAZY_WRITER *Writer = Argument;
+  LARGE_INTEGER Offset;
+  Offset.QuadPart = Writer->Offset;
+  DWORD Transferred;
+  if (WaitForSingleObject(Writer->Start, 10000) != WAIT_OBJECT_0 ||
+      !SetFilePointerEx(Writer->File, Offset, NULL, FILE_BEGIN) ||
+      !WriteFile(Writer->File, Bytes, sizeof Bytes - 1, &Transferred, NULL) ||
+      Transferred != sizeof Bytes - 1 || !FlushFileBuffers(Writer->File))
+    return 1;
+  return 0;
+}
+
+static int TestMountedLazyWriters(PCWSTR Path) {
+  HANDLE Start = CreateEventW(NULL, TRUE, FALSE, NULL);
+  LAZY_WRITER Writers[2] = {{Start, INVALID_HANDLE_VALUE, 4 * 1024 * 1024},
+                           {Start, INVALID_HANDLE_VALUE, 8 * 1024 * 1024}};
+  HANDLE Threads[2] = {0};
+  int Result = Start ? 0 : 1;
+  for (int I = 0; !Result && I < 2; ++I) {
+    Writers[I].File = CreateFileW(Path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                  NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (Writers[I].File == INVALID_HANDLE_VALUE)
+      Result = 2;
+  }
+  for (int I = 0; !Result && I < 2; ++I) {
+    Threads[I] = CreateThread(NULL, 0, RunLazyWriter, &Writers[I], 0, NULL);
+    if (!Threads[I])
+      Result = 3;
+  }
+  if (Start)
+    SetEvent(Start);
+  for (int I = 0; I < 2; ++I) {
+    if (Threads[I]) {
+      DWORD Code = 1;
+      if (WaitForSingleObject(Threads[I], 15000) != WAIT_OBJECT_0)
+        ExitProcess(4); /* Keep stack and file handles alive until the process stops. */
+      if (!GetExitCodeThread(Threads[I], &Code) || Code)
+        Result = 5;
+      CloseHandle(Threads[I]);
+    }
+    if (Writers[I].File != INVALID_HANDLE_VALUE)
+      CloseHandle(Writers[I].File);
+  }
+  if (Start)
+    CloseHandle(Start);
+  return Result;
+}
+
 /* File overwrite, write, timestamps and create rollback probes. */
 static int TestOverwriteAllocation(BOOL RealLimit) {
   PWSTR Path = StrCat2(g_UpperRoot, L"\\overwrite-allocation-probe");

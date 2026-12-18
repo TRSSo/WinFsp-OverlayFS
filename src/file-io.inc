@@ -26,7 +26,12 @@ static NTSTATUS OvlRead(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PVOID Buffer,
                         UINT64 Offset, ULONG Length, PULONG PBytesTransferred) {
   (void)Fs;
   OVL_DESC *Desc = FileContext;
-  return TransferData(Desc, FALSE, Buffer, Offset, Length, PBytesTransferred);
+  if (!Desc->LazyWrite)
+    return TransferData(Desc, FALSE, Buffer, Offset, Length, PBytesTransferred);
+  AcquireSRWLockShared(&Desc->LazyWriteLock);
+  NTSTATUS R = TransferData(Desc, FALSE, Buffer, Offset, Length, PBytesTransferred);
+  ReleaseSRWLockShared(&Desc->LazyWriteLock);
+  return R;
 }
 
 /* 写入文件数据 */
@@ -39,6 +44,12 @@ static NTSTATUS OvlWrite(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PVOID Buffer,
   *PBytesTransferred = 0;
   if (Length == 0)
     return GetFileInfoFromHandle(Desc->Handle, FileInfo);
+
+  if (Desc->LazyWrite) {
+    NTSTATUS R = EnsureUpperWritable(Desc);
+    if (!NT_SUCCESS(R))
+      return R;
+  }
 
   if (ConstrainedIo) {
     LARGE_INTEGER fs;
@@ -65,8 +76,15 @@ static NTSTATUS OvlFlush(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   if (!FileContext)
     return STATUS_SUCCESS; /* WinFsp 已刷新挂载缓存；不另行刷新整个宿主卷。 */
   OVL_DESC *Desc = FileContext;
-  if (!FlushFileBuffers(Desc->Handle))
-    return W32Err(GetLastError());
-  return GetFileInfoFromHandle(Desc->Handle, FileInfo);
+  if (Desc->LazyWrite)
+    AcquireSRWLockShared(&Desc->LazyWriteLock);
+  NTSTATUS R = STATUS_SUCCESS;
+  if ((!Desc->LazyWrite || Desc->UpperExists) && !FlushFileBuffers(Desc->Handle))
+    R = W32Err(GetLastError());
+  if (NT_SUCCESS(R))
+    R = GetFileInfoFromHandle(Desc->Handle, FileInfo);
+  if (Desc->LazyWrite)
+    ReleaseSRWLockShared(&Desc->LazyWriteLock);
+  return R;
 }
 

@@ -172,31 +172,99 @@ static NTSTATUS OvlSetBasicInfo(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
   return GetFileInfoFromHandle(Desc->Handle, FileInfo);
 }
 
-/* 设置文件大小或分配大小 */
+/* Set the requested backing size class, not just the logical EOF. */
+static NTSTATUS SetBackingSize(HANDLE H, UINT64 Size, BOOLEAN Allocate) {
+  if (Size > MAXLONGLONG)
+    return STATUS_INVALID_PARAMETER;
+  if (Allocate) {
+    FILE_ALLOCATION_INFO AllocInfo;
+    AllocInfo.AllocationSize.QuadPart = (LONGLONG)Size;
+    if (!SetFileInformationByHandle(H, FileAllocationInfo, &AllocInfo, sizeof AllocInfo))
+      return W32Err(GetLastError());
+  } else {
+    FILE_END_OF_FILE_INFO EofInfo;
+    EofInfo.EndOfFile.QuadPart = (LONGLONG)Size;
+    if (!SetFileInformationByHandle(H, FileEndOfFileInfo, &EofInfo, sizeof EofInfo))
+      return W32Err(GetLastError());
+  }
+  return STATUS_SUCCESS;
+}
+
+/* Win32 truncate reaches us as a normal writable open then allocation=0.
+   Use the same unpublished stage as native overwrite, but apply the size
+   request (not FILE_OVERWRITE) so EAs and streams are not overwritten. */
+static NTSTATUS MaterializeEmpty(OVL_DESC *Desc, BOOLEAN Allocate,
+                                 FSP_FSCTL_FILE_INFO *Info, PBOOLEAN RetryOrdinary) {
+  *RetryOrdinary = FALSE;
+  FILE_BASIC_INFO Basic;
+  if (!GetFileInformationByHandleEx(Desc->Handle, FileBasicInfo, &Basic, sizeof Basic))
+    return W32Err(GetLastError());
+  if (!Basic.FileAttributes ||
+      (Basic.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT |
+                               FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SPARSE_FILE))) {
+    *RetryOrdinary = TRUE;
+    return STATUS_SUCCESS;
+  }
+  NTSTATUS R = EnsureUpperParents(Desc->RelName);
+  if (!NT_SUCCESS(R))
+    return R;
+  HANDLE Stage;
+  R = StageOpenedFile(Desc->LowerPath, Desc->Handle, Basic.FileAttributes, &Basic, FALSE, &Stage);
+  if (!NT_SUCCESS(R))
+    return R;
+  DWORD Flags = FILE_FLAG_OPEN_REPARSE_POINT;
+  if (!(Desc->GrantedAccess & SYNCHRONIZE))
+    Flags |= FILE_FLAG_OVERLAPPED;
+  HANDLE H = ReOpenFile(Stage, Desc->GrantedAccess, OVL_SHARE, Flags);
+  R = H == INVALID_HANDLE_VALUE ? W32Err(GetLastError()) : SetBackingSize(H, 0, Allocate);
+  if (NT_SUCCESS(R))
+    R = GetFileInfoFromHandle(Stage, Info);
+  if (NT_SUCCESS(R)) {
+    R = RenameUpperHandle(Stage, Desc->UpperPath, FALSE);
+    *RetryOrdinary = R == STATUS_OBJECT_NAME_COLLISION;
+  }
+  if (!NT_SUCCESS(R)) {
+    if (H != INVALID_HANDLE_VALUE)
+      CloseHandle(H);
+    DiscardLinkStage(Stage);
+    return R;
+  }
+  FSP_FSCTL_FILE_INFO Published;
+  if (NT_SUCCESS(GetFileInfoFromHandle(Stage, &Published)))
+    *Info = Published;
+  CloseHandle(Stage);
+  BindUpperWriteHandle(Desc, H);
+  RemoveWhiteout(Desc->RelName);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS ResizeOpenedFile(OVL_DESC *Desc, UINT64 Size, BOOLEAN Allocate,
+                                 FSP_FSCTL_FILE_INFO *Info) {
+  if (Desc->LazyWrite && !Desc->UpperExists && !Size) {
+    BOOLEAN RetryOrdinary;
+    NTSTATUS R = MaterializeEmpty(Desc, Allocate, Info, &RetryOrdinary);
+    if (!RetryOrdinary)
+      return R;
+  }
+  NTSTATUS R = EnsureUpperWritableLocked(Desc);
+  if (NT_SUCCESS(R))
+    R = SetBackingSize(Desc->Handle, Size, Allocate);
+  return NT_SUCCESS(R) ? GetFileInfoFromHandle(Desc->Handle, Info) : R;
+}
+
 static NTSTATUS OvlSetFileSize(FSP_FILE_SYSTEM *Fs, PVOID FileContext,
                                UINT64 NewSize, BOOLEAN SetAllocationSize,
                                FSP_FSCTL_FILE_INFO *FileInfo) {
   (void)Fs;
   OVL_DESC *Desc = FileContext;
-  NTSTATUS R = EnsureUpperWritable(Desc);
-  if (!NT_SUCCESS(R))
-    return R;
-
-  if (SetAllocationSize) {
-    FILE_ALLOCATION_INFO AllocInfo;
-    AllocInfo.AllocationSize.QuadPart = (LONGLONG)NewSize;
-    if (!SetFileInformationByHandle(Desc->Handle, FileAllocationInfo,
-                                    &AllocInfo, sizeof(AllocInfo)))
-      return W32Err(GetLastError());
-  } else {
-    FILE_END_OF_FILE_INFO EofInfo;
-    EofInfo.EndOfFile.QuadPart = (LONGLONG)NewSize;
-    if (!SetFileInformationByHandle(Desc->Handle, FileEndOfFileInfo, &EofInfo,
-                                    sizeof(EofInfo)))
-      return W32Err(GetLastError());
-  }
-
-  return GetFileInfoFromHandle(Desc->Handle, FileInfo);
+  if (NewSize > MAXLONGLONG)
+    return STATUS_INVALID_PARAMETER;
+  if (!Desc->LazyWrite)
+    return ResizeOpenedFile(Desc, NewSize, SetAllocationSize, FileInfo);
+  AcquireSRWLockExclusive(&Desc->LazyWriteLock);
+  NTSTATUS R = ResizeOpenedFile(Desc, NewSize, SetAllocationSize, FileInfo);
+  ReleaseSRWLockExclusive(&Desc->LazyWriteLock);
+  return R;
 }
 
 /* Do not interpret an atomic reparse buffer as an EA list. */

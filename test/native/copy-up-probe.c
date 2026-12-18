@@ -718,6 +718,10 @@ int wmain(int argc, wchar_t **argv) {
     free(g_UpperRoot);
     return Result;
   }
+  if (argc == 3 && !wcscmp(argv[1], L"--mounted-lazy-writers"))
+    return TestMountedLazyWriters(argv[2]);
+  if (argc == 3 && !wcscmp(argv[1], L"--measure-native-overwrite"))
+    return LoadEaFunctions() ? MeasureNativeOverwrite(argv[2]) : 150;
   if (argc == 4 && !wcscmp(argv[1], L"--handle-metadata"))
     return TestHandleMetadata(argv[2], !wcscmp(argv[3], L"long"));
   if (argc == 3 && !wcscmp(argv[1], L"--ntfs-link-ea"))
@@ -757,6 +761,12 @@ int wmain(int argc, wchar_t **argv) {
       Result = TestDirectoryReadFailure(TRUE);
       if (!Result)
         Result = TestDirectoryReadFailure(FALSE);
+    } else if (!wcscmp(argv[3], L"overwrite-staged")) {
+      InitializeCriticalSection(&g_CopyUpCs);
+      BOOLEAN UpperHasAcls;
+      Result = QueryVolumeFeatures(g_UpperRoot, &UpperHasAcls, &g_UpperHasStreams, &g_UpperHasEas) ?
+          TestStagedOverwrite() : 3;
+      DeleteCriticalSection(&g_CopyUpCs);
     } else if (!wcscmp(argv[3], L"overwrite-allocation")) {
       Result = TestOverwriteAllocation(FALSE);
     } else if (!wcscmp(argv[3], L"overwrite-full")) {

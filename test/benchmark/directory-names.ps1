@@ -160,6 +160,8 @@ foreach ($caseArm in $caseArms) {
 }
 
 $rows = [Collections.Generic.List[object]]::new()
+$phaseRows = [Collections.Generic.List[object]]::new()
+if ($EntryInit) { . (Join-Path $PSScriptRoot 'directory-phases.ps1') }
 foreach ($workload in @('ascii', 'mixed')) {
     # Use the same name and backing directory for all arms of this workload.
     $entries = [IO.Directory]::CreateDirectory((Join-Path $upper 'entries')).FullName
@@ -197,7 +199,16 @@ foreach ($workload in @('ascii', 'mixed')) {
             }
         }
     }
+    if ($EntryInit) {
+        $phaseSamples = @(Measure-DirectoryPhases $Sdk $WorkDir $probe $workload $scan $lower $upper)
+        foreach ($sample in $phaseSamples) { $phaseRows.Add($sample) }
+    }
     [IO.Directory]::Delete($entries, $true)
 }
 if ($rows.Count -ne (12 * $arms.Count)) { throw 'Incomplete directory names comparisons' }
 $rows | Export-Csv -LiteralPath $ResultPath -NoTypeInformation
+if ($EntryInit) {
+    if ($phaseRows.Count -ne 6) { throw 'Incomplete directory phase traces' }
+    $report = Join-Path (Split-Path -Parent $ResultPath) 'windows-mount-bench.profile-directory-phases.csv'
+    $phaseRows | Export-Csv -LiteralPath $report -NoTypeInformation
+}

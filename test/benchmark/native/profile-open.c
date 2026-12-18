@@ -72,7 +72,12 @@
   X(OpenAllocate, "Open.malloc") \
   X(EnumAllocate, "Enum.malloc") \
   X(EnumTable, "Enum.calloc") \
-  X(EnumBacking, "Enum.backing_query")
+  X(EnumBacking, "Enum.backing_query") \
+  X(EnumPhaseBacking, "DirectoryPhase.backing") \
+  X(EnumPhaseFill, "DirectoryPhase.fill") \
+  X(EnumPhaseFinalize, "DirectoryPhase.finalize") \
+  X(EnumPhaseEmit, "DirectoryPhase.emit") \
+  X(EnumPhaseSnapshot, "DirectoryPhase.snapshot")
 
 #define ENUM(Id, Name) Id,
 typedef enum { PROFILE_BUCKETS(ENUM) BucketCount } BUCKET_ID;
@@ -92,6 +97,10 @@ static PCWSTR DocumentTarget;
 static __declspec(thread) BOOL DocumentCopyContext;
 static volatile LONG Enabled;
 static __declspec(thread) BOOL InOpen, InDirectory;
+#ifdef OVL_PROFILE_DIRECTORY_PHASES
+static __declspec(thread) LONGLONG PhaseFillCalls, PhaseFillTicks;
+static __declspec(thread) BOOL PhaseFinalized;
+#endif
 static __declspec(thread) PCWSTR CallbackName;
 static __declspec(thread) BOOL InSecurityByName;
 #ifdef OVL_PROFILE_SMALL_IO
@@ -218,6 +227,14 @@ static BOOL WINAPI ProfileIoAwait(HANDLE, LPOVERLAPPED, LPDWORD, BOOL);
 #define CreateEventW ProfileIoCreateEvent
 #define GetOverlappedResult ProfileIoAwait
 #endif
+#ifdef OVL_PROFILE_DIRECTORY_PHASES
+static BOOLEAN ProfileDirFill(PVOID *, FSP_FSCTL_DIR_INFO *, PNTSTATUS);
+static VOID ProfileDirFinalize(PVOID *);
+static VOID ProfileDirEmit(PVOID *, PWSTR, PVOID, ULONG, PULONG);
+#define FspFileSystemFillDirectoryBuffer ProfileDirFill
+#define FspFileSystemReleaseDirectoryBuffer ProfileDirFinalize
+#define FspFileSystemReadDirectoryBuffer ProfileDirEmit
+#endif
 #define malloc ProfileMalloc
 #define calloc ProfileCalloc
 #define wmain OverlayMain
@@ -234,6 +251,11 @@ static BOOL WINAPI ProfileIoAwait(HANDLE, LPOVERLAPPED, LPDWORD, BOOL);
 #define SetFileInformationByHandle ProfileSetFileInfo
 #define FspFileSystemCreate ProfileFsCreate
 #include "ovlfs.c"
+#ifdef OVL_PROFILE_DIRECTORY_PHASES
+#undef FspFileSystemReadDirectoryBuffer
+#undef FspFileSystemReleaseDirectoryBuffer
+#undef FspFileSystemFillDirectoryBuffer
+#endif
 #ifdef OVL_PROFILE_SMALL_IO
 #undef GetOverlappedResult
 #undef CreateEventW
@@ -430,6 +452,11 @@ static BOOL WINAPI ProfileAllocation(HANDLE H, FILE_INFO_BY_HANDLE_CLASS Class,
   TIMED_BEGIN;
   BOOL Result = GetFileInformationByHandleEx(H, Class, Data, Size);
   BUCKET_ID Bucket = InDirectory ? EnumBacking : Allocation;
+#ifdef OVL_PROFILE_DIRECTORY_PHASES
+  if (InDirectory && (Class == FileIdBothDirectoryRestartInfo || Class == FileIdBothDirectoryInfo ||
+                      Class == FileFullDirectoryRestartInfo || Class == FileFullDirectoryInfo))
+    Bucket = EnumPhaseBacking;
+#endif
 #ifdef OVL_PROFILE_SMALL_IO
   if (InSmallIo == 2) Bucket = IoWriteExtended;
 #endif
@@ -700,13 +727,52 @@ static void *ProfileCalloc(size_t Count, size_t Size) {
   return Result;
 }
 
+#ifdef OVL_PROFILE_DIRECTORY_PHASES
+static BOOLEAN ProfileDirFill(PVOID *Buffer, FSP_FSCTL_DIR_INFO *Info, PNTSTATUS Result) {
+  LONGLONG Start = InDirectory ? Now() : 0;
+  BOOLEAN Ok = FspFileSystemFillDirectoryBuffer(Buffer, Info, Result);
+  if (Start) {
+    PhaseFillTicks += Now() - Start;
+    ++PhaseFillCalls;
+  }
+  return Ok;
+}
+
+static VOID ProfileDirFinalize(PVOID *Buffer) {
+  LONGLONG Start = InDirectory ? Now() : 0;
+  FspFileSystemReleaseDirectoryBuffer(Buffer);
+  if (Start) {
+    Record(EnumPhaseFinalize, Start);
+    PhaseFinalized = TRUE;
+  }
+}
+
+static VOID ProfileDirEmit(PVOID *Directory, PWSTR Marker, PVOID Buffer, ULONG Length, PULONG Bytes) {
+  LONGLONG Start = InDirectory ? Now() : 0;
+  FspFileSystemReadDirectoryBuffer(Directory, Marker, Buffer, Length, Bytes);
+  Record(EnumPhaseEmit, Start);
+}
+#endif
+
 static NTSTATUS ProfileDirectory(FSP_FILE_SYSTEM *Fs, PVOID Context, PWSTR Pattern,
                                   PWSTR Marker, PVOID Buffer, ULONG Size, PULONG Bytes) {
   LONGLONG Start = Begin();
   InDirectory = !!Start;
+#ifdef OVL_PROFILE_DIRECTORY_PHASES
+  PhaseFillCalls = PhaseFillTicks = 0;
+  PhaseFinalized = FALSE;
+#endif
   NTSTATUS R = OvlReadDirectory(Fs, Context, Pattern, Marker, Buffer, Size, Bytes);
   InDirectory = FALSE;
   Record(CallbackDirectory, Start);
+#ifdef OVL_PROFILE_DIRECTORY_PHASES
+  if (PhaseFinalized)
+    Record(EnumPhaseSnapshot, Start);
+  if (PhaseFillCalls) {
+    InterlockedAdd64(&Profile[EnumPhaseFill].Calls, PhaseFillCalls);
+    InterlockedAdd64(&Profile[EnumPhaseFill].Ticks, PhaseFillTicks);
+  }
+#endif
   return R;
 }
 

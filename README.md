@@ -4,9 +4,9 @@
 
 这是一个基于 [WinFsp](https://winfsp.dev) 实现的 Windows OverlayFS 文件系统。它采用“上层可写 + 下层只读”的架构，类似于 Linux 下的 OverlayFS。
 
-## ⚠️ 警告
+## 测试与反馈
 
-本项目目前处于实验性状态，可能存在问题，请勿用于生产环境，请勿用于保存重要数据，因此造成的损失，概不负责。
+项目已有较完善的测试，覆盖 WinFsp 官方测试套件、多种文件系统组合和便携应用场景，但仍可能存在尚未发现的边界情况。遇到问题欢迎[提交 Issue](https://github.com/TRSSo/WinFsp-OverlayFS/issues/new)，也欢迎[提交 PR](https://github.com/TRSSo/WinFsp-OverlayFS/pulls)贡献修复或补充测试。
 
 ## 核心语义
 

@@ -4,9 +4,9 @@
 
 A Windows overlay filesystem built on [WinFsp](https://winfsp.dev). Like Linux OverlayFS, it combines a writable upper layer with a read-only lower layer.
 
-## Warning
+## Testing and feedback
 
-This project is experimental. Do not use it in production or to store important data. The project assumes no responsibility for resulting data loss.
+The project has extensive test coverage, including the official WinFsp test suite, multiple filesystem combinations, and portable app scenarios. Some edge cases may still be undiscovered. If you encounter a problem, please [open an issue](https://github.com/TRSSo/WinFsp-OverlayFS/issues/new). [Pull requests](https://github.com/TRSSo/WinFsp-OverlayFS/pulls) with fixes or additional tests are welcome.
 
 ## Core semantics
 

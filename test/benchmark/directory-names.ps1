@@ -1,5 +1,6 @@
-# Compare only the name set, not streaming, buffer size, or backing I/O.
-param([string] $Sdk, [string] $WorkDir, [string] $ResultPath)
+# Isolate name storage or entry initialization; don't change backing I/O or snapshots.
+param([string] $Sdk, [string] $WorkDir, [string] $ResultPath,
+      [switch] $EntryInit)
 $ErrorActionPreference = 'Stop'
 $null = [IO.Directory]::CreateDirectory($WorkDir)
 $sourceDir = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../../src')).Path
@@ -10,59 +11,70 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not build directory names probe' }
 $implementation = [IO.File]::ReadAllText((Join-Path $sourceDir 'directory-query.inc')).Replace([string][char]13, '')
 function Replace-VariantAnchor([string] $Source, [string] $Anchor, [string] $Replacement) {
     if ([regex]::Matches($Source, [regex]::Escape($Anchor)).Count -ne 1) {
-        throw "Update the directory names variant for its production baseline: $Anchor"
+        throw "Update the directory variant for its production baseline: $Anchor"
     }
     $Source.Replace($Anchor, $Replacement)
 }
-$variant = Replace-VariantAnchor $implementation 'char Seen = NameSetInsert(Set, Name);' 'char Seen = Set ? NameSetInsert(Set, Name) : 0;'
-$variant = Replace-VariantAnchor $variant '  if (NT_SUCCESS(R) && HasMarkers) {' @'
-  if (NT_SUCCESS(R) && HasMarkers && !Set)
-    return STATUS_NOT_SUPPORTED;
-  if (NT_SUCCESS(R) && HasMarkers) {
+$variants = @{ stock = $implementation }
+if ($EntryInit) {
+    # WinFsp v2.2 AddDirInfo copies exactly Size bytes, then advances by
+    # the aligned length. The output header is initialized and the name
+    # bytes contributing to Size are written separately by memcpy.
+    $variants['header-only'] = Replace-VariantAnchor $implementation 'memset(Di, 0, sizeof DiBuf);' `
+        'memset(Di, 0, FIELD_OFFSET(FSP_FSCTL_DIR_INFO, FileNameBuf));'
+    $arms = @('stock', 'header-only')
+} else {
+    $variant = Replace-VariantAnchor $implementation 'char Seen = NameSetInsert(Set, Name);' 'char Seen = Set ? NameSetInsert(Set, Name) : 0;'
+    $variant = Replace-VariantAnchor $variant '  if (NT_SUCCESS(R) && HasMarkers) {' @'
+      if (NT_SUCCESS(R) && HasMarkers && !Set)
+        return STATUS_NOT_SUPPORTED;
+      if (NT_SUCCESS(R) && HasMarkers) {
 '@
-$variant = Replace-VariantAnchor $variant '    if (!NameSetInit(&Set, 256)) {' @'
-    /* Synthetic benchmark only: never ship this variant. */
-    if (Desc->RelName[0] && Desc->RelName[1]) {
-      if (wcscmp(Desc->RelName, L"\\entries") || !Desc->UpperExists || HasLowerDirectory(Desc))
-        R = STATUS_NOT_SUPPORTED;
-      else
-        R = OvlEnumLayer(Desc->UpperPath, TRUE, NULL, &Desc->DirBuffer, &R);
-    } else if (!NameSetInit(&Set, 256)) {
+    $variant = Replace-VariantAnchor $variant '    if (!NameSetInit(&Set, 256)) {' @'
+        /* Synthetic benchmark only: never ship this variant. */
+        if (Desc->RelName[0] && Desc->RelName[1]) {
+          if (wcscmp(Desc->RelName, L"\\entries") || !Desc->UpperExists || HasLowerDirectory(Desc))
+            R = STATUS_NOT_SUPPORTED;
+          else
+            R = OvlEnumLayer(Desc->UpperPath, TRUE, NULL, &Desc->DirBuffer, &R);
+        } else if (!NameSetInit(&Set, 256)) {
 '@
 
-# The compact candidate is built from a scratch copy and never shipped.
-$names = [IO.File]::ReadAllText((Join-Path $sourceDir 'directory-names.inc')).Replace([string][char]13, '')
-$helpers = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'directory-names-compact.inc') -Raw
-$compact = Replace-VariantAnchor $names 'static PWSTR NameSetStore' ($helpers + [Environment]::NewLine + 'static PWSTR NameSetStore')
-$compact = Replace-VariantAnchor $compact '  SIZE_T Chars = wcslen(Name) + 1;' @'
-  SIZE_T Length = 0;
-  USHORT CharacterBits = 0;
-  for (; Name[Length]; ++Length)
-    CharacterBits |= (USHORT)Name[Length];
-  BOOLEAN Ascii = CharacterBits < 0x80;
-  SIZE_T Chars = Ascii ? 1 + (Length + 2) / 2 : Length + 1;
+    # The compact candidate is built from a scratch copy and never shipped.
+    $names = [IO.File]::ReadAllText((Join-Path $sourceDir 'directory-names.inc')).Replace([string][char]13, '')
+    $helpers = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'directory-names-compact.inc') -Raw
+    $compact = Replace-VariantAnchor $names 'static PWSTR NameSetStore' ($helpers + [Environment]::NewLine + 'static PWSTR NameSetStore')
+    $compact = Replace-VariantAnchor $compact '  SIZE_T Chars = wcslen(Name) + 1;' @'
+      SIZE_T Length = 0;
+      USHORT CharacterBits = 0;
+      for (; Name[Length]; ++Length)
+        CharacterBits |= (USHORT)Name[Length];
+      BOOLEAN Ascii = CharacterBits < 0x80;
+      SIZE_T Chars = Ascii ? 1 + (Length + 2) / 2 : Length + 1;
 '@
-$compact = Replace-VariantAnchor $compact '  memcpy(Stored, Name, Chars * sizeof(WCHAR));' @'
-  if (Ascii) {
-    *Stored = 0;
-    BYTE *Key = (BYTE *)(Stored + 1);
-    for (SIZE_T Index = 0; Index < Length; ++Index)
-      Key[Index] = (BYTE)FoldDirectoryChar(Name[Index]);
-    Key[Length] = 0;
-  } else {
-    memcpy(Stored, Name, Chars * sizeof(WCHAR));
-  }
+    $compact = Replace-VariantAnchor $compact '  memcpy(Stored, Name, Chars * sizeof(WCHAR));' @'
+      if (Ascii) {
+        *Stored = 0;
+        BYTE *Key = (BYTE *)(Stored + 1);
+        for (SIZE_T Index = 0; Index < Length; ++Index)
+          Key[Index] = (BYTE)FoldDirectoryChar(Name[Index]);
+        Key[Length] = 0;
+      } else {
+        memcpy(Stored, Name, Chars * sizeof(WCHAR));
+      }
 '@
-$compact = Replace-VariantAnchor $compact 'ULONG j = NameHash(e)' 'ULONG j = StoredNameHash(e)'
-$compact = Replace-VariantAnchor $compact 'if (SameDirectoryName(e, Name))' 'if (SameStoredName(e, Name))'
+    $compact = Replace-VariantAnchor $compact 'ULONG j = NameHash(e)' 'ULONG j = StoredNameHash(e)'
+    $compact = Replace-VariantAnchor $compact 'if (SameDirectoryName(e, Name))' 'if (SameStoredName(e, Name))'
 
-$arms = @('stock', 'no-nameset', 'compact')
+    $variants['no-nameset'] = $variant
+    $variants['compact'] = $implementation
+    $arms = @('stock', 'no-nameset', 'compact')
+}
 $servers = @{}
 foreach ($arm in $arms) {
     $dir = [IO.Directory]::CreateDirectory((Join-Path $WorkDir "src-$arm")).FullName
     Copy-Item -LiteralPath (Join-Path $sourceDir 'ovlfs.c') -Destination $dir
-    $query = if ($arm -eq 'no-nameset') { $variant } else { $implementation }
-    [IO.File]::WriteAllText((Join-Path $dir 'directory-query.inc'), $query)
+    [IO.File]::WriteAllText((Join-Path $dir 'directory-query.inc'), $variants[$arm])
     $exe = Join-Path $WorkDir "directory-$arm.exe"
     if ($arm -eq 'compact') {
         [IO.File]::WriteAllText((Join-Path $dir 'directory-names.inc'), $compact)
@@ -100,7 +112,14 @@ foreach ($name in @('shadow.txt', $lowerAccent, $decomposed, 'hidden.txt')) {
     [IO.File]::WriteAllText((Join-Path $lowerMerged $name), 'lower')
 }
 
-foreach ($caseArm in @('stock', 'compact')) {
+$caseArms = if ($EntryInit) { @('stock', 'header-only') } else { @('stock', 'compact') }
+$longName = ('x' * 249) + [char]0x03C9 + '.txt'
+$longFile = Join-Path $upper $longName
+[IO.File]::WriteAllText($longFile, 'long name with visible metadata')
+$longTime = [datetime]::new(2020, 3, 4, 12, 0, 0, [DateTimeKind]::Utc)
+[IO.File]::SetLastWriteTimeUtc($longFile, $longTime)
+[IO.File]::SetAttributes($longFile, 'Hidden, Archive')
+foreach ($caseArm in $caseArms) {
     $tag = "directory-case-$caseArm"
     $caseMount = Join-Path $root $tag
     [IO.File]::WriteAllText((Join-Path $upper 'ready.txt'), 'ready')
@@ -108,6 +127,13 @@ foreach ($caseArm in @('stock', 'compact')) {
     $server = Start-Filesystem $servers[$caseArm] @('-l', $lower, '-u', $upper, '-m', $tag)
     try {
         Wait-Path $ready $server
+        $longEntry = @([IO.DirectoryInfo]::new($caseMount).GetFiles() | Where-Object Name -ceq $longName)
+        if ($longEntry.Count -ne 1 -or $longEntry[0].Length -ne [IO.FileInfo]::new($longFile).Length -or
+            $longEntry[0].LastWriteTimeUtc -ne $longTime -or
+            !($longEntry[0].Attributes -band [IO.FileAttributes]::Hidden)) {
+            throw "Long directory entry metadata changed in $caseArm"
+        }
+        Write-Host "DIR-ENTRY-METADATA $caseArm verified 254-character UTF-16 name, size, hidden bit and time"
         foreach ($mode in @('ordinary', 'sensitive')) {
             $files = @([IO.Directory]::GetFiles((Join-Path $caseMount $mode)) | ForEach-Object { [IO.Path]::GetFileName($_) })
             $accent = ([string][char]0xE9) + 'tage.txt'
@@ -173,5 +199,5 @@ foreach ($workload in @('ascii', 'mixed')) {
     }
     [IO.Directory]::Delete($entries, $true)
 }
-if ($rows.Count -ne 36) { throw 'Incomplete directory names comparisons' }
+if ($rows.Count -ne (12 * $arms.Count)) { throw 'Incomplete directory names comparisons' }
 $rows | Export-Csv -LiteralPath $ResultPath -NoTypeInformation

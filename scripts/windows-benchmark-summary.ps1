@@ -105,6 +105,8 @@ function Add-WindowsBenchmarkSummary($Lines, [string] $Directory, [hashtable] $I
     }
 
     $specs = [ordered]@{
+        'directory-entry-init' = @{ Title = '100,000 upper NTFS names: full scratch clear vs directory header only'; Keys = @('workload', 'arm'); Metrics = [ordered]@{
+            'Validated names' = 'entries'; 'First ms' = 'first_ms'; 'Full ms' = 'full_ms'; 'Overlay peak working set growth MiB' = 'peak_ws_growth_mib' } }
         'directory-names' = @{ Title = '100,000 upper NTFS names: stock, compact keys, and bypass control'; Keys = @('workload', 'arm'); Metrics = [ordered]@{
             'Validated names' = 'entries'; 'First ms' = 'first_ms'; 'Full ms' = 'full_ms'; 'Overlay peak working set growth MiB' = 'peak_ws_growth_mib' } }
         'large-directory' = @{ Title = '100,000-entry directory: time to first visible entry and full scan'; Keys = @('arm'); Metrics = [ordered]@{

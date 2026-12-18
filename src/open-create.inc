@@ -586,6 +586,11 @@ static NTSTATUS PublishStagedOverwrite(OVL_DESC *Desc, UINT32 Attr, UINT64 Alloc
     return R;
   HANDLE H = INVALID_HANDLE_VALUE;
   R = OverwriteBacking(Desc, Stage, Attr, FALSE, Allocation, NULL, 0, &H);
+  /* A write-only caller handle can deny metadata queries. Use the private
+     staging handle, which already requests FILE_READ_ATTRIBUTES, before
+     committing so a query failure cannot publish an empty replacement. */
+  if (NT_SUCCESS(R))
+    R = GetFileInfoFromHandle(Stage, Info);
   if (NT_SUCCESS(R)) {
     R = RenameUpperHandle(Stage, Desc->UpperPath, FALSE);
     /* A concurrent ordinary copy-up may have won. Do not replace it using
@@ -598,13 +603,18 @@ static NTSTATUS PublishStagedOverwrite(OVL_DESC *Desc, UINT32 Attr, UINT64 Alloc
     DiscardLinkStage(Stage);
     return R;
   }
+  /* Refresh the change time after rename when the backing provider allows
+     it. We have validated the pre-publication information above. */
+  FSP_FSCTL_FILE_INFO Published;
+  if (NT_SUCCESS(GetFileInfoFromHandle(Stage, &Published)))
+    *Info = Published;
   CloseHandle(Stage);
   CloseHandle(Desc->Handle);
   Desc->Handle = H;
   Desc->UpperExists = TRUE;
   Desc->PendingOverwrite = FALSE;
   RemoveWhiteout(Desc->RelName);
-  return GetFileInfoFromHandle(H, Info);
+  return STATUS_SUCCESS;
 }
 
 static NTSTATUS OvlOverwriteEx(FSP_FILE_SYSTEM *Fs, PVOID Context, UINT32 Attr,

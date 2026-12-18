@@ -66,6 +66,11 @@ static int GetAttr(const char *Path, struct fuse_stat *St, struct fuse_file_info
   return 0;
 }
 
+static int Open(const char *Path, struct fuse_file_info *Fi) {
+  (void)Fi;
+  return strcmp(Path, "/metrics.txt") ? -ENOENT : 0;
+}
+
 static int Read(const char *Path, char *Out, size_t Size, fuse_off_t Offset, struct fuse_file_info *Fi) {
   (void)Fi;
   char Data[128];
@@ -138,6 +143,7 @@ int main(int Argc, char **Argv) {
   struct fuse_operations Ops = {0};
   Ops.init = Init;
   Ops.getattr = GetAttr;
+  Ops.open = Open;
   Ops.read = Read;
   Ops.readdir = ReadDir;
   Ops.statfs = StatFs;

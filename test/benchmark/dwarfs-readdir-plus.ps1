@@ -50,6 +50,11 @@ if ($readdir -ne 1 -or $matches.Count -ne $expected.Count -or !$seen.SetEquals([
     throw 'DwarFS trace did not observe one metadata fallback per enumerated file'
 }
 
+$traceReport = Join-Path (Split-Path -Parent $ResultPath) 'windows-mount-bench.profile-dwarfs-readdir-trace.csv'
+[pscustomobject]@{
+    arm = 'pinned-dwarfs'; entries = $expected.Count; readdir = $readdir; getattr = $matches.Count; unique = $seen.Count
+} | Export-Csv -LiteralPath $traceReport -NoTypeInformation
+
 $fuseExe = Join-Path $WorkDir 'readdir-plus.exe'
 & cl.exe /nologo /utf-8 /O2 /W3 /I (Join-Path $Sdk 'inc/fuse3') /I (Join-Path $Sdk 'inc') `
     (Join-Path $PSScriptRoot 'native/readdir-plus.c') "/Fo:$(Join-Path $WorkDir 'readdir-plus.obj')" `

@@ -117,6 +117,8 @@ function Add-WindowsBenchmarkSummary($Lines, [string] $Directory, [hashtable] $I
             'Validated names' = 'entries'; 'First ms' = 'first_ms'; 'Full ms' = 'full_ms'; 'Overlay peak working set growth MiB' = 'peak_ws_growth_mib' } }
         'directory-names' = @{ Title = '100,000 upper NTFS names: uncached baseline, compact keys, and bypass control'; Keys = @('workload', 'arm'); Metrics = [ordered]@{
             'Validated names' = 'entries'; 'First ms' = 'first_ms'; 'Full ms' = 'full_ms'; 'Overlay peak working set growth MiB' = 'peak_ws_growth_mib' } }
+        'dwarfs-readdir-trace' = @{ Title = 'Pinned DwarFS debug trace on an isolated directory'; Keys = @('arm'); Metrics = [ordered]@{
+            'Validated names' = 'entries'; 'Readdir calls' = 'readdir'; 'Child getattr calls' = 'getattr'; 'Distinct children queried' = 'unique' } }
         'fuse-readdir-plus' = @{ Title = 'Controlled WinFsp FUSE3 fixture: readdir-plus capability, not a patched DwarFS'; Keys = @('arm'); Metrics = [ordered]@{
             'Validated names and sizes' = 'entries'; 'Child getattr calls' = 'getattr'; 'First ms' = 'first_ms'; 'Full ms' = 'full_ms' } }
         'dwarfs-directory-hash' = @{ Title = 'DwarFS large directories: direct control and paired hash-cache comparison'; Keys = @('pair', 'arm'); Metrics = [ordered]@{

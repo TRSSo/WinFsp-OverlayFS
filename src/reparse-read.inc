@@ -391,6 +391,8 @@ static NTSTATUS CheckLinkParents(PCWSTR Name, PUINT32 Index, PSIZE_T Checked) {
   PCWSTR First = *Name ? wcschr(Name + 1, L'\\') : NULL;
   if (!First)
     return STATUS_SUCCESS;
+  if (g_BatchUpperParents && TryUpperParentChain(Name, First))
+    return STATUS_SUCCESS;
   PWSTR Copy = StrDup(Name);
   if (!Copy)
     return STATUS_NO_MEMORY;

@@ -36,7 +36,7 @@ function Measure-DirectoryPhases([string] $Sdk, [string] $WorkDir, [string] $Pro
       DirectoryDetailEnd(EnumPhaseConvert, ConvertStart);
       R = FillLayerEntry
 '@
-                $query = Replace-VariantAnchor $query $convertAnchor $convertProbe
+                $query = Replace-VariantAnchor $query ($convertAnchor.Replace([string][char]13, '')) ($convertProbe.Replace([string][char]13, ''))
                 [IO.File]::WriteAllText((Join-Path $scratch 'directory-query.inc'), $query)
                 $includes += @('/DOVL_PROFILE_DIRECTORY_DETAIL', '/I', $scratch)
             }

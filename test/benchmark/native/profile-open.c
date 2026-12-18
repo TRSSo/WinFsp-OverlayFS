@@ -236,7 +236,7 @@ static BOOL WINAPI ProfileIoAwait(HANDLE, LPOVERLAPPED, LPDWORD, BOOL);
 #ifdef OVL_PROFILE_DIRECTORY_PHASES
 static BOOLEAN ProfileDirFill(PVOID *, FSP_FSCTL_DIR_INFO *, PNTSTATUS);
 static VOID ProfileDirFinalize(PVOID *);
-static VOID ProfileDirEmit(PVOID *, PWSTR, PVOID, ULONG, PULONG);
+static VOID ProfileDirEmit(PVOID *, PCWSTR, PVOID, ULONG, PULONG);
 #define FspFileSystemFillDirectoryBuffer ProfileDirFill
 #define FspFileSystemReleaseDirectoryBuffer ProfileDirFinalize
 #define FspFileSystemReadDirectoryBuffer ProfileDirEmit
@@ -765,7 +765,7 @@ static VOID ProfileDirFinalize(PVOID *Buffer) {
   }
 }
 
-static VOID ProfileDirEmit(PVOID *Directory, PWSTR Marker, PVOID Buffer, ULONG Length, PULONG Bytes) {
+static VOID ProfileDirEmit(PVOID *Directory, PCWSTR Marker, PVOID Buffer, ULONG Length, PULONG Bytes) {
   LONGLONG Start = InDirectory ? Now() : 0;
   FspFileSystemReadDirectoryBuffer(Directory, Marker, Buffer, Length, Bytes);
   Record(EnumPhaseEmit, Start);

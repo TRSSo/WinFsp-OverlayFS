@@ -52,8 +52,7 @@ function Trace-Save([string] $Arm, [string] $Phase, [int] $Round, [string] $Uppe
     $ack = [Threading.EventWaitHandle]::new($false, 'AutoReset', $ackName)
     $state = $app = $null
     try {
-        $mode = if ($Arm -like '*-lazy') { 'lazy-write' }
-                elseif ($Arm -eq 'memfs-batch-upper') { 'batch-upper' } else { 'default' }
+        $mode = if ($Arm -eq 'memfs-batch-upper') { 'batch-upper' } else { 'default' }
         $profileArgs = if ($LazyOnly) { @("--profile-document=$documentPath", $cmd, $ackName, $capture) }
                        else { @("--profile-names=$nameCapture", $cmd, $ackName, $capture) }
         $state = New-PortableMount $mode $tag -UpperPath $Upper -ProfileExe $profile -ProfileArgs $profileArgs
@@ -97,7 +96,7 @@ function Trace-Save([string] $Arm, [string] $Phase, [int] $Round, [string] $Uppe
                 lazy_opens = [long]($profileRows | Where-Object category -eq 'Open.document_lazy').calls
                 copied_bytes = [long]($profileRows | Where-Object category -eq 'Copy.document_data').bytes
             }
-            if ($row.lazy_opens -gt $row.write_opens -or ($mode -eq 'default' -and $row.lazy_opens)) {
+            if ($row.lazy_opens -gt $row.write_opens) {
                 throw "$tag inconsistent document open counters"
             }
             $lazyRows.Add($row)
@@ -212,7 +211,7 @@ function Trace-Save([string] $Arm, [string] $Phase, [int] $Round, [string] $Uppe
 }
 
 if ($LazyOnly) {
-    $arms = @('ntfs-default', 'ntfs-lazy', 'memfs-default', 'memfs-lazy')
+    $arms = @('ntfs-default', 'memfs-default')
     foreach ($round in 1..3) {
         for ($slot = 0; $slot -lt $arms.Count; ++$slot) {
             $arm = $arms[($round - 1 + $slot) % $arms.Count]
@@ -225,7 +224,7 @@ if ($LazyOnly) {
             }
         }
     }
-    if ($lazyRows.Count -ne 12) { throw 'Incomplete portable lazy Save comparison' }
+    if ($lazyRows.Count -ne 6) { throw 'Incomplete portable first Save copy-up trace' }
     $lazyRows | Export-Csv -LiteralPath $ResultPath -NoTypeInformation
     return
 }

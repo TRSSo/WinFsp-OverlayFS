@@ -11,18 +11,8 @@ function Assert-CopyUpUnsupported([string] $Case, [scriptblock] $Operation) {
     throw "Unrepresentable metadata did not block copy-up: $Case"
 }
 
-# Stock WinFsp passthrough provides persistent ACLs, but not ADS or EA.
-function Assert-RestrictedBackingContent([string] $Path, [string] $Expected) {
-    # A mounted writer may still be closing when we open the native backing file.
-    $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
-    $reader = [IO.StreamReader]::new([IO.File]::Open($Path, 'Open', 'Read', $share))
-    try {
-        if ($reader.ReadToEnd() -cne $Expected) { throw "Unexpected restricted upper content: $Path" }
-    } finally {
-        $reader.Dispose()
-    }
-}
 
+# Stock WinFsp passthrough provides persistent ACLs, but not ADS or EA.
 function Test-RestrictedUpper {
     if ([IO.DriveInfo]::GetDrives().Name -contains 'P:\') { throw 'Test drive P: is already occupied' }
     $fixture = Join-Path $root 'restricted-upper'
@@ -70,9 +60,19 @@ function Test-RestrictedUpper {
             if ($LASTEXITCODE -ne 0) { throw "Restricted upper capability check failed: $LASTEXITCODE" }
             foreach ($name in @('with-stream', 'with-ea')) {
                 Assert-Content $mount $name $name
-                Assert-CopyUpUnsupported $name {
-                    $handle = [IO.File]::Open((Join-Path $mount $name), [IO.FileMode]::Open, [IO.FileAccess]::Write)
+                $path = Join-Path $mount $name
+                $handle = [IO.FileStream]::new($path, 'Open', 'Write', 'ReadWrite', 1)
+                try {
+                    if ([IO.File]::Exists((Join-Path $backing $name))) {
+                        throw "Write-only Open published an upper file: $name"
+                    }
+                    Assert-CopyUpUnsupported "$name/first write" { $handle.WriteByte(88) }
+                } finally {
                     $handle.Dispose()
+                }
+                # Read/write requests stay on the eager path and still fail at Open.
+                Assert-CopyUpUnsupported "$name/read-write open" {
+                    [IO.File]::Open($path, 'Open', 'ReadWrite', 'ReadWrite').Dispose()
                 }
                 if ([IO.File]::Exists((Join-Path $backing $name))) {
                     throw "Failed copy-up published an upper file: $name"
@@ -109,7 +109,7 @@ function Test-RestrictedUpper {
             if ($LASTEXITCODE -ne 0) { throw 'Failed copy-up modified the lower directory EA' }
 
             [IO.File]::WriteAllText((Join-Path $mount 'dir-plain\new.txt'), 'upper child')
-            Assert-RestrictedBackingContent (Join-Path $backing 'dir-plain\new.txt') 'upper child'
+            Assert-SharedBackingContent (Join-Path $backing 'dir-plain\new.txt') 'upper child'
             Assert-Content $mount 'dir-plain\child.txt' 'dir-plain'
             if ([IO.File]::Exists((Join-Path $lower 'dir-plain\new.txt'))) {
                 throw 'Creating a child modified the lower directory'
@@ -122,7 +122,7 @@ function Test-RestrictedUpper {
             }
 
             [IO.File]::AppendAllText((Join-Path $mount 'plain'), ' updated')
-            Assert-RestrictedBackingContent (Join-Path $backing 'plain') 'plain updated'
+            Assert-SharedBackingContent (Join-Path $backing 'plain') 'plain updated'
             Assert-Content $lower 'plain' 'plain'
             foreach ($name in @('hide-a', 'hide-b')) {
                 [IO.File]::Delete((Join-Path $mount $name))

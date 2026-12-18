@@ -21,7 +21,6 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not build the copy-up profiler' }
 
 $rounds = 5
 $layouts = [ordered]@{
-    'flow-truncate-write' = @{ Mode = 'Truncate'; Access = 'Write'; Length = 0; Resize = $false; Offset = 0 }
     'flow-shrink-write' = @{ Mode = 'Open'; Access = 'ReadWrite'; Length = 8MB; Resize = $true; Offset = 8MB - 64 }
     'flow-extend-write' = @{ Mode = 'Open'; Access = 'ReadWrite'; Length = 17MB; Resize = $true; Offset = 17MB - 64 }
     'flow-partial-write' = @{ Mode = 'Open'; Access = 'ReadWrite'; Length = 16MB; Resize = $false; Offset = 4MB }
@@ -34,7 +33,6 @@ $layouts = [ordered]@{
     'flow-lazy-shrink-write' = @{ Mode = 'Open'; Access = 'Write'; Length = 8MB; Resize = $true; Offset = 8MB - 64; Lazy = $true }
     'flow-lazy-delete-share' = @{ Mode = 'Open'; Access = 'Write'; Share = 'ReadWrite, Delete'; Length = 16MB; Resize = $false; Offset = $null; Lazy = $true; Eager = $true; NoIo = $true }
     'flow-lazy-readable' = @{ Mode = 'Open'; Access = 'ReadWrite'; Length = 16MB; Resize = $false; Offset = $null; Lazy = $true; Eager = $true }
-    'flow-retained-reader' = @{ Length = 16MB; Retained = $true }
     'flow-lazy-retained-reader' = @{ Length = 16MB; Retained = $true; Lazy = $true }
 }
 $cases = @('read-only', 'read-write-close', 'timestamp', 'truncate-existing', 'native-overwrite') + @($layouts.Keys)
@@ -89,7 +87,6 @@ function Measure-CopyOpen([string] $Pair, [string] $Lower, [string] $Upper) {
         $times = [Collections.Generic.List[double]]::new()
         try {
             $options = @('-l', $Lower, '-u', $backing, '-m', $tag)
-            if ($layouts[$operation].Lazy) { $options += '--lazy-write-copy-up' }
             $process = Start-Filesystem $profile ($options + @($beginName, $ackName, $csv))
             Wait-Path $ready $process
             $null = $command.Set()
@@ -163,7 +160,7 @@ function Measure-CopyOpen([string] $Pair, [string] $Lower, [string] $Upper) {
         if (!$copy -or 'bytes' -notin $copy.PSObject.Properties.Name) { throw "$tag missing copy counters" }
         $bytes = [long]$copy.bytes
         $writes = [long]$copy.calls
-        if ($operation -in @('read-only', 'native-overwrite', 'flow-lazy-truncate-write', 'flow-lazy-write-close') -and
+        if ($operation -in @('read-only', 'native-overwrite', 'truncate-existing', 'flow-lazy-truncate-write', 'flow-lazy-write-close') -and
             ($bytes -or $writes)) {
             throw "$tag copied old data: $bytes bytes in $writes writes"
         }
@@ -171,7 +168,7 @@ function Measure-CopyOpen([string] $Pair, [string] $Lower, [string] $Upper) {
             throw "$tag unexpected copy traffic from overlapping writers: $bytes"
         }
         if ($operation -in @('flow-lazy-partial-write', 'flow-lazy-two-writers', 'flow-lazy-shrink-write',
-                            'flow-lazy-delete-share', 'flow-lazy-readable', 'flow-retained-reader',
+                            'flow-lazy-delete-share', 'flow-lazy-readable',
                             'flow-lazy-retained-reader') -and $bytes -ne 16MB) {
             throw "$tag expected one full copy, got $bytes bytes"
         }
@@ -228,12 +225,25 @@ function Measure-CopyOpen([string] $Pair, [string] $Lower, [string] $Upper) {
     }
 }
 
+function Assert-MountedWriteOpenError([string] $Path, [int] $Expected) {
+    $opened = $null
+    $code = 0
+    try {
+        $opened = [IO.File]::Open($Path, 'Open', 'Write', 'ReadWrite')
+    } catch {
+        $code = $_.Exception.GetBaseException().HResult -band 0xffff
+    } finally {
+        if ($opened) { $opened.Dispose() }
+    }
+    if ($code -ne $Expected) { throw "Expected write-open error $Expected, got $code for $Path" }
+}
+
 function Test-LazyLowCapacity([string] $Lower, [string] $Upper) {
     $tag = 'lazy-capacity-check'
     $mount = Join-Path $root $tag
     $mounted = Join-Path $mount 'lazy-failure.bin'
     $backing = Join-Path $Upper 'lazy-failure.bin'
-    $server = Start-Filesystem $OverlayPath @('-l', $Lower, '-u', $Upper, '-m', $tag, '--lazy-write-copy-up')
+    $server = Start-Filesystem $OverlayPath @('-l', $Lower, '-u', $Upper, '-m', $tag)
     try {
         Wait-Path $mounted $server
         $handle = [IO.FileStream]::new($mounted, 'Open', 'Write', 'ReadWrite', 1)
@@ -269,6 +279,32 @@ $disk = [IO.Directory]::CreateDirectory((Join-Path $WorkDir 'disk-upper')).FullN
 $diskDwarfs = [IO.Directory]::CreateDirectory((Join-Path $WorkDir 'dwarfs-upper')).FullName
 Measure-CopyOpen 'ntfs-ntfs' $seed $disk
 
+# A deny ACE on an otherwise ordinary lower file must still fail at Open.
+$deniedLower = [IO.Directory]::CreateDirectory((Join-Path $WorkDir 'denied-lower')).FullName
+$deniedUpper = [IO.Directory]::CreateDirectory((Join-Path $WorkDir 'denied-upper')).FullName
+$deniedFile = Join-Path $deniedLower 'denied.bin'
+[IO.File]::WriteAllText((Join-Path $deniedLower 'ready.txt'), 'ready')
+[IO.File]::WriteAllText($deniedFile, 'lower data')
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+try {
+    $acl = Get-Acl -LiteralPath $deniedFile
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($identity.User, 'WriteData', 'Deny'))
+    Set-Acl -LiteralPath $deniedFile -AclObject $acl
+} finally { $identity.Dispose() }
+Assert-MountedWriteOpenError $deniedFile 5
+$deniedTag = 'copy-open-acl'
+$deniedMount = Join-Path $root $deniedTag
+$deniedProcess = Start-Filesystem $OverlayPath @('-l', $deniedLower, '-u', $deniedUpper, '-m', $deniedTag)
+try {
+    Wait-Path (Join-Path $deniedMount 'ready.txt') $deniedProcess
+    Assert-MountedWriteOpenError (Join-Path $deniedMount 'denied.bin') 5
+    if ([IO.File]::Exists((Join-Path $deniedUpper 'denied.bin'))) {
+        throw 'An ACL-denied write open published an upper file'
+    }
+} finally { Stop-Filesystem $deniedProcess }
+Wait-Path (Join-Path $deniedMount 'ready.txt') $null -Unmounted
+Write-Host 'PASS default lazy path: write denied at Open by the lower DACL / NTFS-NTFS'
+
 # Size-zero materialization must retain named streams and EAs.
 $metadataName = 'lazy-metadata.bin'
 $metadataLower = Join-Path $seed $metadataName
@@ -279,9 +315,15 @@ Set-Content -LiteralPath $metadataLower -Stream 'keep' -Value 'retained ADS' -No
 if ($LASTEXITCODE -ne 0) { throw 'Could not seed lazy overwrite EAs' }
 $metadataTag = 'copy-open-lazy-metadata'
 $metadataPath = Join-Path (Join-Path $root $metadataTag) $metadataName
-$metadataProcess = Start-Filesystem $OverlayPath @('-l', $seed, '-u', $metadataUpper, '-m', $metadataTag, '--lazy-write-copy-up')
+$metadataProcess = Start-Filesystem $OverlayPath @('-l', $seed, '-u', $metadataUpper, '-m', $metadataTag)
 try {
     Wait-Path $metadataPath $metadataProcess
+    $reader = [IO.File]::Open($metadataPath, 'Open', 'Read', 'Read')
+    try { Assert-MountedWriteOpenError $metadataPath 32 }
+    finally { $reader.Dispose() }
+    if ([IO.File]::Exists((Join-Path $metadataUpper $metadataName))) {
+        throw 'A sharing-denied write open published an upper file'
+    }
     [IO.File]::Open($metadataPath, 'Truncate', 'Write', 'ReadWrite').Dispose()
 } finally { Stop-Filesystem $metadataProcess }
 Wait-Path $metadataPath $null -Unmounted
@@ -292,7 +334,7 @@ if ($LASTEXITCODE -ne 0 -or [IO.FileInfo]::new($metadataBacking).Length -ne 0 -o
     (Get-FileHash -LiteralPath $metadataLower).Hash -ne $digest) {
     throw 'Lazy zero-size materialization changed ADS, EAs or original data'
 }
-Write-Host 'PASS lazy size-zero materialization preserves ADS and EAs / NTFS-NTFS'
+Write-Host 'PASS default lazy path: sharing denied at Open, size-zero preserves ADS and EAs / NTFS-NTFS'
 $lower = Join-Path $root 'copy-open-lower'
 $lowerReady = Join-Path $lower 'ready.txt'
 $process = Start-Filesystem $Dwarfs @($image, 'copy-open-lower', '-o', 'case_insensitive')

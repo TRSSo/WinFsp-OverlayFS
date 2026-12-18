@@ -63,7 +63,8 @@ try {
     Assert-OverlayUsage -ExpectedExitCode 2 -Arguments @()
     Assert-OverlayUsage -ExpectedExitCode 2 -Arguments @('-u')
     Assert-OverlayUsage -ExpectedExitCode 2 -Arguments @('--not-an-option', 'unused')
-    $cases = 4
+    Assert-OverlayUsage -ExpectedExitCode 2 -Arguments @('--lazy-write-copy-up', '-h')
+    $cases = 5
     foreach ($option in @('-i', '-t', '-d')) {
         Assert-OverlayUsage -ExpectedExitCode 2 -Arguments @($option)
         $sentinelExit = if ($option -eq '-t') { 2 } else { 0 }

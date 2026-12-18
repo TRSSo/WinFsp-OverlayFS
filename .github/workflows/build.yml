@@ -41,7 +41,7 @@ jobs:
       shell: pwsh
       timeout-minutes: 20
       env:
-        BENCHMARK_SCOPE: ${{ (inputs.benchmark || startsWith(github.head_ref, 'perf/windows-full-')) && 'full' || startsWith(github.head_ref, 'perf/windows-copy-up-') && 'copy-up' || startsWith(github.head_ref, 'perf/windows-') && 'core' || 'none' }}
+        BENCHMARK_SCOPE: ${{ (inputs.benchmark || startsWith(github.head_ref, 'perf/windows-full-')) && 'full' || startsWith(github.head_ref, 'perf/windows-copy-up-') && 'copy-up' || startsWith(github.head_ref, 'perf/windows-small-io-') && 'small-io' || startsWith(github.head_ref, 'perf/windows-large-directory-') && 'large-directory' || startsWith(github.head_ref, 'perf/windows-') && 'core' || 'none' }}
         BENCHMARK_BASELINE: ${{ inputs.benchmark_baseline || github.event.pull_request.base.sha }}
       run: ./scripts/windows-ci.ps1
 

@@ -348,7 +348,7 @@ static BOOL CanStageOverwrite(UINT32 Options, UINT32 Access, DWORD Attr) {
 static BOOL CanDeferWritableOpen(UINT32 Options, UINT32 Access, DWORD Attr) {
   const ULONG Allowed = FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT |
       FILE_SYNCHRONOUS_IO_NONALERT | FILE_SYNCHRONOUS_IO_ALERT | 0x00400000 /* FILE_OPEN_NO_RECALL */;
-  if (!g_LazyWriteCopyUp || (Options >> 24) != FILE_OPEN ||
+  if ((Options >> 24) != FILE_OPEN ||
       (Options & 0x00ffffff & ~Allowed) || !(Access & FILE_WRITE_DATA) ||
       (Access & (FILE_READ_DATA | FILE_READ_EA | FILE_EXECUTE | DELETE | WRITE_DAC | WRITE_OWNER)) ||
       (Attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT |

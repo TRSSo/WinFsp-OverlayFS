@@ -105,6 +105,10 @@ function Add-WindowsBenchmarkSummary($Lines, [string] $Directory, [hashtable] $I
     }
 
     $specs = [ordered]@{
+        'directory-phases' = @{ Title = 'Instrumented upper NTFS directory phases (cumulative callback ms, not wall-clock)'; Keys = @('workload'); Metrics = [ordered]@{
+            'First callback ms' = 'snapshot_ms'; 'Backing queries ms' = 'backing_ms'; 'Buffer fills ms' = 'fill_ms';
+            'Finalize/index/sort ms' = 'finalize_ms'; 'Other first callback ms' = 'other_snapshot_ms';
+            'Output reads across callbacks ms' = 'emit_ms'; 'All callbacks ms' = 'callback_ms'; 'Backing queries' = 'backing_calls' } }
         'directory-entry-init' = @{ Title = '100,000 upper NTFS names: full scratch clear vs directory header only'; Keys = @('workload', 'arm'); Metrics = [ordered]@{
             'Validated names' = 'entries'; 'First ms' = 'first_ms'; 'Full ms' = 'full_ms'; 'Overlay peak working set growth MiB' = 'peak_ws_growth_mib' } }
         'directory-names' = @{ Title = '100,000 upper NTFS names: stock, compact keys, and bypass control'; Keys = @('workload', 'arm'); Metrics = [ordered]@{

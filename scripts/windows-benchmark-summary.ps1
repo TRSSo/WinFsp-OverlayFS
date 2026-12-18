@@ -117,6 +117,8 @@ function Add-WindowsBenchmarkSummary($Lines, [string] $Directory, [hashtable] $I
             'Validated names' = 'entries'; 'First ms' = 'first_ms'; 'Full ms' = 'full_ms'; 'Overlay peak working set growth MiB' = 'peak_ws_growth_mib' } }
         'directory-names' = @{ Title = '100,000 upper NTFS names: uncached baseline, compact keys, and bypass control'; Keys = @('workload', 'arm'); Metrics = [ordered]@{
             'Validated names' = 'entries'; 'First ms' = 'first_ms'; 'Full ms' = 'full_ms'; 'Overlay peak working set growth MiB' = 'peak_ws_growth_mib' } }
+        'dwarfs-directory-hash' = @{ Title = 'DwarFS large directories: direct control and paired hash-cache comparison'; Keys = @('pair', 'arm'); Metrics = [ordered]@{
+            'Validated names' = 'entries'; 'First ms' = 'first_ms'; 'Full ms' = 'full_ms'; 'Overlay peak working-set growth MiB' = 'peak_ws_growth_mib' } }
         'large-directory' = @{ Title = '100,000-entry directory: time to first visible entry and full scan'; Keys = @('arm'); Metrics = [ordered]@{
             'Visible names' = 'entries'; 'First ms' = 'first_ms'; 'Full ms' = 'full_ms'; 'Overlay peak working set growth MiB' = 'peak_ws_growth_mib' } }
         'small-io' = @{ Title = '4 KiB mounted I/O (one request at a time; per-request µs)'; Keys = @('pair', 'operation', 'handle'); Metrics = [ordered]@{

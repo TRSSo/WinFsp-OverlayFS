@@ -395,7 +395,6 @@ function New-PortableMount([string] $Arm, [string] $Tag, [string] $UpperPath = '
             $options = @('-l', $lower, '-u', $upper, '-m', $name)
             if ($Arm -eq 'batch') { $options += '--batch-lower-parents' }
             if ($Arm -eq 'batch-upper') { $options += '--batch-upper-parents' }
-            if ($Arm -eq 'lazy-write') { $options += '--lazy-write-copy-up' }
             $exe = $OverlayPath
             if ($ProfileExe) {
                 $exe = $ProfileExe
@@ -440,7 +439,7 @@ if ($ResultPath) {
 }
 if ($LazyTracePath) {
     try {
-        Invoke-PortableCheck 'All' 'Optional lazy first Save comparison' {
+        Invoke-PortableCheck 'All' 'Optional first Save copy-up trace' {
             & (Join-Path $PSScriptRoot '../benchmark/portable-save-trace.ps1') -Sdk $Sdk -LazyOnly `
                 -ResultPath $LazyTracePath
         }

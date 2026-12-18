@@ -718,6 +718,8 @@ int wmain(int argc, wchar_t **argv) {
     free(g_UpperRoot);
     return Result;
   }
+  if (argc == 3 && !wcscmp(argv[1], L"--measure-native-overwrite"))
+    return LoadEaFunctions() ? MeasureNativeOverwrite(argv[2]) : 150;
   if (argc == 4 && !wcscmp(argv[1], L"--handle-metadata"))
     return TestHandleMetadata(argv[2], !wcscmp(argv[3], L"long"));
   if (argc == 3 && !wcscmp(argv[1], L"--ntfs-link-ea"))

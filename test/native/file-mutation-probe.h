@@ -1,3 +1,36 @@
+/* Explicit NT disposition, unlike Win32 TRUNCATE_EXISTING on this runner. */
+static int MeasureNativeOverwrite(PCWSTR Path) {
+  PWSTR Native = StrCat2(L"\\??\\", Path);
+  if (!Native)
+    return 1;
+  SIZE_T Bytes = wcslen(Native) * sizeof(WCHAR);
+  if (Bytes > USHRT_MAX) {
+    free(Native);
+    return 2;
+  }
+  UNICODE_STRING Name = { (USHORT)Bytes, (USHORT)Bytes, Native };
+  OBJECT_ATTRIBUTES Object;
+  InitializeObjectAttributes(&Object, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+  IO_STATUS_BLOCK Io = {0};
+  LARGE_INTEGER Qpf, Start, End;
+  QueryPerformanceFrequency(&Qpf);
+  QueryPerformanceCounter(&Start);
+  HANDLE H;
+  NTSTATUS R = g_NtCreate(&H, FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES, &Object, &Io,
+      NULL, FILE_ATTRIBUTE_NORMAL, OVL_SHARE, FILE_OVERWRITE,
+      FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+  if (NT_SUCCESS(R))
+    CloseHandle(H);
+  QueryPerformanceCounter(&End);
+  free(Native);
+  if (!NT_SUCCESS(R)) {
+    fprintf(stderr, "Mounted NtCreateFile(FILE_OVERWRITE) failed: 0x%08lX\n", (ULONG)R);
+    return 3;
+  }
+  printf("%lld\n", (End.QuadPart - Start.QuadPart) * 1000000 / Qpf.QuadPart);
+  return 0;
+}
+
 static OVL_NT_CREATE RealOverwriteCreate;
 static BOOL SawRejectedStagedOverwrite;
 static BOOL RejectStagedOverwrite;

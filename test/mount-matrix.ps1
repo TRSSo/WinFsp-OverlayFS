@@ -964,7 +964,7 @@ public static class MatrixWinFsp {
             -ResultPath (Join-Path $env:GITHUB_WORKSPACE 'windows-mount-bench.profile-upper-parent-query.csv')
     }
     if ($BenchmarkScope -in @('full', 'copy-up')) {
-        & (Join-Path $PSScriptRoot 'benchmark/copy-up-open.ps1') -Sdk $sdk -Dwarfs $portable.Dwarfs `
+        & (Join-Path $PSScriptRoot 'benchmark/copy-up-open.ps1') -Sdk $sdk -Probe $copyProbe -Dwarfs $portable.Dwarfs `
             -MkDwarfs $portable.MkDwarfs -FixtureOwner $owner -FixtureGroup $group `
             -WorkDir (Join-Path $root 'copy-up-open') `
             -ResultPath (Join-Path $env:GITHUB_WORKSPACE 'windows-mount-bench.profile-copy-up-open.csv')

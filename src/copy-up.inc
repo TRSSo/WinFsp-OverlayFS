@@ -94,7 +94,16 @@ static NTSTATUS CopyUpPath(PCWSTR Lower, PCWSTR Upper) {
 }
 
 /* 确保描述符指向的文件在 upper 层可写 (必要时触发 copy-up 并替换句柄) */
-static NTSTATUS EnsureUpperWritable(OVL_DESC *Desc) {
+static void BindUpperWriteHandle(OVL_DESC *Desc, HANDLE H) {
+  if (Desc->LazyWrite)
+    Desc->RetainedLower = Desc->Handle;
+  else
+    CloseHandle(Desc->Handle);
+  Desc->Handle = H;
+  Desc->UpperExists = TRUE;
+}
+
+static NTSTATUS EnsureUpperWritableLocked(OVL_DESC *Desc) {
   if (Desc->IsLink)
     return STATUS_NOT_SUPPORTED;
   if (Desc->UpperExists)
@@ -103,6 +112,28 @@ static NTSTATUS EnsureUpperWritable(OVL_DESC *Desc) {
     return STATUS_ACCESS_DENIED; /* Writable stream handles must already be upper-backed. */
   if (!Desc->LowerPath)
     return STATUS_OBJECT_NAME_NOT_FOUND;
+  if (Desc->LazyWrite) {
+    /* Another pending handle may already have materialized this name. */
+    HANDLE Current = OpenUnderlying(Desc->UpperPath, FALSE, Desc->GrantedAccess,
+                                    FILE_OPEN_REPARSE_POINT);
+    if (Current != INVALID_HANDLE_VALUE) {
+      FILE_ATTRIBUTE_TAG_INFO Tag;
+      if (!GetFileInformationByHandleEx(Current, FileAttributeTagInfo, &Tag, sizeof Tag)) {
+        DWORD Error = GetLastError();
+        CloseHandle(Current);
+        return W32Err(Error);
+      }
+      if (Tag.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
+        CloseHandle(Current);
+        return STATUS_OBJECT_TYPE_MISMATCH;
+      }
+      BindUpperWriteHandle(Desc, Current);
+      return STATUS_SUCCESS;
+    }
+    DWORD Error = GetLastError();
+    if (!MissingPath(Error))
+      return W32Err(Error);
+  }
   NTSTATUS R = EnsureUpperParents(Desc->RelName);
   if (!NT_SUCCESS(R))
     return R;
@@ -113,9 +144,16 @@ static NTSTATUS EnsureUpperWritable(OVL_DESC *Desc) {
                              WriteThroughOption(Desc));
   if (Nh == INVALID_HANDLE_VALUE)
     return W32Err(GetLastError());
-  CloseHandle(Desc->Handle);
-  Desc->Handle = Nh;
-  Desc->UpperExists = TRUE;
+  BindUpperWriteHandle(Desc, Nh);
   return STATUS_SUCCESS;
+}
+
+static NTSTATUS EnsureUpperWritable(OVL_DESC *Desc) {
+  if (!Desc->LazyWrite)
+    return EnsureUpperWritableLocked(Desc);
+  AcquireSRWLockExclusive(&Desc->LazyWriteLock);
+  NTSTATUS R = EnsureUpperWritableLocked(Desc);
+  ReleaseSRWLockExclusive(&Desc->LazyWriteLock);
+  return R;
 }
 

@@ -24,7 +24,7 @@ typedef struct {
 } OVL_BASIC_ATTRIBUTES;
 typedef NTSTATUS (NTAPI *OVL_QUERY_NAMED_ATTRS)(POBJECT_ATTRIBUTES, OVL_BASIC_ATTRIBUTES *);
 static OVL_QUERY_NAMED_ATTRS g_QueryNamedAttributes;
-static BOOLEAN g_BatchLowerParents, g_BatchUpperParents;
+static BOOLEAN g_BatchLowerParents, g_BatchUpperParents, g_LazyWriteCopyUp;
 typedef NTSTATUS (NTAPI *OVL_QUERY_DIRECTORY)(HANDLE, HANDLE, PVOID, PVOID,
     PIO_STATUS_BLOCK, PVOID, ULONG, FILE_INFORMATION_CLASS, BOOLEAN, PUNICODE_STRING, BOOLEAN);
 static OVL_QUERY_DIRECTORY g_QueryDirectory;
@@ -64,6 +64,9 @@ typedef struct _OVL_DESC {
   BOOLEAN StreamOnDirectory;
   BOOLEAN WriteThrough;
   BOOLEAN PendingOverwrite;
+  BOOLEAN LazyWrite; /* An eligible write-only open, even after materialization. */
+  SRWLOCK LazyWriteLock;
+  HANDLE RetainedLower; /* Keep racing queries on the previous handle valid. */
   UINT8 PosixDisposition;
   UINT32 GrantedAccess;
   HANDLE PosixDeleteHandle;

@@ -342,6 +342,23 @@ static BOOL CanStageOverwrite(UINT32 Options, UINT32 Access, DWORD Attr) {
                 FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SPARSE_FILE));
 }
 
+/* Only ordinary write-only requests that deny delete sharing can bind
+   lazily. In particular, keep the existing path for mappable handles and
+   do not defer paths that can move while this descriptor is pending. */
+static BOOL CanDeferWritableOpen(UINT32 Options, UINT32 Access, DWORD Attr) {
+  const ULONG Allowed = FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT |
+      FILE_SYNCHRONOUS_IO_NONALERT | FILE_SYNCHRONOUS_IO_ALERT | 0x00400000 /* FILE_OPEN_NO_RECALL */;
+  if (!g_LazyWriteCopyUp || (Options >> 24) != FILE_OPEN ||
+      (Options & 0x00ffffff & ~Allowed) || !(Access & FILE_WRITE_DATA) ||
+      (Access & (FILE_READ_DATA | FILE_READ_EA | FILE_EXECUTE | DELETE | WRITE_DAC | WRITE_OWNER)) ||
+      (Attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT |
+               FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SPARSE_FILE)))
+    return FALSE;
+  FSP_FILE_SYSTEM_OPERATION_CONTEXT *Op = FspFileSystemGetOperationContext();
+  return Op && Op->Request && Op->Request->Kind == FspFsctlTransactCreateKind &&
+         !(Op->Request->Req.Create.ShareAccess & FILE_SHARE_DELETE);
+}
+
 /* 打开现有文件或目录 (处理只读透传和写时复制) */
 static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
                         UINT32 CreateOptions, UINT32 GrantedAccess,
@@ -378,7 +395,7 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   }
   PWSTR Lower = 0;
   DWORD LowerAttr = INVALID_FILE_ATTRIBUTES;
-  BOOLEAN Copied = FALSE, PendingOverwrite = FALSE;
+  BOOLEAN Copied = FALSE, PendingOverwrite = FALSE, LazyWrite = FALSE;
   NTSTATUS R;
 
   if (UpperExists) {
@@ -437,6 +454,13 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
       }
     }
 
+    if (CanDeferWritableOpen(CreateOptions, GrantedAccess, LowerAttr)) {
+      h = OpenCopySource(Lower);
+      if (h != INVALID_HANDLE_VALUE) {
+        LazyWrite = TRUE;
+        goto Opened;
+      }
+    }
     if (CanStageOverwrite(CreateOptions, GrantedAccess, LowerAttr)) {
       /* Hold the same lower object, but leave it visible until WinFsp
          completes its overwrite/share checks and calls OverwriteEx. */
@@ -520,6 +544,7 @@ Opened:
   }
 
   d->PendingOverwrite = PendingOverwrite;
+  d->LazyWrite = LazyWrite;
   d->IsLink = (FileInfo->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
   if (d->IsLink && (!(CreateOptions & FILE_OPEN_REPARSE_POINT) ||
                     !SupportedRawTag(FileInfo->ReparseTag))) {

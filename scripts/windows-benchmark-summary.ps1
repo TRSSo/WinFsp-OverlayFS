@@ -111,6 +111,9 @@ function Add-WindowsBenchmarkSummary($Lines, [string] $Directory, [hashtable] $I
             'Calls' = 'calls'; 'Callback ms' = 'callback_ms' } }
         'portable-save-trace-roles' = @{ Title = 'Notepad++ save opens and security lookups by path (inclusive ms)'; Keys = @('phase', 'arm', 'role', 'callback'); Metrics = [ordered]@{
             'Calls' = 'calls'; 'Callback ms' = 'callback_ms' } }
+        'portable-save-trace-upper-chain' = @{ Title = 'Notepad++ document: opt-in upper-chain hits and old walk (cumulative ms; excludes root close)'; Keys = @('phase', 'arm', 'callback'); Metrics = [ordered]@{
+            'Root opens' = 'root_opens'; 'Hits' = 'hits'; 'Query fallbacks' = 'query_fallbacks'; 'Old walk checks' = 'ancestor_checks';
+            'Root open ms' = 'root_ms'; 'Chain query ms' = 'query_ms'; 'Old walk ms' = 'walk_ms' } }
         'portable-save-trace-apis' = @{ Title = 'Notepad++ overwrite: backing APIs inside open and security callbacks'; Keys = @('arm', 'role', 'callback', 'api'); Metrics = [ordered]@{
             'Calls' = 'calls'; 'API ms' = 'api_ms' } }
         'app-launch' = @{ Title = 'Packaged fixture: DLL and loose/packed resources'; Keys = @('mode', 'arm'); Metrics = [ordered]@{

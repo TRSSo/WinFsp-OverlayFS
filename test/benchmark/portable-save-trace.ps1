@@ -15,6 +15,7 @@ $traceDocument = Get-SaveBenchDocument $payload.Length 1
 $rows = [Collections.Generic.List[object]]::new()
 $named = [Collections.Generic.List[object]]::new()
 $byRole = [Collections.Generic.List[object]]::new()
+$parentRows = [Collections.Generic.List[object]]::new()
 $documentPath = "\$relative\$traceDocument"
 $editorDirectory = "\$relative\"
 $caseMode = [StringComparison]::OrdinalIgnoreCase
@@ -49,7 +50,8 @@ function Trace-Save([string] $Arm, [string] $Phase, [int] $Round, [string] $Uppe
     $ack = [Threading.EventWaitHandle]::new($false, 'AutoReset', $ackName)
     $state = $app = $null
     try {
-        $state = New-PortableMount 'default' $tag -UpperPath $Upper -ProfileExe $profile -ProfileArgs @("--profile-names=$nameCapture", $cmd, $ackName, $capture)
+        $mode = if ($Arm -eq 'memfs-batch-upper') { 'batch-upper' } else { 'default' }
+        $state = New-PortableMount $mode $tag -UpperPath $Upper -ProfileExe $profile -ProfileArgs @("--profile-names=$nameCapture", $cmd, $ackName, $capture)
         $file = Join-Path $relative $traceDocument
         $backing = Join-Path $state.Upper $file
         $app = Open-PortableEditor $state.Mount $settings -Name $traceDocument -Length $payload.Length
@@ -133,6 +135,39 @@ function Trace-Save([string] $Arm, [string] $Phase, [int] $Round, [string] $Uppe
         if (!($sampleNames | Where-Object api -eq 'open upper')) {
             throw "$tag did not capture backing opens"
         }
+        if ($Arm -ne 'ntfs') {
+            foreach ($callback in $namedCallbacks) {
+                $doc = @($sampleNames | Where-Object { $_.callback -eq $callback -and $_.role -eq 'document' })
+                $roots = @($doc | Where-Object api -eq 'open upper chain root')
+                $hits = @($doc | Where-Object api -eq 'upper chain hit')
+                $fallbacks = @($doc | Where-Object api -eq 'upper chain fallback')
+                $walk = @($doc | Where-Object api -eq 'upper ancestor attributes')
+                $rootCalls = [long]($roots | Measure-Object -Property calls -Sum).Sum
+                $hitCalls = [long]($hits | Measure-Object -Property calls -Sum).Sum
+                $fallbackCalls = [long]($fallbacks | Measure-Object -Property calls -Sum).Sum
+                if (($mode -eq 'default' -and ($rootCalls + $hitCalls + $fallbackCalls) -gt 0) -or
+                    $rootCalls -lt ($hitCalls + $fallbackCalls)) {
+                    throw "$tag $callback reported inconsistent upper-chain counters"
+                }
+                $result = [pscustomobject]@{
+                    arm = $Arm
+                    phase = $Phase
+                    callback = $callback
+                    round = $Round
+                    root_opens = $rootCalls
+                    hits = $hitCalls
+                    query_fallbacks = $fallbackCalls
+                    ancestor_checks = [long]($walk | Measure-Object -Property calls -Sum).Sum
+                    root_ms = [double]($roots | Measure-Object -Property callback_ms -Sum).Sum
+                    query_ms = [double](($hits + $fallbacks) | Measure-Object -Property callback_ms -Sum).Sum
+                    walk_ms = [double]($walk | Measure-Object -Property callback_ms -Sum).Sum
+                }
+                $parentRows.Add($result)
+                Write-Host ('PORTABLE-UPPER-CHAIN {0} {1} round={2} {3} root={4} hit={5} query_fallback={6} walk={7} root_ms={8:F3} query_ms={9:F3} walk_ms={10:F3}' -f
+                    $Arm, $Phase, $Round, $callback, $rootCalls, $hitCalls, $fallbackCalls,
+                    $result.ancestor_checks, $result.root_ms, $result.query_ms, $result.walk_ms)
+            }
+        }
         foreach ($entry in $sampleNames) {
             $named.Add($entry)
             if ($Round -eq 1 -and !$entry.api) {
@@ -154,13 +189,14 @@ function Trace-Save([string] $Arm, [string] $Phase, [int] $Round, [string] $Uppe
 
 foreach ($round in 1..3) {
     foreach ($phase in @('first', 'overwrite')) {
-        $cases = if ($round % 2) { @('ntfs', 'memfs') } else { @('memfs', 'ntfs') }
-        foreach ($case in $cases) {
+        $cases = @('ntfs', 'memfs', 'memfs-batch-upper')
+        foreach ($slot in 0..2) {
+            $case = $cases[($round - 1 + $slot) % $cases.Count]
             if ($case -eq 'ntfs') { Trace-Save $case $phase $round }
             else {
-                Invoke-Memfs "trace-memory-$phase-$round" -Body {
+                Invoke-Memfs "trace-$case-$phase-$round" -Body {
                     param($Memory)
-                    Trace-Save 'memfs' $phase $round $Memory
+                    Trace-Save $case $phase $round $Memory
                 }
             }
         }
@@ -179,6 +215,8 @@ foreach ($row in $reported) {
 
 $exportDir = Split-Path -Parent $ResultPath
 $stem = [IO.Path]::GetFileNameWithoutExtension($ResultPath)
+if ($parentRows.Count -ne 24) { throw "Expected 24 upper-chain trace rows, got $($parentRows.Count)" }
+$parentRows | Export-Csv -LiteralPath (Join-Path $exportDir "$stem-upper-chain.csv") -NoTypeInformation
 $named | Export-Csv -LiteralPath (Join-Path $exportDir "$stem-paths.csv") -NoTypeInformation
 $roleRows = @(foreach ($roleGroup in ($byRole | Group-Object -Property arm, phase, role, callback)) {
     if ($roleGroup.Group | Where-Object { $_.calls -gt 0 }) { $roleGroup.Group }

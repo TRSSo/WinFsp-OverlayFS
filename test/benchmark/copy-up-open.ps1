@@ -14,7 +14,7 @@ $null = [IO.Directory]::CreateDirectory($WorkDir)
 $source = Join-Path $PSScriptRoot 'native/profile-open.c'
 $srcDir = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../../src')).Path
 $profile = Join-Path $WorkDir 'profile.exe'
-& cl.exe /nologo /utf-8 /O2 /W3 /I (Join-Path $Sdk 'inc') /I $srcDir $source "/Fo:$(Join-Path $WorkDir 'profile.obj')" /link "/LIBPATH:$(Join-Path $Sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$profile"
+& cl.exe /nologo /utf-8 /O2 /W3 /DOVL_PROFILE_OVERWRITE_OPTIONS /I (Join-Path $Sdk 'inc') /I $srcDir $source "/Fo:$(Join-Path $WorkDir 'profile.obj')" /link "/LIBPATH:$(Join-Path $Sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$profile"
 if ($LASTEXITCODE -ne 0) { throw 'Could not build the copy-up profiler' }
 
 $cases = @('read-only', 'read-write-close', 'timestamp', 'truncate-existing')

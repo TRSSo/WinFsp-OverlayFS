@@ -75,6 +75,7 @@ typedef struct {
 } BUCKET;
 
 static BUCKET Profile[BucketCount];
+static volatile LONG64 CopyWrittenBytes;
 static volatile LONG Enabled;
 static __declspec(thread) BOOL InOpen, InDirectory;
 static __declspec(thread) PCWSTR CallbackName;
@@ -430,7 +431,10 @@ static BOOL WINAPI ProfileWriteFile(HANDLE H, LPCVOID Buffer, DWORD Size, LPDWOR
                                     LPOVERLAPPED Overlapped) {
   LONGLONG Start = InOpen ? Begin() : 0;
   BOOL Result = WriteFile(H, Buffer, Size, Bytes, Overlapped);
-  TIMED_END(CopyWrite);
+  TIMED_END_DETAIL(CopyWrite, do {
+    if (Result && Bytes && !Overlapped)
+      InterlockedAdd64(&CopyWrittenBytes, *Bytes);
+  } while (0));
   return Result;
 }
 
@@ -690,9 +694,9 @@ static DWORD WINAPI Collect(LPVOID Unused) {
   FILE *Report = _wfopen(ReportPath, L"wb");
   if (!Report)
     return 3;
-  fputs("category,calls,ticks,frequency\n", Report);
+  fputs("category,calls,ticks,frequency,bytes\n", Report);
   for (unsigned i = 0; i < BucketCount; ++i)
-    fprintf(Report, "%s,%lld,%lld,%lld\n", BucketNames[i],
+    fprintf(Report, "%s,%lld,%lld,%lld,%lld\n", BucketNames[i],
             InterlockedCompareExchange64(&Profile[i].Calls, 0, 0),
             InterlockedCompareExchange64(&Profile[i].Ticks, 0, 0),
             Frequency.QuadPart);

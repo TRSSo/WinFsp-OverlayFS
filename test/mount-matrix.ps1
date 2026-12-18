@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)] [string] $OverlayPath,
     [Parameter(Mandatory)] [string] $CopyProbePath,
     [switch] $Posix,
-    [ValidateSet('none', 'core', 'full')] [string] $BenchmarkScope = 'none',
+    [ValidateSet('none', 'core', 'full', 'copy-up')] [string] $BenchmarkScope = 'none',
     [switch] $StandardUser,
     [string] $WinFspVersion = $env:WINFSP_VER,
     [string] $WinFspArchive = $env:WINFSP_TESTS_NAME,
@@ -953,6 +953,12 @@ public static class MatrixWinFsp {
         & (Join-Path $PSScriptRoot 'benchmark/upper-parent-query.ps1') -Probe $copyProbe `
             -WorkDir (Join-Path $root 'upper-parent-benchmark') `
             -ResultPath (Join-Path $env:GITHUB_WORKSPACE 'windows-mount-bench.profile-upper-parent-query.csv')
+    }
+    if ($BenchmarkScope -in @('full', 'copy-up')) {
+        & (Join-Path $PSScriptRoot 'benchmark/copy-up-open.ps1') -Sdk $sdk -Dwarfs $portable.Dwarfs `
+            -MkDwarfs $portable.MkDwarfs -FixtureOwner $owner -FixtureGroup $group `
+            -WorkDir (Join-Path $root 'copy-up-open') `
+            -ResultPath (Join-Path $env:GITHUB_WORKSPACE 'windows-mount-bench.profile-copy-up-open.csv')
     }
     if ($BenchmarkScope -ne 'none' -and $CiSummary) {
         $CiSummary.Benchmark.PortableAndBenchmarkSeconds = $benchWatch.Elapsed.TotalSeconds

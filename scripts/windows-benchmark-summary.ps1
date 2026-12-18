@@ -105,6 +105,8 @@ function Add-WindowsBenchmarkSummary($Lines, [string] $Directory, [hashtable] $I
     }
 
     $specs = [ordered]@{
+        'large-directory' = @{ Title = '100,000-entry directory: time to first visible entry and full scan'; Keys = @('arm'); Metrics = [ordered]@{
+            'Visible names' = 'entries'; 'First ms' = 'first_ms'; 'Full ms' = 'full_ms'; 'Overlay peak working set growth MiB' = 'peak_ws_growth_mib' } }
         'small-io' = @{ Title = '4 KiB mounted I/O (one request at a time; per-request µs)'; Keys = @('pair', 'operation', 'handle'); Metrics = [ordered]@{
             'Requests' = 'operations'; 'Client P50 µs' = 'p50_us'; 'Client P95 µs' = 'p95_us';
             'Mean callback µs' = 'callback_avg_us'; 'Event count' = 'event_count'; 'Mean event µs' = 'event_avg_us';

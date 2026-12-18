@@ -1,0 +1,96 @@
+#include <windows.h>
+#include <stdio.h>
+#include <wchar.h>
+
+enum { LowerCount = 100000, Shadowed = 6250, MergedCount = LowerCount + Shadowed };
+static BYTE Seen[MergedCount];
+
+static int Seed(PCWSTR Directory, BOOL Upper) {
+  WCHAR Path[1024];
+  unsigned Count = Upper ? 2 * Shadowed : LowerCount;
+  for (unsigned I = 0; I < Count; ++I) {
+    unsigned Id = Upper && I >= Shadowed ? LowerCount + I - Shadowed : I;
+    if (swprintf_s(Path, ARRAYSIZE(Path), L"%ls\\%ls-%06u-abcdefghijklmnopqrstuvwxyz.dat",
+                   Directory, Upper ? L"ENTRY" : L"entry", Id) < 0)
+      return 2;
+    HANDLE H = CreateFileW(Path, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (H == INVALID_HANDLE_VALUE) {
+      fprintf(stderr, "Large directory seed %u: Win32 %lu\n", I, GetLastError());
+      return 3;
+    }
+    CloseHandle(H);
+  }
+  return 0;
+}
+
+static int Enumerate(PCWSTR Directory, BOOL Merged) {
+  WCHAR Path[1024];
+  if (swprintf_s(Path, ARRAYSIZE(Path), L"%ls\\*", Directory) < 0)
+    return 4;
+  unsigned Limit = Merged ? MergedCount : LowerCount, Count = 0;
+  WIN32_FIND_DATAW Entry;
+  LARGE_INTEGER Frequency, Start, First, End;
+  QueryPerformanceFrequency(&Frequency);
+  QueryPerformanceCounter(&Start);
+  HANDLE Search = FindFirstFileExW(Path, FindExInfoBasic, &Entry, FindExSearchNameMatch, NULL, 0);
+  if (Search == INVALID_HANDLE_VALUE) {
+    fprintf(stderr, "Large directory open: Win32 %lu\n", GetLastError());
+    return 5;
+  }
+  BOOL More = TRUE, NamesOk = TRUE;
+  while (More) {
+    const WCHAR *Name = Entry.cFileName;
+    if (Name[0] != L'.') {
+      if (!Count)
+        QueryPerformanceCounter(&First);
+      unsigned Id = 0;
+      if (_wcsnicmp(Name, L"entry-", 6)) {
+        NamesOk = FALSE;
+        break;
+      }
+      for (unsigned I = 6; I < 12; ++I) {
+        unsigned Digit = (unsigned)(Name[I] - L'0');
+        if (Digit > 9) {
+          NamesOk = FALSE;
+          break;
+        }
+        Id = Id * 10 + Digit;
+      }
+      if (!NamesOk || Id >= Limit || Name[12] != L'-' || Seen[Id] ||
+          (Merged && (Id < Shadowed || Id >= LowerCount) && Name[0] != L'E')) {
+        NamesOk = FALSE;
+        break;
+      }
+      Seen[Id] = 1;
+      ++Count;
+    }
+    More = FindNextFileW(Search, &Entry);
+  }
+  DWORD Error = More ? ERROR_INVALID_DATA : GetLastError();
+  QueryPerformanceCounter(&End);
+  FindClose(Search);
+  if (!NamesOk || Error != ERROR_NO_MORE_FILES || Count != Limit) {
+    fwprintf(stderr, L"Large directory mismatch: got=%u expected=%u Win32=%lu last=%ls\n",
+             Count, Limit, Error, Entry.cFileName);
+    return 6;
+  }
+  printf("entries,first_ms,full_ms\n%u,%.3f,%.3f\n", Count,
+         1000.0 * (First.QuadPart - Start.QuadPart) / Frequency.QuadPart,
+         1000.0 * (End.QuadPart - Start.QuadPart) / Frequency.QuadPart);
+  return 0;
+}
+
+int wmain(int argc, WCHAR **argv) {
+  if (argc != 3)
+    return 1;
+  if (!wcscmp(argv[1], L"seed"))
+    return Seed(argv[2], FALSE);
+  if (!wcscmp(argv[1], L"seed-upper"))
+    return Seed(argv[2], TRUE);
+  if (!wcscmp(argv[1], L"single"))
+    return Enumerate(argv[2], FALSE);
+  if (!wcscmp(argv[1], L"merged"))
+    return Enumerate(argv[2], TRUE);
+  return 1;
+}

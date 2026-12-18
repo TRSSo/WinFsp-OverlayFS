@@ -7,6 +7,7 @@ param(
     [Parameter(Mandatory)] [uint16] $FixtureGroup,
     [Parameter(Mandatory)] [string] $WorkDir,
     [string] $Sdk,
+    [switch] $ExtendedTrace,
     [string] $ResultPath,
     [System.Collections.Generic.List[object]] $CheckReport
 )
@@ -425,12 +426,14 @@ if ($ResultPath) {
                 -Path ([IO.Path]::ChangeExtension($ResultPath, '.profile-portable-save.csv'))
         }
     } catch { $failures.Add($_.Exception.GetBaseException().Message) }
-    try {
-        Invoke-PortableCheck 'All' 'Optional save callback trace' {
-            & (Join-Path $PSScriptRoot '../benchmark/portable-save-trace.ps1') -Sdk $Sdk `
-                -ResultPath ([IO.Path]::ChangeExtension($ResultPath, '.profile-portable-save-trace.csv'))
-        }
-    } catch { $failures.Add($_.Exception.GetBaseException().Message) }
+    if ($ExtendedTrace) {
+        try {
+            Invoke-PortableCheck 'All' 'Optional save callback trace' {
+                & (Join-Path $PSScriptRoot '../benchmark/portable-save-trace.ps1') -Sdk $Sdk `
+                    -ResultPath ([IO.Path]::ChangeExtension($ResultPath, '.profile-portable-save-trace.csv'))
+            }
+        } catch { $failures.Add($_.Exception.GetBaseException().Message) }
+    }
 }
 function Test-PortableUpper([string] $Arm, [string] $Tag, [string] $UpperPath = '') {
     $state = Invoke-PortableCheck $arm 'Initial mount' { New-PortableMount $arm "save-$Tag" $UpperPath }

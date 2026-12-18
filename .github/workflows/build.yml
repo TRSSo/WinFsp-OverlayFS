@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       benchmark:
-        description: Run the Windows mount benchmark
+        description: Run the full Windows benchmark (all diagnostics)
         type: boolean
         default: false
       benchmark_baseline:
@@ -41,7 +41,7 @@ jobs:
       shell: pwsh
       timeout-minutes: 20
       env:
-        RUN_MOUNT_BENCHMARK: ${{ inputs.benchmark || startsWith(github.head_ref, 'perf/windows-') }}
+        BENCHMARK_SCOPE: ${{ (inputs.benchmark || startsWith(github.head_ref, 'perf/windows-full-')) && 'full' || startsWith(github.head_ref, 'perf/windows-') && 'core' || 'none' }}
         BENCHMARK_BASELINE: ${{ inputs.benchmark_baseline || github.event.pull_request.base.sha }}
       run: ./scripts/windows-ci.ps1
 

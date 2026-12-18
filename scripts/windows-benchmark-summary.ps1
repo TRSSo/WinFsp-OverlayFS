@@ -49,6 +49,10 @@ function Add-WindowsBenchmarkSummary($Lines, [string] $Directory, [hashtable] $I
         $Lines.Add('No benchmark CSV was produced. See the failed or interrupted stage above.')
         return
     }
+    $Lines.Add("- Scope: **$($Info.Scope)**. The filesystem regression matrix is unchanged.")
+    if ($Info.ContainsKey('PortableAndBenchmarkSeconds')) {
+        $Lines.Add(('- Portable checks and benchmark phase: {0:F1}s.' -f $Info.PortableAndBenchmarkSeconds))
+    }
     if ($Info.Baseline) {
         $configuration = if ($Info.BaselineBatch) { 'both OverlayFS builds use batched parent lookup' }
                          else { 'the historical baseline has no batching flag; the current build uses it' }

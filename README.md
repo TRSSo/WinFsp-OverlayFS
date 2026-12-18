@@ -116,7 +116,7 @@ C 测试源码集中在 `test/native/`，由 `copy-up-probe.c` 统一分发，�
 
 ### 性能基准
 
-在 Actions 手动运行 Windows 工作流，打开 `benchmark`。可用 `benchmark_baseline` 指定完整的对照提交 SHA；`perf/windows-*` 分支的 PR 会自动运行，以 PR 的基底提交作对照。
+在 Actions 手动运行 Windows 工作流，打开 `benchmark`。可用 `benchmark_baseline` 指定完整的对照提交 SHA；普通 `perf/windows-*` PR 自动跑核心基准，以 PR 的基底提交作对照。用 `perf/windows-full-*` 或手动开启 `benchmark` 重跑全套诊断，包括历史父目录、目录缓冲区、复制缓冲区扫描，以及 Notepad++ 回调追踪。两种模式都保留完整 Windows 功能回归。
 
 同一台 Windows runner 轮换测量基底、当前版本和直接挂载 DwarFS 三组。读侧覆盖热启动、批量打开小文件、深目录命中和不存在文件、目录枚举、顺序读取。首次写入 copy-up 用独立文件批次，仅比较两个 OverlayFS 版本，不测持久化刷新，不拿只读 DwarFS 作写入对照。
 

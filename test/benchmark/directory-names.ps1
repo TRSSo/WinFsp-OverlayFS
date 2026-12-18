@@ -45,8 +45,42 @@ foreach ($arm in $arms) {
 
 $lower = [IO.Directory]::CreateDirectory((Join-Path $WorkDir 'empty-lower')).FullName
 $upper = [IO.Directory]::CreateDirectory((Join-Path $WorkDir 'ntfs-upper')).FullName
-$entries = [IO.Directory]::CreateDirectory((Join-Path $upper 'entries')).FullName
+# Compare the per-directory flag and actual collisions on the same NTFS volume.
+$caseProbe = Join-Path $WorkDir 'directory-case.exe'
+& cl.exe /nologo /utf-8 /O2 /W3 (Join-Path $PSScriptRoot 'native/directory-case.c') "/Fo:$(Join-Path $WorkDir 'directory-case.obj')" "/Fe:$caseProbe"
+if ($LASTEXITCODE -ne 0) { throw 'Could not build directory case probe' }
+$ordinary = [IO.Directory]::CreateDirectory((Join-Path $upper 'ordinary')).FullName
+$sensitive = [IO.Directory]::CreateDirectory((Join-Path $upper 'sensitive')).FullName
+$transition = [IO.Directory]::CreateDirectory((Join-Path $WorkDir 'case-transition')).FullName
+& fsutil.exe file setCaseSensitiveInfo $sensitive enable
+if ($LASTEXITCODE -ne 0) { throw 'Could not enable case sensitivity on the empty NTFS fixture' }
+foreach ($case in @(@{ Mode = 'ordinary'; Path = $ordinary }, @{ Mode = 'sensitive'; Path = $sensitive },
+                    @{ Mode = 'transition'; Path = $transition })) {
+    & $caseProbe $case.Mode $case.Path
+    if ($LASTEXITCODE -ne 0) { throw "Directory case probe failed for $($case.Mode): $LASTEXITCODE" }
+}
+$tag = 'directory-case-stock'
+$caseMount = Join-Path $root $tag
 [IO.File]::WriteAllText((Join-Path $upper 'ready.txt'), 'ready')
+$ready = Join-Path $caseMount 'ready.txt'
+$server = Start-Filesystem $servers.stock @('-l', $lower, '-u', $upper, '-m', $tag)
+try {
+    Wait-Path $ready $server
+    foreach ($mode in @('ordinary', 'sensitive')) {
+        $files = @([IO.Directory]::GetFiles((Join-Path $caseMount $mode)) | ForEach-Object { [IO.Path]::GetFileName($_) })
+        $accent = ([string][char]0xE9) + 'tage.txt'
+        if ($files.Count -ne 2 -or @($files | Where-Object { $_ -ieq 'name.txt' }).Count -ne 1 -or
+            @($files | Where-Object { $_ -ieq $accent }).Count -ne 1) {
+            throw ('Unexpected stock OverlayFS deduplication for {0}: {1}' -f $mode, ($files -join ', '))
+        }
+        Write-Host "CASE-OVERLAY $mode names=$($files.Count)"
+    }
+} finally {
+    Stop-Filesystem $server
+    Wait-Path $ready $null -Unmounted
+}
+
+$entries = [IO.Directory]::CreateDirectory((Join-Path $upper 'entries')).FullName
 & $probe seed $entries
 if ($LASTEXITCODE -ne 0) { throw 'Could not seed 100,000 unique upper NTFS names' }
 # Warm the backing directory once. Every OverlayFS sample starts with a fresh mount and process.

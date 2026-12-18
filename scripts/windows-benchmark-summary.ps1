@@ -105,14 +105,15 @@ function Add-WindowsBenchmarkSummary($Lines, [string] $Directory, [hashtable] $I
     }
 
     $specs = [ordered]@{
-        'directory-detail' = @{ Title = 'Instrumented first snapshot: deduplication, file-info conversion and record packing'; Keys = @('workload'); Metrics = [ordered]@{
-            'First callback ms' = 'snapshot_ms'; 'Name set ms' = 'dedup_ms'; 'File-info conversion ms' = 'convert_ms';
+        'directory-detail' = @{ Title = 'Instrumented first snapshot: name-set growth, normal lookup/insert and record preparation'; Keys = @('workload', 'mode'); Metrics = [ordered]@{
+            'First callback ms' = 'snapshot_ms'; 'Name set ms' = 'dedup_ms'; 'Growth/rehash ms' = 'growth_ms'; 'Lookup/insert outside growth ms' = 'normal_dedup_ms';
+            'Growths' = 'growth_count'; 'File-info conversion ms' = 'convert_ms';
             'Record packing ms' = 'pack_ms'; 'Unattributed first callback ms' = 'unattributed_ms' } }
         'directory-phases' = @{ Title = 'Instrumented upper NTFS directory phases (cumulative callback ms, not wall-clock)'; Keys = @('workload'); Metrics = [ordered]@{
             'First callback ms' = 'snapshot_ms'; 'Backing queries ms' = 'backing_ms'; 'Buffer fills ms' = 'fill_ms';
             'Finalize/index/sort ms' = 'finalize_ms'; 'Other first callback ms' = 'other_snapshot_ms';
             'Output reads across callbacks ms' = 'emit_ms'; 'All callbacks ms' = 'callback_ms'; 'Backing queries' = 'backing_calls' } }
-        'directory-entry-init' = @{ Title = '100,000 upper NTFS names: full scratch clear vs directory header only'; Keys = @('workload', 'arm'); Metrics = [ordered]@{
+        'directory-entry-init' = @{ Title = '100,000 upper NTFS names: stock vs header-only clearing and cached name hashes'; Keys = @('workload', 'arm'); Metrics = [ordered]@{
             'Validated names' = 'entries'; 'First ms' = 'first_ms'; 'Full ms' = 'full_ms'; 'Overlay peak working set growth MiB' = 'peak_ws_growth_mib' } }
         'directory-names' = @{ Title = '100,000 upper NTFS names: stock, compact keys, and bypass control'; Keys = @('workload', 'arm'); Metrics = [ordered]@{
             'Validated names' = 'entries'; 'First ms' = 'first_ms'; 'Full ms' = 'full_ms'; 'Overlay peak working set growth MiB' = 'peak_ws_growth_mib' } }

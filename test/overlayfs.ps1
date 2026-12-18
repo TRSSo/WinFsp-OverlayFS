@@ -4,6 +4,17 @@ function Assert-Content([string] $RootDir, [string] $Name, [string] $Expected) {
     if ([IO.File]::ReadAllText($file) -cne $Expected) { throw "Unexpected contents: $file" }
 }
 
+function Assert-SharedBackingContent([string] $Path, [string] $Expected) {
+    # A mounted writer may still be closing when we open the native backing file.
+    $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+    $reader = [IO.StreamReader]::new([IO.File]::Open($Path, 'Open', 'Read', $share))
+    try {
+        if ($reader.ReadToEnd() -cne $Expected) { throw "Unexpected restricted upper content: $Path" }
+    } finally {
+        $reader.Dispose()
+    }
+}
+
 function Assert-Pristine([string] $Path) {
     Assert-Content $Path 'config.txt' 'seed'
     Assert-Content $Path 'remove-me.txt' 'lower'

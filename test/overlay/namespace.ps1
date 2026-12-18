@@ -41,7 +41,7 @@ function Test-PrivateDirectoryAttributeDenied([string] $Mount, [string] $Upper, 
         }
 
         [IO.File]::AppendAllText((Join-Path $Mount "$folder\copy.txt"), '+edited')
-        Assert-Content $Upper "$folder\copy.txt" 'lower+edited'
+        Assert-SharedBackingContent (Join-Path $Upper "$folder\copy.txt") 'lower+edited'
         Assert-Content $Lower "$folder\copy.txt" 'lower'
         [IO.File]::Delete((Join-Path $Mount "$folder\delete.txt"))
         if (![IO.File]::Exists((Join-Path $markers 'delete.txt')) -or
@@ -65,7 +65,7 @@ function Test-PrivateDirectoryAttributeDenied([string] $Mount, [string] $Upper, 
 
     [IO.File]::AppendAllText((Join-Path $Mount "$folder\copy-retry.txt"), '+edited')
     [IO.File]::Delete((Join-Path $Mount "$folder\delete-retry.txt"))
-    Assert-Content $Upper "$folder\copy-retry.txt" 'lower+edited'
+    Assert-SharedBackingContent (Join-Path $Upper "$folder\copy-retry.txt") 'lower+edited'
     if (![IO.File]::Exists((Join-Path $markers 'delete-retry.txt'))) { throw 'Whiteout retry did not publish the marker' }
     Assert-InternalDirectoryAttributes $stage
     Assert-InternalDirectoryAttributes $markers

@@ -8,6 +8,7 @@ param(
     [Parameter(Mandatory)] [string] $WorkDir,
     [string] $Sdk,
     [switch] $ExtendedTrace,
+    [string] $LazyTracePath,
     [string] $ResultPath,
     [System.Collections.Generic.List[object]] $CheckReport
 )
@@ -41,9 +42,9 @@ $siblingText = 'This separately archived document must not change.'
 $fixtureLength = $utf8Bom.GetByteCount($initialText)
 $savedDocument = 'x'
 $saveBenchPayloads = [ordered]@{}
-if ($ResultPath) {
+if ($ResultPath -or $LazyTracePath) {
     $line = ('0123456789abcdef' * 7) + 'abcdefghijklmno' + "`n"
-    $saveBenchPayloads['128 B'] = $line
+    if ($ResultPath) { $saveBenchPayloads['128 B'] = $line }
     $saveBenchPayloads['1 MiB'] = $line * 8192
 }
 function Get-SaveBenchDocument([int] $Bytes, [int] $Round) { "save-bench-$Bytes-$Round.txt" }
@@ -64,7 +65,8 @@ Invoke-PortableCheck 'Both' 'Prepare pinned fixture' {
     [IO.File]::WriteAllText((Join-Path $portableDir $document), $initialText, $utf8Bom)
     [IO.File]::WriteAllText((Join-Path $portableDir $benchmarkDocument), $benchmarkText)
     foreach ($payload in $saveBenchPayloads.Values) {
-        foreach ($round in 0..5) {
+        $rounds = if ($ResultPath) { 0..5 } else { @(1) }
+        foreach ($round in $rounds) {
             $name = Get-SaveBenchDocument $payload.Length $round
             [IO.File]::WriteAllText((Join-Path $portableDir $name), $payload, $utf8Bom)
         }
@@ -393,6 +395,7 @@ function New-PortableMount([string] $Arm, [string] $Tag, [string] $UpperPath = '
             $options = @('-l', $lower, '-u', $upper, '-m', $name)
             if ($Arm -eq 'batch') { $options += '--batch-lower-parents' }
             if ($Arm -eq 'batch-upper') { $options += '--batch-upper-parents' }
+            if ($Arm -eq 'lazy-write') { $options += '--lazy-write-copy-up' }
             $exe = $OverlayPath
             if ($ProfileExe) {
                 $exe = $ProfileExe
@@ -434,6 +437,14 @@ if ($ResultPath) {
             }
         } catch { $failures.Add($_.Exception.GetBaseException().Message) }
     }
+}
+if ($LazyTracePath) {
+    try {
+        Invoke-PortableCheck 'All' 'Optional lazy first Save comparison' {
+            & (Join-Path $PSScriptRoot '../benchmark/portable-save-trace.ps1') -Sdk $Sdk -LazyOnly `
+                -ResultPath $LazyTracePath
+        }
+    } catch { $failures.Add($_.Exception.GetBaseException().Message) }
 }
 function Test-PortableUpper([string] $Arm, [string] $Tag, [string] $UpperPath = '') {
     $state = Invoke-PortableCheck $arm 'Initial mount' { New-PortableMount $arm "save-$Tag" $UpperPath }

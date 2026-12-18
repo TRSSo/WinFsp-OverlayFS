@@ -19,6 +19,10 @@
   X(CopyReadEof, "Copy.read_eof") \
   X(CopyReadFailed, "Copy.read_failed") \
   X(CopyWrite, "Copy.write_data") \
+  X(DocumentCopy, "Copy.document_data") \
+  X(DocumentWriteOpen, "Open.document_write") \
+  X(DocumentReadWriteOpen, "Open.document_read_write") \
+  X(DocumentLazyOpen, "Open.document_lazy") \
   X(CopyMetadata, "Copy.set_basic_info") \
   X(CopyPublish, "Copy.publish_rename") \
   X(Whiteout, "Attributes.whiteout") \
@@ -83,7 +87,9 @@ typedef struct {
 } BUCKET;
 
 static BUCKET Profile[BucketCount];
-static volatile LONG64 CopyWrittenBytes;
+static volatile LONG64 CopyWrittenBytes, DocumentCopyBytes;
+static PCWSTR DocumentTarget;
+static __declspec(thread) BOOL DocumentCopyContext;
 static volatile LONG Enabled;
 static __declspec(thread) BOOL InOpen, InDirectory;
 static __declspec(thread) PCWSTR CallbackName;
@@ -486,8 +492,13 @@ static BOOL WINAPI ProfileWriteFile(HANDLE H, LPCVOID Buffer, DWORD Size, LPDWOR
   LONGLONG Start = !Overlapped ? Begin() : 0;
   BOOL Result = WriteFile(H, Buffer, Size, Bytes, Overlapped);
   TIMED_END_DETAIL(CopyWrite, do {
-    if (Result && Bytes && !Overlapped)
+    if (Result && Bytes && !Overlapped) {
       InterlockedAdd64(&CopyWrittenBytes, *Bytes);
+      if (DocumentCopyContext) {
+        InterlockedAdd64(&DocumentCopyBytes, *Bytes);
+        InterlockedIncrement64(&Profile[DocumentCopy].Calls);
+      }
+    }
   } while (0));
   return Result;
 }
@@ -505,7 +516,16 @@ static NTSTATUS ProfileOpen(FSP_FILE_SYSTEM *Fs, PCWSTR Name, UINT32 Options,
   LONGLONG Start = Begin();
   InOpen = !!Start;
   CallbackName = Start ? Name : NULL;
+  DocumentCopyContext = Start && DocumentTarget && !_wcsicmp(Name, DocumentTarget);
   NTSTATUS R = OvlOpen(Fs, Name, Options, Granted, Context, Info);
+  if (DocumentCopyContext && NT_SUCCESS(R) && (Granted & FILE_WRITE_DATA)) {
+    InterlockedIncrement64(&Profile[DocumentWriteOpen].Calls);
+    if (Granted & FILE_READ_DATA)
+      InterlockedIncrement64(&Profile[DocumentReadWriteOpen].Calls);
+    if (((OVL_DESC *)*Context)->LazyWrite)
+      InterlockedIncrement64(&Profile[DocumentLazyOpen].Calls);
+  }
+  DocumentCopyContext = FALSE;
 #ifdef OVL_PROFILE_OVERWRITE_OPTIONS
   if (Start && NT_SUCCESS(R))
     fprintf(stderr, "COPY-OPEN-OPTIONS path=%ls options=0x%08lx access=0x%08lx attrs=0x%08lx pending=%d\n",
@@ -562,6 +582,12 @@ static NTSTATUS ProfileRead(FSP_FILE_SYSTEM *Fs, PVOID Context, PVOID Buffer,
    not additional elapsed time. The production build does not wrap these. */
 static FSP_FILE_SYSTEM_INTERFACE SaveCallbacks;
 
+static void BeginDocumentCallback(LONGLONG Start, PVOID Context) {
+  const OVL_DESC *Desc = Context;
+  DocumentCopyContext = Start && DocumentTarget && Desc && Desc->RelName &&
+      !_wcsicmp(Desc->RelName, DocumentTarget);
+}
+
 #define PROFILE_SAVE_STATUS(Name, Bucket, Arguments, Parameters) \
   static NTSTATUS Profile##Name Arguments { \
     LONGLONG Start = Begin(); \
@@ -581,15 +607,26 @@ PROFILE_SAVE_STATUS(CreateEx, CallbackCreate,
      BOOLEAN IsReparse, PVOID *Context, FSP_FSCTL_FILE_INFO *Info),
     (Fs, Name, Options, Access, Attr, Sd, Allocation, Extra, Length, IsReparse, Context, Info))
 
-PROFILE_SAVE_STATUS(Overwrite, CallbackOverwrite,
-    (FSP_FILE_SYSTEM *Fs, PVOID Context, UINT32 Attr, BOOLEAN Replace,
-     UINT64 Allocation, FSP_FSCTL_FILE_INFO *Info),
-    (Fs, Context, Attr, Replace, Allocation, Info))
+static NTSTATUS ProfileOverwriteEx(FSP_FILE_SYSTEM *Fs, PVOID Context, UINT32 Attr,
+                                   BOOLEAN Replace, UINT64 Allocation, PFILE_FULL_EA_INFORMATION Ea,
+                                   ULONG Length, FSP_FSCTL_FILE_INFO *Info) {
+  LONGLONG Start = Begin();
+  BeginDocumentCallback(Start, Context);
+  NTSTATUS R = SaveCallbacks.OverwriteEx(Fs, Context, Attr, Replace, Allocation, Ea, Length, Info);
+  DocumentCopyContext = FALSE;
+  Record(CallbackOverwrite, Start);
+  return R;
+}
 
-PROFILE_SAVE_STATUS(OverwriteEx, CallbackOverwrite,
-    (FSP_FILE_SYSTEM *Fs, PVOID Context, UINT32 Attr, BOOLEAN Replace, UINT64 Allocation,
-     PFILE_FULL_EA_INFORMATION Ea, ULONG Length, FSP_FSCTL_FILE_INFO *Info),
-    (Fs, Context, Attr, Replace, Allocation, Ea, Length, Info))
+static NTSTATUS ProfileOverwrite(FSP_FILE_SYSTEM *Fs, PVOID Context, UINT32 Attr,
+                                 BOOLEAN Replace, UINT64 Allocation, FSP_FSCTL_FILE_INFO *Info) {
+  LONGLONG Start = Begin();
+  BeginDocumentCallback(Start, Context);
+  NTSTATUS R = SaveCallbacks.Overwrite(Fs, Context, Attr, Replace, Allocation, Info);
+  DocumentCopyContext = FALSE;
+  Record(CallbackOverwrite, Start);
+  return R;
+}
 
 static NTSTATUS ProfileWrite(FSP_FILE_SYSTEM *Fs, PVOID Context, PVOID Buffer,
                              UINT64 Offset, ULONG Size, BOOLEAN WriteToEnd,
@@ -598,7 +635,9 @@ static NTSTATUS ProfileWrite(FSP_FILE_SYSTEM *Fs, PVOID Context, PVOID Buffer,
 #ifdef OVL_PROFILE_SMALL_IO
   InSmallIo = Start ? 2 : 0;
 #endif
+  BeginDocumentCallback(Start, Context);
   NTSTATUS R = SaveCallbacks.Write(Fs, Context, Buffer, Offset, Size, WriteToEnd, Constrained, Bytes, Info);
+  DocumentCopyContext = FALSE;
 #ifdef OVL_PROFILE_SMALL_IO
   InSmallIo = 0;
   SmallIoEvent = NULL;
@@ -618,7 +657,9 @@ PROFILE_SAVE_STATUS(GetVolumeInfo, CallbackVolume,
 static NTSTATUS ProfileSetFileSize(FSP_FILE_SYSTEM *Fs, PVOID Context, UINT64 Size,
                                    BOOLEAN Allocate, FSP_FSCTL_FILE_INFO *Info) {
   LONGLONG Start = Begin();
+  BeginDocumentCallback(Start, Context);
   NTSTATUS R = SaveCallbacks.SetFileSize(Fs, Context, Size, Allocate, Info);
+  DocumentCopyContext = FALSE;
   Record(CallbackSetSize, Start);
   TraceCopyFlow(Context, "SetFileSize", 0, Size, Allocate, R);
   return R;
@@ -819,7 +860,8 @@ static DWORD WINAPI Collect(LPVOID Unused) {
             InterlockedCompareExchange64(&Profile[i].Calls, 0, 0),
             InterlockedCompareExchange64(&Profile[i].Ticks, 0, 0),
             Frequency.QuadPart,
-            i == CopyWrite ? InterlockedCompareExchange64(&CopyWrittenBytes, 0, 0) : (LONG64)0);
+            i == CopyWrite ? InterlockedCompareExchange64(&CopyWrittenBytes, 0, 0) :
+            i == DocumentCopy ? InterlockedCompareExchange64(&DocumentCopyBytes, 0, 0) : (LONG64)0);
   fclose(Report);
   if (!WriteNameReport(Frequency.QuadPart))
     return 4;
@@ -839,6 +881,13 @@ int wmain(int argc, WCHAR **argv) {
       !wcsncmp(argv[OverlayArgc - 1], NameOption, ARRAYSIZE(NameOption) - 1)) {
     NameReportPath = argv[--OverlayArgc] + ARRAYSIZE(NameOption) - 1;
     if (!*NameReportPath)
+      return 2;
+  }
+  const WCHAR DocumentOption[] = L"--profile-document=";
+  if (OverlayArgc > 1 &&
+      !wcsncmp(argv[OverlayArgc - 1], DocumentOption, ARRAYSIZE(DocumentOption) - 1)) {
+    DocumentTarget = argv[--OverlayArgc] + ARRAYSIZE(DocumentOption) - 1;
+    if (!*DocumentTarget)
       return 2;
   }
   if (!Command || !Ack)

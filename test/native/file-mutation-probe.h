@@ -140,6 +140,53 @@ done:
   return Result;
 }
 
+static BOOL ReadFirstUnbufferedBlock(HANDLE H, PVOID Buffer) {
+  LARGE_INTEGER Offset = {0};
+  DWORD Read;
+  return SetFilePointerEx(H, Offset, NULL, FILE_BEGIN) &&
+         ReadFile(H, Buffer, 4096, &Read, NULL) && Read == 4096;
+}
+
+static int TestLazyRetainedReader(PCWSTR Path) {
+  DWORD Share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+  HANDLE Old = INVALID_HANDLE_VALUE, Writer = INVALID_HANDLE_VALUE, New = INVALID_HANDLE_VALUE;
+  BYTE *Data = VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+  int Result = 1;
+  if (!Data)
+    goto done;
+  BYTE *Check = Data + 4096;
+  Result = 2;
+  Old = CreateFileW(Path, GENERIC_READ, Share, NULL, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, NULL);
+  if (Old == INVALID_HANDLE_VALUE || !ReadFirstUnbufferedBlock(Old, Data))
+    goto done;
+  Result = 3;
+  Writer = CreateFileW(Path, GENERIC_WRITE, Share, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (Writer == INVALID_HANDLE_VALUE)
+    goto done;
+  BYTE Mark = Data[0] ^ 0xff;
+  DWORD Written;
+  if (!WriteFile(Writer, &Mark, 1, &Written, NULL) || Written != 1 || !FlushFileBuffers(Writer))
+    goto done;
+  CloseHandle(Writer);
+  Writer = INVALID_HANDLE_VALUE;
+  Result = 4;
+  if (!ReadFirstUnbufferedBlock(Old, Check) || memcmp(Data, Check, 4096))
+    goto done;
+  Result = 5;
+  New = CreateFileW(Path, GENERIC_READ, Share, NULL, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, NULL);
+  if (New == INVALID_HANDLE_VALUE || !ReadFirstUnbufferedBlock(New, Check) ||
+      Check[0] != Mark || memcmp(Data + 1, Check + 1, 4095))
+    goto done;
+  Result = 0;
+done:
+  if (Result) fprintf(stderr, "Retained-reader probe %d: Win32 %lu\n", Result, GetLastError());
+  if (New != INVALID_HANDLE_VALUE) CloseHandle(New);
+  if (Writer != INVALID_HANDLE_VALUE) CloseHandle(Writer);
+  if (Old != INVALID_HANDLE_VALUE) CloseHandle(Old);
+  if (Data) VirtualFree(Data, 0, MEM_RELEASE);
+  return Result;
+}
+
 typedef struct {
   HANDLE Start, File;
   LONGLONG Offset;

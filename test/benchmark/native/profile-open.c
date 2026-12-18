@@ -456,7 +456,7 @@ static NTSTATUS ProfileOpen(FSP_FILE_SYSTEM *Fs, PCWSTR Name, UINT32 Options,
   NTSTATUS R = OvlOpen(Fs, Name, Options, Granted, Context, Info);
 #ifdef OVL_PROFILE_OVERWRITE_OPTIONS
   if (Start && NT_SUCCESS(R))
-    printf("COPY-OPEN-OPTIONS path=%ls options=0x%08lx access=0x%08lx attrs=0x%08lx pending=%d\n",
+    fprintf(stderr, "COPY-OPEN-OPTIONS path=%ls options=0x%08lx access=0x%08lx attrs=0x%08lx pending=%d\n",
            Name, (ULONG)Options, (ULONG)Granted, (ULONG)Info->FileAttributes,
            ((OVL_DESC *)*Context)->PendingOverwrite);
 #endif

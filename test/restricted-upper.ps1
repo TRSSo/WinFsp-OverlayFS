@@ -70,9 +70,19 @@ function Test-RestrictedUpper {
             if ($LASTEXITCODE -ne 0) { throw "Restricted upper capability check failed: $LASTEXITCODE" }
             foreach ($name in @('with-stream', 'with-ea')) {
                 Assert-Content $mount $name $name
-                Assert-CopyUpUnsupported $name {
-                    $handle = [IO.File]::Open((Join-Path $mount $name), [IO.FileMode]::Open, [IO.FileAccess]::Write)
+                $path = Join-Path $mount $name
+                $handle = [IO.FileStream]::new($path, 'Open', 'Write', 'ReadWrite', 1)
+                try {
+                    if ([IO.File]::Exists((Join-Path $backing $name))) {
+                        throw "Write-only Open published an upper file: $name"
+                    }
+                    Assert-CopyUpUnsupported "$name/first write" { $handle.WriteByte(88) }
+                } finally {
                     $handle.Dispose()
+                }
+                # Read/write requests stay on the eager path and still fail at Open.
+                Assert-CopyUpUnsupported "$name/read-write open" {
+                    [IO.File]::Open($path, 'Open', 'ReadWrite', 'ReadWrite').Dispose()
                 }
                 if ([IO.File]::Exists((Join-Path $backing $name))) {
                     throw "Failed copy-up published an upper file: $name"

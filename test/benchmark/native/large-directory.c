@@ -113,18 +113,25 @@ static int QueryPatterns(PCWSTR Directory) {
                                     FindExSearchNameMatch, NULL, 0);
     DWORD Error = Search == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
     QueryPerformanceCounter(&End);
-    BOOL Ok;
     if (Search == INVALID_HANDLE_VALUE) {
-      Ok = !Cases[I].Expected && (Error == ERROR_FILE_NOT_FOUND || Error == ERROR_NO_MORE_FILES);
+      if (Cases[I].Expected || (Error != ERROR_FILE_NOT_FOUND && Error != ERROR_NO_MORE_FILES)) {
+        fwprintf(stderr, L"Directory search %ls did not open: Win32=%lu expected=%ls\n",
+                 Cases[I].Label, Error, Cases[I].Expected ? Cases[I].Expected : L"(no match)");
+        return 8;
+      }
     } else {
-      Ok = Cases[I].Expected && !wcscmp(Entry.cFileName, Cases[I].Expected);
-      if (FindNextFileW(Search, &Entry) || GetLastError() != ERROR_NO_MORE_FILES)
-        Ok = FALSE;
+      BOOL NameOk = Cases[I].Expected && !wcscmp(Entry.cFileName, Cases[I].Expected);
+      if (!NameOk)
+        fwprintf(stderr, L"Directory search %ls first=%ls expected=%ls\n",
+                 Cases[I].Label, Entry.cFileName, Cases[I].Expected ? Cases[I].Expected : L"(no match)");
+      BOOL More = FindNextFileW(Search, &Entry);
+      DWORD NextError = More ? ERROR_SUCCESS : GetLastError();
+      if (More || NextError != ERROR_NO_MORE_FILES)
+        fwprintf(stderr, L"Directory search %ls next=%ls Win32=%lu\n",
+                 Cases[I].Label, More ? Entry.cFileName : L"(no match)", NextError);
       FindClose(Search);
-    }
-    if (!Ok) {
-      fwprintf(stderr, L"Unexpected directory search result: %ls Win32=%lu\n", Cases[I].Label, Error);
-      return 8;
+      if (!NameOk || More || NextError != ERROR_NO_MORE_FILES)
+        return 8;
     }
     printf("%ls,%.3f\n", Cases[I].Label,
            1000.0 * (End.QuadPart - Start.QuadPart) / Frequency.QuadPart);

@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)] [string] $OverlayPath,
     [Parameter(Mandatory)] [string] $CopyProbePath,
     [switch] $Posix,
-    [ValidateSet('none', 'core', 'full', 'copy-up', 'small-io', 'large-directory', 'directory-names', 'directory-entry-init', 'dwarfs-directory-hash')] [string] $BenchmarkScope = 'none',
+    [ValidateSet('none', 'core', 'full', 'copy-up', 'small-io', 'large-directory', 'directory-names', 'directory-entry-init', 'dwarfs-directory-hash', 'allocator-ab')] [string] $BenchmarkScope = 'none',
     [switch] $StandardUser,
     [string] $WinFspVersion = $env:WINFSP_VER,
     [string] $WinFspArchive = $env:WINFSP_TESTS_NAME,
@@ -994,6 +994,12 @@ public static class MatrixWinFsp {
         & (Join-Path $PSScriptRoot 'benchmark/directory-names.ps1') -Sdk $sdk -EntryInit:$entryInit `
             -WorkDir (Join-Path $root 'directory-names') `
             -ResultPath (Join-Path $env:GITHUB_WORKSPACE "windows-mount-bench.profile-$BenchmarkScope.csv")
+    }
+    if ($BenchmarkScope -eq 'allocator-ab') {
+        & (Join-Path $PSScriptRoot 'benchmark/allocator-ab.ps1') -Sdk $sdk -Dwarfs $portable.Dwarfs `
+            -MkDwarfs $portable.MkDwarfs -FixtureOwner $owner -FixtureGroup $group `
+            -WorkDir (Join-Path $root 'allocator-ab') `
+            -ResultPath (Join-Path $env:GITHUB_WORKSPACE 'windows-mount-bench.profile-allocator-ab.csv')
     }
     if ($BenchmarkScope -ne 'none' -and $CiSummary) {
         $CiSummary.Benchmark.PortableAndBenchmarkSeconds = $benchWatch.Elapsed.TotalSeconds

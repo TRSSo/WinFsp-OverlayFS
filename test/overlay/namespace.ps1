@@ -525,17 +525,21 @@ function Test-UnicodeMergeNames($Mount, $Lower, $Upper, $Label, $Phase) {
         $markers = Join-Path $writable "$([char]0xF03A)whiteout$([char]0xF02E)"
         $null = [IO.Directory]::CreateDirectory($markers)
         [IO.File]::WriteAllText((Join-Path $writable $shadow), 'upper Unicode')
+        [IO.File]::WriteAllText((Join-Path $writable 'collision-lge63m.txt'), 'upper collision')
         [IO.File]::WriteAllBytes((Join-Path $markers $hidden), [byte[]]::new(0))
     }
 
     $entries = @(Get-ChildItem -LiteralPath (Join-Path $Mount $dir) -Force -Name)
     $ordinal = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $ordinal.UnionWith([string[]]$entries)
-    if ($entries.Count -ne 3 -or !$ordinal.SetEquals([string[]]@($shadow, $composed, $decomposed))) {
+    $expected = [string[]]@($shadow, $composed, $decomposed, 'collision-o2zotx.txt', 'collision-lge63m.txt')
+    if ($entries.Count -ne $expected.Count -or !$ordinal.SetEquals($expected)) {
         throw "Unicode directory merge ($Label / $Phase): got $($entries -join ', ')"
     }
     Assert-Content $Mount "$dir\Étage.txt" 'upper Unicode'
     Assert-Content $Lower "$dir\Étage.txt" 'lower Unicode'
     Assert-Content $Lower "$dir\Ömega.txt" 'hidden lower Unicode'
-    Write-Host "PASS Unicode shadow and whiteout; distinct normalization forms stay distinct / $Label / $Phase"
+    Assert-Content $Mount "$dir\collision-o2zotx.txt" 'lower collision'
+    Assert-Content $Mount "$dir\collision-lge63m.txt" 'upper collision'
+    Write-Host "PASS Unicode shadow and whiteout; distinct normalizations and equal-hash names retained / $Label / $Phase"
 }

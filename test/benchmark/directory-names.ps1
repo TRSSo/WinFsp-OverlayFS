@@ -17,12 +17,15 @@ function Replace-VariantAnchor([string] $Source, [string] $Anchor, [string] $Rep
     }
     $Source.Replace($Anchor, $Replacement)
 }
-# Cache a full hash alongside each stored key, not in the pointer table.
-# Keep exact comparison on hash hits; the 4-byte header may be unaligned.
-function Get-DirectoryHashCacheSource([string] $Source) {
-    $output = Replace-VariantAnchor $Source 'static PWSTR NameSetStore(NAMESET *Set, PCWSTR Name) {' @'
+# Reconstruct the former key format in scratch builds for like-for-like measurements.
+function Get-UncachedDirectoryNameSource([string] $Source) {
+    $output = $Source
+    $withHash = @'
 enum { NameHashChars = sizeof(ULONG) / sizeof(WCHAR) };
+C_ASSERT(sizeof(ULONG) % sizeof(WCHAR) == 0);
 
+/* Arena keys carry their cached FNV hash in front of the UTF-16 name.
+   The arena is WCHAR-aligned, so read/write the hash with memcpy. */
 static ULONG StoredDirectoryHash(PCWSTR Name) {
   ULONG Hash;
   memcpy(&Hash, Name - NameHashChars, sizeof Hash);
@@ -31,38 +34,43 @@ static ULONG StoredDirectoryHash(PCWSTR Name) {
 
 static PWSTR NameSetStore(NAMESET *Set, PCWSTR Name, ULONG Hash) {
 '@
-    $output = Replace-VariantAnchor $output '  SIZE_T Chars = wcslen(Name) + 1;' '  SIZE_T Chars = wcslen(Name) + 1 + NameHashChars;'
-    $storeAnchor = @'
-  memcpy(Stored, Name, Chars * sizeof(WCHAR));
-  return Stored;
-'@
-    $storeHash = @'
+    $withoutHash = 'static PWSTR NameSetStore(NAMESET *Set, PCWSTR Name) {'
+    $output = Replace-VariantAnchor $output $withHash $withoutHash
+    $output = Replace-VariantAnchor $output '  SIZE_T Chars = wcslen(Name) + 1 + NameHashChars;' '  SIZE_T Chars = wcslen(Name) + 1;'
+    $withHash = @'
   memcpy(Stored, &Hash, sizeof Hash);
   Stored += NameHashChars;
   memcpy(Stored, Name, (Chars - NameHashChars) * sizeof(WCHAR));
   return Stored;
 '@
-    $output = Replace-VariantAnchor $output $storeAnchor $storeHash
-    $output = Replace-VariantAnchor $output 'ULONG j = NameHash(e)' 'ULONG j = StoredDirectoryHash(e)'
-    $output = Replace-VariantAnchor $output '  ULONG i = NameHash(Name) & (Set->Capacity - 1);' @'
+    $withoutHash = @'
+  memcpy(Stored, Name, Chars * sizeof(WCHAR));
+  return Stored;
+'@
+    $output = Replace-VariantAnchor $output $withHash $withoutHash
+    $output = Replace-VariantAnchor $output 'ULONG j = StoredDirectoryHash(e)' 'ULONG j = NameHash(e)'
+    $withHash = @'
   ULONG Hash = NameHash(Name);
   ULONG i = Hash & (Set->Capacity - 1);
 '@
-    $output = Replace-VariantAnchor $output 'NameSetStore(Set, Name);' 'NameSetStore(Set, Name, Hash);'
-    Replace-VariantAnchor $output 'if (SameDirectoryName(e, Name))' 'if (StoredDirectoryHash(e) == Hash && SameDirectoryName(e, Name))'
+    $withoutHash = '  ULONG i = NameHash(Name) & (Set->Capacity - 1);'
+    $output = Replace-VariantAnchor $output $withHash $withoutHash
+    $output = Replace-VariantAnchor $output 'NameSetStore(Set, Name, Hash);' 'NameSetStore(Set, Name);'
+    $output = Replace-VariantAnchor $output 'if (StoredDirectoryHash(e) == Hash && SameDirectoryName(e, Name))' 'if (SameDirectoryName(e, Name))'
+    $output
 }
 
-$variants = @{ stock = $implementation }
+$variants = @{ uncached = $implementation }
+$directoryNames = [IO.File]::ReadAllText((Join-Path $sourceDir 'directory-names.inc')).Replace([string][char]13, '')
+$uncached = Get-UncachedDirectoryNameSource $directoryNames
 if ($EntryInit) {
     # WinFsp v2.2 AddDirInfo copies exactly Size bytes, then advances by
     # the aligned length. The output header is initialized and the name
     # bytes contributing to Size are written separately by memcpy.
     $variants['header-only'] = Replace-VariantAnchor $implementation 'memset(Di, 0, sizeof DiBuf);' `
         'memset(Di, 0, FIELD_OFFSET(FSP_FSCTL_DIR_INFO, FileNameBuf));'
-    $directoryNames = [IO.File]::ReadAllText((Join-Path $sourceDir 'directory-names.inc')).Replace([string][char]13, '')
-    $hashCache = Get-DirectoryHashCacheSource $directoryNames
     $variants['hash-cache'] = $implementation
-    $arms = @('stock', 'header-only', 'hash-cache')
+    $arms = @('uncached', 'header-only', 'hash-cache')
 } else {
     $variant = Replace-VariantAnchor $implementation 'char Seen = NameSetInsert(Set, Name);' 'char Seen = Set ? NameSetInsert(Set, Name) : 0;'
     $variant = Replace-VariantAnchor $variant '  if (NT_SUCCESS(R) && HasMarkers) {' @'
@@ -81,7 +89,7 @@ if ($EntryInit) {
 '@
 
     # The compact candidate is built from a scratch copy and never shipped.
-    $names = [IO.File]::ReadAllText((Join-Path $sourceDir 'directory-names.inc')).Replace([string][char]13, '')
+    $names = $uncached
     $helpers = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'directory-names-compact.inc') -Raw
     $compact = Replace-VariantAnchor $names 'static PWSTR NameSetStore' ($helpers + [Environment]::NewLine + 'static PWSTR NameSetStore')
     $compact = Replace-VariantAnchor $compact '  SIZE_T Chars = wcslen(Name) + 1;' @'
@@ -108,7 +116,7 @@ if ($EntryInit) {
 
     $variants['no-nameset'] = $variant
     $variants['compact'] = $implementation
-    $arms = @('stock', 'no-nameset', 'compact')
+    $arms = @('uncached', 'no-nameset', 'compact')
 }
 $servers = @{}
 foreach ($arm in $arms) {
@@ -116,11 +124,12 @@ foreach ($arm in $arms) {
     Copy-Item -LiteralPath (Join-Path $sourceDir 'ovlfs.c') -Destination $dir
     [IO.File]::WriteAllText((Join-Path $dir 'directory-query.inc'), $variants[$arm])
     $exe = Join-Path $WorkDir "directory-$arm.exe"
-    if ($arm -eq 'compact') {
-        [IO.File]::WriteAllText((Join-Path $dir 'directory-names.inc'), $compact)
-    } elseif ($arm -eq 'hash-cache') {
-        [IO.File]::WriteAllText((Join-Path $dir 'directory-names.inc'), $hashCache)
+    $names = switch ($arm) {
+        'compact' { $compact }
+        'hash-cache' { $directoryNames }
+        default { $uncached }
     }
+    [IO.File]::WriteAllText((Join-Path $dir 'directory-names.inc'), $names)
     & cl.exe /nologo /utf-8 /O2 /W3 /I (Join-Path $Sdk 'inc') /I $sourceDir (Join-Path $dir 'ovlfs.c') "/Fo:$(Join-Path $dir 'ovlfs.obj')" /link "/LIBPATH:$(Join-Path $Sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$exe"
     if ($LASTEXITCODE -ne 0) { throw "Could not build directory server: $arm" }
     $servers[$arm] = $exe
@@ -156,7 +165,7 @@ foreach ($name in @('shadow.txt', $lowerAccent, $decomposed, 'hidden.txt')) {
     [IO.File]::WriteAllText((Join-Path $lowerMerged $name), 'lower')
 }
 
-$caseArms = if ($EntryInit) { @('stock', 'header-only', 'hash-cache') } else { @('stock', 'compact') }
+$caseArms = if ($EntryInit) { @('uncached', 'header-only', 'hash-cache') } else { @('uncached', 'compact') }
 $longName = ('x' * 249) + [char]0x03C9 + '.txt'
 $longFile = Join-Path $upper $longName
 [IO.File]::WriteAllText($longFile, 'long name with visible metadata')
@@ -189,7 +198,7 @@ foreach ($caseArm in $caseArms) {
         }
         $view = Join-Path $caseMount 'merged'
         $hidden = Join-Path $view 'hidden.txt'
-        if ($caseArm -eq 'stock') { [IO.File]::Delete($hidden) }
+        if ($caseArm -eq 'uncached') { [IO.File]::Delete($hidden) }
         $actual = @([IO.Directory]::GetFiles($view) | ForEach-Object { [IO.Path]::GetFileName($_) })
         if ($actual.Count -ne 5 -or @($collidingNames | Where-Object { $_ -cnotin $actual }).Count -or 'SHADOW.txt' -cnotin $actual -or $upperAccent -cnotin $actual -or
             $decomposed -cnotin $actual -or [IO.File]::Exists($hidden) -or

@@ -113,9 +113,9 @@ function Add-WindowsBenchmarkSummary($Lines, [string] $Directory, [hashtable] $I
             'First callback ms' = 'snapshot_ms'; 'Backing queries ms' = 'backing_ms'; 'Buffer fills ms' = 'fill_ms';
             'Finalize/index/sort ms' = 'finalize_ms'; 'Other first callback ms' = 'other_snapshot_ms';
             'Output reads across callbacks ms' = 'emit_ms'; 'All callbacks ms' = 'callback_ms'; 'Backing queries' = 'backing_calls' } }
-        'directory-entry-init' = @{ Title = '100,000 upper NTFS names: stock vs header-only clearing and cached name hashes'; Keys = @('workload', 'arm'); Metrics = [ordered]@{
+        'directory-entry-init' = @{ Title = '100,000 upper NTFS names: uncached baseline vs header-only clearing and cached name hashes'; Keys = @('workload', 'arm'); Metrics = [ordered]@{
             'Validated names' = 'entries'; 'First ms' = 'first_ms'; 'Full ms' = 'full_ms'; 'Overlay peak working set growth MiB' = 'peak_ws_growth_mib' } }
-        'directory-names' = @{ Title = '100,000 upper NTFS names: stock, compact keys, and bypass control'; Keys = @('workload', 'arm'); Metrics = [ordered]@{
+        'directory-names' = @{ Title = '100,000 upper NTFS names: uncached baseline, compact keys, and bypass control'; Keys = @('workload', 'arm'); Metrics = [ordered]@{
             'Validated names' = 'entries'; 'First ms' = 'first_ms'; 'Full ms' = 'full_ms'; 'Overlay peak working set growth MiB' = 'peak_ws_growth_mib' } }
         'large-directory' = @{ Title = '100,000-entry directory: time to first visible entry and full scan'; Keys = @('arm'); Metrics = [ordered]@{
             'Visible names' = 'entries'; 'First ms' = 'first_ms'; 'Full ms' = 'full_ms'; 'Overlay peak working set growth MiB' = 'peak_ws_growth_mib' } }

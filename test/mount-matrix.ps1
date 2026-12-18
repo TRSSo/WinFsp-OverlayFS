@@ -578,6 +578,8 @@ try {
     $unicodeMerge = Join-Path $seed 'unicode-merge'
     $null = [IO.Directory]::CreateDirectory($unicodeMerge)
     [IO.File]::WriteAllText((Join-Path $unicodeMerge 'Étage.txt'), 'lower Unicode')
+    # Same folded 32-bit FNV hash as collision-lge63m.txt in the upper fixture.
+    [IO.File]::WriteAllText((Join-Path $unicodeMerge 'collision-o2zotx.txt'), 'lower collision')
     [IO.File]::WriteAllText((Join-Path $unicodeMerge 'Ömega.txt'), 'hidden lower Unicode')
     [IO.File]::WriteAllText((Join-Path $unicodeMerge 'Café.txt'), 'composed')
     [IO.File]::WriteAllText((Join-Path $unicodeMerge "Cafe$([char]0x0301).txt"), 'decomposed')

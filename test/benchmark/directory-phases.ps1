@@ -9,9 +9,11 @@ function Measure-DirectoryPhases([string] $Sdk, [string] $WorkDir, [string] $Pro
         $profile = Join-Path $WorkDir "directory-$mode.exe"
         if (![IO.File]::Exists($profile)) {
             $includes = @('/I', (Join-Path $Sdk 'inc'))
+            $scratch = [IO.Directory]::CreateDirectory((Join-Path $WorkDir "$mode-src")).FullName
+            Copy-Item -LiteralPath (Join-Path $sourceDir 'ovlfs.c') -Destination $scratch
+            $names = [IO.File]::ReadAllText((Join-Path $sourceDir 'directory-names.inc')).Replace([string][char]13, '')
+            if ($mode -ne 'cache-detail') { $names = Get-UncachedDirectoryNameSource $names }
             if ($mode -ne 'phases') {
-                $scratch = [IO.Directory]::CreateDirectory((Join-Path $WorkDir "$mode-src")).FullName
-                Copy-Item -LiteralPath (Join-Path $sourceDir 'ovlfs.c') -Destination $scratch
                 $query = [IO.File]::ReadAllText((Join-Path $sourceDir 'directory-query.inc')).Replace([string][char]13, '')
                 $query = Replace-VariantAnchor $query '  char Seen = NameSetInsert(Set, Name);' @'
   LONGLONG DedupStart = DirectoryDetailBegin();
@@ -38,8 +40,6 @@ function Measure-DirectoryPhases([string] $Sdk, [string] $WorkDir, [string] $Pro
 '@
                 $query = Replace-VariantAnchor $query ($convertAnchor.Replace([string][char]13, '')) ($convertProbe.Replace([string][char]13, ''))
                 [IO.File]::WriteAllText((Join-Path $scratch 'directory-query.inc'), $query)
-                $names = [IO.File]::ReadAllText((Join-Path $sourceDir 'directory-names.inc')).Replace([string][char]13, '')
-                if ($mode -eq 'cache-detail') { $names = Get-DirectoryHashCacheSource $names }
                 $names = Replace-VariantAnchor $names '    ULONG NewCap = Set->Capacity * 2;' @'
     LONGLONG GrowthStart = DirectoryDetailBegin();
     ULONG NewCap = Set->Capacity * 2;
@@ -48,10 +48,10 @@ function Measure-DirectoryPhases([string] $Sdk, [string] $WorkDir, [string] $Pro
     Set->Capacity = NewCap;
     DirectoryDetailEnd(EnumPhaseGrowth, GrowthStart);
 '@
-                [IO.File]::WriteAllText((Join-Path $scratch 'directory-names.inc'), $names)
-                $includes += @('/DOVL_PROFILE_DIRECTORY_DETAIL', '/I', $scratch)
+                $includes += '/DOVL_PROFILE_DIRECTORY_DETAIL'
             }
-            $includes += @('/I', $sourceDir)
+            [IO.File]::WriteAllText((Join-Path $scratch 'directory-names.inc'), $names)
+            $includes += @('/I', $scratch, '/I', $sourceDir)
             & cl.exe /nologo /utf-8 /O2 /W3 /DOVL_PROFILE_DIRECTORY_PHASES @includes `
                 (Join-Path $PSScriptRoot 'native/profile-open.c') "/Fo:$(Join-Path $WorkDir "directory-$mode.obj")" `
                 /link "/LIBPATH:$(Join-Path $Sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$profile" | Out-Host

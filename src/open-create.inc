@@ -331,6 +331,17 @@ static NTSTATUS CheckEaKnowledge(PCWSTR Path, BOOLEAN IsDir) {
   return R;
 }
 
+/* WinFsp's create dispatcher forwards the native disposition in the
+   high byte. Do not infer it from write permissions or predict SetEndOfFile. */
+static BOOL CanStageOverwrite(UINT32 Options, UINT32 Access, DWORD Attr) {
+  const ULONG Allowed = FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT |
+      FILE_SYNCHRONOUS_IO_NONALERT | FILE_SYNCHRONOUS_IO_ALERT | FILE_WRITE_THROUGH;
+  return (Options >> 24) == FILE_OVERWRITE && !(Options & 0x00ffffff & ~Allowed) &&
+      (Access & FILE_WRITE_DATA) && !(Access & DELETE) &&
+      !(Attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT |
+                FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SPARSE_FILE));
+}
+
 /* 打开现有文件或目录 (处理只读透传和写时复制) */
 static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
                         UINT32 CreateOptions, UINT32 GrantedAccess,
@@ -367,7 +378,7 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
   }
   PWSTR Lower = 0;
   DWORD LowerAttr = INVALID_FILE_ATTRIBUTES;
-  BOOLEAN Copied = FALSE;
+  BOOLEAN Copied = FALSE, PendingOverwrite = FALSE;
   NTSTATUS R;
 
   if (UpperExists) {
@@ -426,6 +437,15 @@ static NTSTATUS OvlOpen(FSP_FILE_SYSTEM *Fs, PCWSTR FileName,
       }
     }
 
+    if (CanStageOverwrite(CreateOptions, GrantedAccess, LowerAttr)) {
+      /* Hold the same lower object, but leave it visible until WinFsp
+         completes its overwrite/share checks and calls OverwriteEx. */
+      h = OpenCopySource(Lower);
+      if (h != INVALID_HANDLE_VALUE) {
+        PendingOverwrite = TRUE;
+        goto Opened;
+      }
+    }
     if (Writable && !(LowerAttr & FILE_ATTRIBUTE_REPARSE_POINT)) {
       /* 写打开 => 立即 copy-up */
       R = EnsureUpperParents(FileName);
@@ -499,6 +519,7 @@ Opened:
     return STATUS_NO_MEMORY;
   }
 
+  d->PendingOverwrite = PendingOverwrite;
   d->IsLink = (FileInfo->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
   if (d->IsLink && (!(CreateOptions & FILE_OPEN_REPARSE_POINT) ||
                     !SupportedRawTag(FileInfo->ReparseTag))) {
@@ -521,27 +542,14 @@ Opened:
   return STATUS_SUCCESS;
 }
 
-/* Let the writable backing filesystem perform the actual overwrite.
-   The empty relative name reopens the existing object, never a replacement
-   at its former path. A failed overwrite leaves our original handle alone. */
-static NTSTATUS OvlOverwriteEx(FSP_FILE_SYSTEM *Fs, PVOID Context, UINT32 Attr,
-                               BOOLEAN Replace, UINT64 Allocation,
-                               PFILE_FULL_EA_INFORMATION Ea, ULONG Length,
-                               FSP_FSCTL_FILE_INFO *Info) {
-  (void)Fs;
-  OVL_DESC *Desc = Context;
-  if (Length && (!g_UpperHasEas || Desc->IsStream || Desc->IsLink || Desc->IsDirectory))
-    return STATUS_EAS_NOT_SUPPORTED;
-  if (Allocation > MAXLONGLONG)
-    return STATUS_INVALID_PARAMETER;
-  NTSTATUS R = EnsureUpperWritable(Desc);
-  if (!NT_SUCCESS(R))
-    return R;
-
+/* Reopen the same backing object, not the current occupant of its former name. */
+static NTSTATUS OverwriteBacking(const OVL_DESC *Desc, HANDLE Original, UINT32 Attr,
+                                 BOOLEAN Replace, UINT64 Allocation,
+                                 PFILE_FULL_EA_INFORMATION Ea, ULONG Length, PHANDLE Handle) {
   UNICODE_STRING Name = {0};
   Name.Buffer = L"";
   OBJECT_ATTRIBUTES Obj;
-  InitializeObjectAttributes(&Obj, &Name, OBJ_CASE_INSENSITIVE, Desc->Handle, NULL);
+  InitializeObjectAttributes(&Obj, &Name, OBJ_CASE_INSENSITIVE, Original, NULL);
   IO_STATUS_BLOCK Io = {0};
   LARGE_INTEGER Size;
   Size.QuadPart = (LONGLONG)Allocation;
@@ -550,9 +558,79 @@ static NTSTATUS OvlOverwriteEx(FSP_FILE_SYSTEM *Fs, PVOID Context, UINT32 Attr,
       WriteThroughOption(Desc);
   if (Access & SYNCHRONIZE)
     Options |= FILE_SYNCHRONOUS_IO_NONALERT;
+  return g_NtCreate(Handle, Access, &Obj, &Io, &Size, Attr, OVL_SHARE,
+                    Replace ? FILE_SUPERSEDE : FILE_OVERWRITE, Options, Ea, Length);
+}
+
+/* Never publish an empty placeholder: stage metadata, overwrite on the
+   backing filesystem, validate the resulting handle, then publish. */
+static NTSTATUS PublishStagedOverwrite(OVL_DESC *Desc, UINT32 Attr, UINT64 Allocation,
+                                       FSP_FSCTL_FILE_INFO *Info, PBOOLEAN RetryOrdinary) {
+  *RetryOrdinary = FALSE;
+  FILE_BASIC_INFO Basic;
+  if (!GetFileInformationByHandleEx(Desc->Handle, FileBasicInfo, &Basic, sizeof Basic))
+    return W32Err(GetLastError());
+  if (!Basic.FileAttributes ||
+      (Basic.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT |
+                               FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SPARSE_FILE))) {
+    *RetryOrdinary = TRUE;
+    return STATUS_SUCCESS;
+  }
+
+  NTSTATUS R = EnsureUpperParents(Desc->RelName);
+  if (!NT_SUCCESS(R))
+    return R;
+  HANDLE Stage;
+  R = StageOpenedFile(Desc->LowerPath, Desc->Handle, Basic.FileAttributes, &Basic, FALSE, &Stage);
+  if (!NT_SUCCESS(R))
+    return R;
+  HANDLE H = INVALID_HANDLE_VALUE;
+  R = OverwriteBacking(Desc, Stage, Attr, FALSE, Allocation, NULL, 0, &H);
+  if (NT_SUCCESS(R)) {
+    R = RenameUpperHandle(Stage, Desc->UpperPath, FALSE);
+    /* A concurrent ordinary copy-up may have won. Do not replace it using
+       our private stage; let the existing copy-up/overwrite path handle it. */
+    *RetryOrdinary = R == STATUS_OBJECT_NAME_COLLISION;
+  }
+  if (!NT_SUCCESS(R)) {
+    if (H != INVALID_HANDLE_VALUE)
+      CloseHandle(H);
+    DiscardLinkStage(Stage);
+    return R;
+  }
+  CloseHandle(Stage);
+  CloseHandle(Desc->Handle);
+  Desc->Handle = H;
+  Desc->UpperExists = TRUE;
+  Desc->PendingOverwrite = FALSE;
+  RemoveWhiteout(Desc->RelName);
+  return GetFileInfoFromHandle(H, Info);
+}
+
+static NTSTATUS OvlOverwriteEx(FSP_FILE_SYSTEM *Fs, PVOID Context, UINT32 Attr,
+                                BOOLEAN Replace, UINT64 Allocation,
+                                PFILE_FULL_EA_INFORMATION Ea, ULONG Length,
+                                FSP_FSCTL_FILE_INFO *Info) {
+  (void)Fs;
+  OVL_DESC *Desc = Context;
+  if (Length && (!g_UpperHasEas || Desc->IsStream || Desc->IsLink || Desc->IsDirectory))
+    return STATUS_EAS_NOT_SUPPORTED;
+  if (Allocation > MAXLONGLONG)
+    return STATUS_INVALID_PARAMETER;
+
+  if (Desc->PendingOverwrite && !Replace && !Length &&
+      !(Attr & ~(FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_ARCHIVE))) {
+    BOOLEAN RetryOrdinary;
+    NTSTATUS R = PublishStagedOverwrite(Desc, Attr, Allocation, Info, &RetryOrdinary);
+    if (!RetryOrdinary)
+      return R;
+  }
+  Desc->PendingOverwrite = FALSE;
+  NTSTATUS R = EnsureUpperWritable(Desc);
+  if (!NT_SUCCESS(R))
+    return R;
   HANDLE H;
-  R = g_NtCreate(&H, Access, &Obj, &Io, &Size, Attr, OVL_SHARE,
-                 Replace ? FILE_SUPERSEDE : FILE_OVERWRITE, Options, Ea, Length);
+  R = OverwriteBacking(Desc, Desc->Handle, Attr, Replace, Allocation, Ea, Length, &H);
   if (!NT_SUCCESS(R))
     return R;
   CloseHandle(Desc->Handle);

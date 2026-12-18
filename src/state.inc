@@ -63,6 +63,7 @@ typedef struct _OVL_DESC {
   BOOLEAN IsStream;
   BOOLEAN StreamOnDirectory;
   BOOLEAN WriteThrough;
+  BOOLEAN PendingOverwrite;
   UINT8 PosixDisposition;
   UINT32 GrantedAccess;
   HANDLE PosixDeleteHandle;

@@ -104,6 +104,8 @@ static VOID OvlCleanup(FSP_FILE_SYSTEM *Fs, PVOID FileContext, PCWSTR FileName,
   (void)Fs;
   (void)FileName;
   OVL_DESC *Desc = FileContext;
+  if (Desc->PendingOverwrite)
+    return;
   if (!(Flags & FspCleanupDelete)) {
     ClearPosixDisposition(Desc);
     if (Flags & FspCleanupSetAllocationSize)

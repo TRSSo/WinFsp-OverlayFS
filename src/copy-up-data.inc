@@ -380,9 +380,10 @@ static HANDLE OpenCopySource(PCWSTR Src) {
                      NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
 }
 
-/* The caller owns the source handle and its read position. */
-static NTSTATUS CopyOpenedFile(PCWSTR Src, HANDLE Sh, DWORD SrcAttr,
-                               const FILE_BASIC_INFO *Times, PCWSTR Dst) {
+/* Populate the private stage before publishing anything at the final name.
+   Only a confirmed overwrite may omit the unnamed stream. */
+static NTSTATUS StageOpenedFile(PCWSTR Src, HANDLE Sh, DWORD SrcAttr,
+                                const FILE_BASIC_INFO *Times, BOOLEAN CopyData, PHANDLE Stage) {
   NTSTATUS R;
   COPY_SECURITY Security;
   R = GetCopySecurity(Src, Sh, &Security);
@@ -399,7 +400,7 @@ static NTSTATUS CopyOpenedFile(PCWSTR Src, HANDLE Sh, DWORD SrcAttr,
   }
   DWORD Initial = SrcAttr & FILE_ATTRIBUTE_SPARSE_FILE ? COPY_BUF_SIZE : COPY_START_SIZE;
   COPY_BUFFER Buf = {malloc(Initial), Initial};
-  R = !Buf.Data ? STATUS_NO_MEMORY :
+  R = !Buf.Data ? STATUS_NO_MEMORY : !CopyData ? STATUS_SUCCESS :
       SrcAttr & FILE_ATTRIBUTE_SPARSE_FILE ? CopySparseBytes(Sh, Dh, &Buf) :
                                             CopyStreamBytes(Sh, Dh, &Buf);
   if (NT_SUCCESS(R) && g_LowerHasEas)
@@ -418,21 +419,32 @@ static NTSTATUS CopyOpenedFile(PCWSTR Src, HANDLE Sh, DWORD SrcAttr,
     if (!SetFileInformationByHandle(Dh, FileBasicInfo, &Info, sizeof Info))
       R = W32Err(GetLastError());
   }
-  BOOLEAN Publishing = NT_SUCCESS(R);
-  if (Publishing)
-    R = RenameUpperHandle(Dh, Dst, FALSE);
   if (!NT_SUCCESS(R)) {
-    /* Delete only our temporary file, never an entry at the final name. */
-    FILE_DISPOSITION_INFO Disposition = {TRUE};
-    SetFileInformationByHandle(Dh, FileDispositionInfo, &Disposition, sizeof Disposition);
-    if (Publishing && R == STATUS_OBJECT_NAME_COLLISION) {
+    DiscardLinkStage(Dh);
+    return R;
+  }
+  *Stage = Dh;
+  return STATUS_SUCCESS;
+}
+
+/* The caller owns the source handle and its read position. */
+static NTSTATUS CopyOpenedFile(PCWSTR Src, HANDLE Sh, DWORD SrcAttr,
+                               const FILE_BASIC_INFO *Times, PCWSTR Dst) {
+  HANDLE Stage;
+  NTSTATUS R = StageOpenedFile(Src, Sh, SrcAttr, Times, TRUE, &Stage);
+  if (!NT_SUCCESS(R))
+    return R;
+  R = RenameUpperHandle(Stage, Dst, FALSE);
+  if (!NT_SUCCESS(R)) {
+    DiscardLinkStage(Stage); /* Never delete the final name on collision. */
+    if (R == STATUS_OBJECT_NAME_COLLISION) {
       DWORD Attr = GetFileAttributesW(Dst);
       if (Attr != INVALID_FILE_ATTRIBUTES &&
           !(Attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
         R = STATUS_SUCCESS;
     }
-  }
-  CloseHandle(Dh);
+  } else
+    CloseHandle(Stage);
   return R;
 }
 

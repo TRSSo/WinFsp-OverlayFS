@@ -10,11 +10,48 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not build directory names probe' }
 
 $implementation = [IO.File]::ReadAllText((Join-Path $sourceDir 'directory-query.inc')).Replace([string][char]13, '')
 function Replace-VariantAnchor([string] $Source, [string] $Anchor, [string] $Replacement) {
+    $Anchor = $Anchor.Replace([string][char]13, '')
+    $Replacement = $Replacement.Replace([string][char]13, '')
     if ([regex]::Matches($Source, [regex]::Escape($Anchor)).Count -ne 1) {
         throw "Update the directory variant for its production baseline: $Anchor"
     }
     $Source.Replace($Anchor, $Replacement)
 }
+# Cache a full hash alongside each stored key, not in the pointer table.
+# Keep exact comparison on hash hits; the 4-byte header may be unaligned.
+function Get-DirectoryHashCacheSource([string] $Source) {
+    $output = Replace-VariantAnchor $Source 'static PWSTR NameSetStore(NAMESET *Set, PCWSTR Name) {' @'
+enum { NameHashChars = sizeof(ULONG) / sizeof(WCHAR) };
+
+static ULONG StoredDirectoryHash(PCWSTR Name) {
+  ULONG Hash;
+  memcpy(&Hash, Name - NameHashChars, sizeof Hash);
+  return Hash;
+}
+
+static PWSTR NameSetStore(NAMESET *Set, PCWSTR Name, ULONG Hash) {
+'@
+    $output = Replace-VariantAnchor $output '  SIZE_T Chars = wcslen(Name) + 1;' '  SIZE_T Chars = wcslen(Name) + 1 + NameHashChars;'
+    $storeAnchor = @'
+  memcpy(Stored, Name, Chars * sizeof(WCHAR));
+  return Stored;
+'@
+    $storeHash = @'
+  memcpy(Stored, &Hash, sizeof Hash);
+  Stored += NameHashChars;
+  memcpy(Stored, Name, (Chars - NameHashChars) * sizeof(WCHAR));
+  return Stored;
+'@
+    $output = Replace-VariantAnchor $output $storeAnchor $storeHash
+    $output = Replace-VariantAnchor $output 'ULONG j = NameHash(e)' 'ULONG j = StoredDirectoryHash(e)'
+    $output = Replace-VariantAnchor $output '  ULONG i = NameHash(Name) & (Set->Capacity - 1);' @'
+  ULONG Hash = NameHash(Name);
+  ULONG i = Hash & (Set->Capacity - 1);
+'@
+    $output = Replace-VariantAnchor $output 'NameSetStore(Set, Name);' 'NameSetStore(Set, Name, Hash);'
+    Replace-VariantAnchor $output 'if (SameDirectoryName(e, Name))' 'if (StoredDirectoryHash(e) == Hash && SameDirectoryName(e, Name))'
+}
+
 $variants = @{ stock = $implementation }
 if ($EntryInit) {
     # WinFsp v2.2 AddDirInfo copies exactly Size bytes, then advances by
@@ -22,7 +59,10 @@ if ($EntryInit) {
     # bytes contributing to Size are written separately by memcpy.
     $variants['header-only'] = Replace-VariantAnchor $implementation 'memset(Di, 0, sizeof DiBuf);' `
         'memset(Di, 0, FIELD_OFFSET(FSP_FSCTL_DIR_INFO, FileNameBuf));'
-    $arms = @('stock', 'header-only')
+    $directoryNames = [IO.File]::ReadAllText((Join-Path $sourceDir 'directory-names.inc')).Replace([string][char]13, '')
+    $hashCache = Get-DirectoryHashCacheSource $directoryNames
+    $variants['hash-cache'] = $implementation
+    $arms = @('stock', 'header-only', 'hash-cache')
 } else {
     $variant = Replace-VariantAnchor $implementation 'char Seen = NameSetInsert(Set, Name);' 'char Seen = Set ? NameSetInsert(Set, Name) : 0;'
     $variant = Replace-VariantAnchor $variant '  if (NT_SUCCESS(R) && HasMarkers) {' @'
@@ -78,6 +118,8 @@ foreach ($arm in $arms) {
     $exe = Join-Path $WorkDir "directory-$arm.exe"
     if ($arm -eq 'compact') {
         [IO.File]::WriteAllText((Join-Path $dir 'directory-names.inc'), $compact)
+    } elseif ($arm -eq 'hash-cache') {
+        [IO.File]::WriteAllText((Join-Path $dir 'directory-names.inc'), $hashCache)
     }
     & cl.exe /nologo /utf-8 /O2 /W3 /I (Join-Path $Sdk 'inc') /I $sourceDir (Join-Path $dir 'ovlfs.c') "/Fo:$(Join-Path $dir 'ovlfs.obj')" /link "/LIBPATH:$(Join-Path $Sdk 'lib')" winfsp-x64.lib advapi32.lib "/OUT:$exe"
     if ($LASTEXITCODE -ne 0) { throw "Could not build directory server: $arm" }
@@ -105,14 +147,16 @@ $lowerMerged = [IO.Directory]::CreateDirectory((Join-Path $lower 'merged')).Full
 $upperAccent = ([string][char]0xC9) + 'tage.txt'
 $lowerAccent = ([string][char]0xE9) + 'tage.txt'
 $decomposed = 'e' + ([string][char]0x301) + 'tage.txt'
-foreach ($name in @('SHADOW.txt', $upperAccent)) {
+# These distinct ASCII keys share the current 32-bit folded FNV hash.
+$collidingNames = @('collision-o2zotx.txt', 'collision-lge63m.txt')
+foreach ($name in (@('SHADOW.txt', $upperAccent) + $collidingNames)) {
     [IO.File]::WriteAllText((Join-Path $upperMerged $name), 'upper')
 }
 foreach ($name in @('shadow.txt', $lowerAccent, $decomposed, 'hidden.txt')) {
     [IO.File]::WriteAllText((Join-Path $lowerMerged $name), 'lower')
 }
 
-$caseArms = if ($EntryInit) { @('stock', 'header-only') } else { @('stock', 'compact') }
+$caseArms = if ($EntryInit) { @('stock', 'header-only', 'hash-cache') } else { @('stock', 'compact') }
 $longName = ('x' * 249) + [char]0x03C9 + '.txt'
 $longFile = Join-Path $upper $longName
 [IO.File]::WriteAllText($longFile, 'long name with visible metadata')
@@ -147,12 +191,12 @@ foreach ($caseArm in $caseArms) {
         $hidden = Join-Path $view 'hidden.txt'
         if ($caseArm -eq 'stock') { [IO.File]::Delete($hidden) }
         $actual = @([IO.Directory]::GetFiles($view) | ForEach-Object { [IO.Path]::GetFileName($_) })
-        if ($actual.Count -ne 3 -or 'SHADOW.txt' -cnotin $actual -or $upperAccent -cnotin $actual -or
+        if ($actual.Count -ne 5 -or @($collidingNames | Where-Object { $_ -cnotin $actual }).Count -or 'SHADOW.txt' -cnotin $actual -or $upperAccent -cnotin $actual -or
             $decomposed -cnotin $actual -or [IO.File]::Exists($hidden) -or
             [IO.File]::ReadAllText((Join-Path $lowerMerged 'hidden.txt')) -ne 'lower') {
             throw "Merged names or persisted whiteout changed for $caseArm"
         }
-        Write-Host "CASE-MERGE $caseArm preserved upper spelling, distinct decomposed name and whiteout"
+        Write-Host "CASE-MERGE $caseArm preserved upper spelling, distinct decomposed and colliding names, and whiteout"
     } finally {
         Stop-Filesystem $server
         Wait-Path $ready $null -Unmounted
@@ -208,9 +252,11 @@ foreach ($workload in @('ascii', 'mixed')) {
 if ($rows.Count -ne (12 * $arms.Count)) { throw 'Incomplete directory names comparisons' }
 $rows | Export-Csv -LiteralPath $ResultPath -NoTypeInformation
 if ($EntryInit) {
-    if ($phaseRows.Count -ne 12) { throw 'Incomplete directory phase traces' }
+    if ($phaseRows.Count -ne 18) { throw 'Incomplete directory phase traces' }
     foreach ($mode in @('phases', 'detail')) {
         $report = Join-Path (Split-Path -Parent $ResultPath) "windows-mount-bench.profile-directory-$mode.csv"
-        $phaseRows | Where-Object mode -eq $mode | Export-Csv -LiteralPath $report -NoTypeInformation
+        $samples = if ($mode -eq 'phases') { $phaseRows | Where-Object mode -eq 'phases' }
+                   else { $phaseRows | Where-Object mode -ne 'phases' }
+        $samples | Export-Csv -LiteralPath $report -NoTypeInformation
     }
 }

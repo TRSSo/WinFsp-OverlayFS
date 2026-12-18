@@ -3,14 +3,14 @@ function Measure-DirectoryPhases([string] $Sdk, [string] $WorkDir, [string] $Pro
                                  [string] $Workload, [string] $Scan,
                                  [string] $Lower, [string] $Upper) {
     $sourceDir = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../../src')).Path
-    $modes = @('phases', 'detail')
+    $modes = @('phases', 'detail', 'cache-detail')
     $profiles = @{}
     foreach ($mode in $modes) {
         $profile = Join-Path $WorkDir "directory-$mode.exe"
         if (![IO.File]::Exists($profile)) {
             $includes = @('/I', (Join-Path $Sdk 'inc'))
-            if ($mode -eq 'detail') {
-                $scratch = [IO.Directory]::CreateDirectory((Join-Path $WorkDir 'detail-src')).FullName
+            if ($mode -ne 'phases') {
+                $scratch = [IO.Directory]::CreateDirectory((Join-Path $WorkDir "$mode-src")).FullName
                 Copy-Item -LiteralPath (Join-Path $sourceDir 'ovlfs.c') -Destination $scratch
                 $query = [IO.File]::ReadAllText((Join-Path $sourceDir 'directory-query.inc')).Replace([string][char]13, '')
                 $query = Replace-VariantAnchor $query '  char Seen = NameSetInsert(Set, Name);' @'
@@ -38,6 +38,17 @@ function Measure-DirectoryPhases([string] $Sdk, [string] $WorkDir, [string] $Pro
 '@
                 $query = Replace-VariantAnchor $query ($convertAnchor.Replace([string][char]13, '')) ($convertProbe.Replace([string][char]13, ''))
                 [IO.File]::WriteAllText((Join-Path $scratch 'directory-query.inc'), $query)
+                $names = [IO.File]::ReadAllText((Join-Path $sourceDir 'directory-names.inc')).Replace([string][char]13, '')
+                if ($mode -eq 'cache-detail') { $names = Get-DirectoryHashCacheSource $names }
+                $names = Replace-VariantAnchor $names '    ULONG NewCap = Set->Capacity * 2;' @'
+    LONGLONG GrowthStart = DirectoryDetailBegin();
+    ULONG NewCap = Set->Capacity * 2;
+'@
+                $names = Replace-VariantAnchor $names '    Set->Capacity = NewCap;' @'
+    Set->Capacity = NewCap;
+    DirectoryDetailEnd(EnumPhaseGrowth, GrowthStart);
+'@
+                [IO.File]::WriteAllText((Join-Path $scratch 'directory-names.inc'), $names)
                 $includes += @('/DOVL_PROFILE_DIRECTORY_DETAIL', '/I', $scratch)
             }
             $includes += @('/I', $sourceDir)
@@ -93,15 +104,17 @@ function Measure-DirectoryPhases([string] $Sdk, [string] $WorkDir, [string] $Pro
                 $dedup = $stats['DirectoryPhase.dedup']
                 $convert = $stats['DirectoryPhase.convert']
                 $pack = $stats['DirectoryPhase.pack']
+                $growth = $stats['DirectoryPhase.growth']
                 $unattributed = $remaining
-                if ($mode -eq 'detail') {
+                if ($mode -ne 'phases') {
                     if ([long]$dedup.calls -ne [long]$fill.calls -or [long]$convert.calls -ne [long]$fill.calls -or
-                        [long]$pack.calls -ne [long]$fill.calls) {
+                        [long]$pack.calls -ne [long]$fill.calls -or [long]$growth.calls -lt 1 -or
+                        [long]$growth.ticks -gt [long]$dedup.ticks) {
                         throw "Detail rows not captured once per record: $tag"
                     }
                     $unattributed -= [long]$dedup.ticks + [long]$convert.ticks + [long]$pack.ticks
                     if ($unattributed -lt 0) { throw "Overlapping directory record phases: $tag" }
-                } elseif ([long]$dedup.calls -or [long]$convert.calls -or [long]$pack.calls) {
+                } elseif ([long]$dedup.calls -or [long]$convert.calls -or [long]$pack.calls -or [long]$growth.calls) {
                     throw "Detailed timers unexpectedly active for $tag"
                 }
                 $result = [pscustomobject]@{
@@ -112,6 +125,9 @@ function Measure-DirectoryPhases([string] $Sdk, [string] $WorkDir, [string] $Pro
                     finalize_ms = [long]$finalize.ticks * $ms
                     other_snapshot_ms = $remaining * $ms
                     dedup_ms = [long]$dedup.ticks * $ms
+                    growth_ms = [long]$growth.ticks * $ms
+                    normal_dedup_ms = ([long]$dedup.ticks - [long]$growth.ticks) * $ms
+                    growth_count = [long]$growth.calls
                     convert_ms = [long]$convert.ticks * $ms
                     pack_ms = [long]$pack.ticks * $ms
                     unattributed_ms = $unattributed * $ms
@@ -124,9 +140,10 @@ function Measure-DirectoryPhases([string] $Sdk, [string] $WorkDir, [string] $Pro
                     $Workload, $round, $result.snapshot_ms, $result.backing_ms, $result.fill_ms, $result.finalize_ms,
                     $result.other_snapshot_ms, $result.emit_ms, $result.callback_ms, $result.client_first_ms,
                     $result.client_full_ms, $result.backing_calls, $result.fill_calls, $mode)
-                if ($mode -eq 'detail') {
-                    Write-Host ('DIR-DETAIL {0} round={1} dedup_ms={2:F3} convert_ms={3:F3} pack_ms={4:F3} unattributed_ms={5:F3}' -f
-                        $Workload, $round, $result.dedup_ms, $result.convert_ms, $result.pack_ms, $result.unattributed_ms)
+                if ($mode -ne 'phases') {
+                    Write-Host ('DIR-DETAIL {0} mode={6} round={1} dedup_ms={2:F3} convert_ms={3:F3} pack_ms={4:F3} unattributed_ms={5:F3} growth_ms={7:F3} normal_dedup_ms={8:F3} growth_count={9}' -f
+                        $Workload, $round, $result.dedup_ms, $result.convert_ms, $result.pack_ms, $result.unattributed_ms,
+                        $mode, $result.growth_ms, $result.normal_dedup_ms, $result.growth_count)
                 }
                 $result
             } finally {

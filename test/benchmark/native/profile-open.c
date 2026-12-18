@@ -80,7 +80,8 @@
   X(EnumPhaseSnapshot, "DirectoryPhase.snapshot") \
   X(EnumPhaseDedup, "DirectoryPhase.dedup") \
   X(EnumPhaseConvert, "DirectoryPhase.convert") \
-  X(EnumPhasePack, "DirectoryPhase.pack")
+  X(EnumPhasePack, "DirectoryPhase.pack") \
+  X(EnumPhaseGrowth, "DirectoryPhase.growth")
 
 #define ENUM(Id, Name) Id,
 typedef enum { PROFILE_BUCKETS(ENUM) BucketCount } BUCKET_ID;
@@ -111,7 +112,7 @@ static __declspec(thread) int InSmallIo; /* 1: Read, 2: Write */
 static __declspec(thread) HANDLE SmallIoEvent;
 #endif
 #ifdef OVL_PROFILE_DIRECTORY_DETAIL
-static __declspec(thread) LONGLONG DetailCalls[3], DetailTicks[3];
+static __declspec(thread) LONGLONG DetailCalls[EnumPhaseGrowth - EnumPhaseDedup + 1], DetailTicks[EnumPhaseGrowth - EnumPhaseDedup + 1];
 #endif
 static HANDLE Command, Ack;
 static PCWSTR ReportPath, NameReportPath;

@@ -12,7 +12,39 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $WorkDir = [IO.Directory]::CreateDirectory($WorkDir).FullName
-$source = Join-Path $PSScriptRoot '../../src/ovlfs.c'
+# WinFsp v2.2 declares these callbacks with PWSTR. MSVC accepts the
+# existing read-only annotation mismatch, but clang-cl rejects the
+# function-pointer assignment. Match SDK signatures in the test copy,
+# never cast callbacks or relax Clang diagnostics.
+$sourceDir = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../../src')).Path
+$scratchSource = Join-Path $WorkDir 'src-matching-sdk'
+Copy-Item -LiteralPath $sourceDir -Destination $scratchSource -Recurse
+$source = Join-Path $scratchSource 'ovlfs.c'
+$callbacks = [ordered]@{
+    'security.inc' = @('OvlGetSecurityByName')
+    'open-create.inc' = @('OvlCreate', 'OvlOpen')
+    'cleanup.inc' = @('OvlCleanup')
+    'delete-disposition.inc' = @('OvlCanDelete', 'OvlSetDelete')
+    'rename.inc' = @('OvlRename')
+    'directory-query.inc' = @('OvlGetDirInfoByName')
+}
+foreach ($file in $callbacks.Keys) {
+    $destination = Join-Path $scratchSource $file
+    $sourceText = [IO.File]::ReadAllText($destination)
+    foreach ($fn in $callbacks[$file]) {
+        $signature = [regex]::new('\b' + [regex]::Escape($fn) + '\s*\([^{}]*?\)(?=\s*\{)')
+        $match = $signature.Matches($sourceText)
+        if ($match.Count -ne 1 -or $match[0].Value -notmatch '\bPCWSTR\b') {
+            throw "Expected exactly one WinFsp callback signature for $fn"
+        }
+        $sourceText = $signature.Replace($sourceText, {
+            param($m)
+            ($m.Value -creplace '\bPCWSTR\b', 'PWSTR')
+        }, 1)
+    }
+    [IO.File]::WriteAllText($destination, $sourceText, [Text.UTF8Encoding]::new($false))
+}
+Write-Host 'TOOLCHAIN-SOURCE scratch variants only: eight WinFsp callback pointer qualifiers matched to v2.2 SDK; bodies unchanged'
 $inc = Join-Path $Sdk 'inc'
 $lib = Join-Path $Sdk 'lib'
 $probe = Join-Path $WorkDir 'compiler-load.exe'

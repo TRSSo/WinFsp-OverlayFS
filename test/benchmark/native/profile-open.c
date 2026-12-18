@@ -311,7 +311,11 @@ static HANDLE WINAPI ProfileCreateFile(PCWSTR Path, DWORD Access, DWORD Share,
             do {
               RecordCallbackLower(Path, Delta, FALSE);
               if (NameReportPath && CallbackName)
-                RecordNamedApi(UnderRoot(Path, g_UpperRoot) ? "open upper" :
+                RecordNamedApi(g_BatchUpperParents && g_UpperRoot &&
+                               Access == (FILE_READ_ATTRIBUTES | FILE_TRAVERSE) &&
+                               Disposition == OPEN_EXISTING && Flags == FILE_FLAG_BACKUP_SEMANTICS &&
+                               !_wcsicmp(Path, g_UpperRoot) ? "open upper chain root" :
+                               UnderRoot(Path, g_UpperRoot) ? "open upper" :
                                UnderRoot(Path, g_LowerRoot) ? "open lower" : "open other",
                                H == INVALID_HANDLE_VALUE ? Error : ERROR_SUCCESS, Delta);
               if (InSecurityByName) {
@@ -577,6 +581,22 @@ static NTSTATUS NTAPI ProfileNativeParent(POBJECT_ATTRIBUTES Object, OVL_BASIC_A
 
 #ifdef OVL_PROFILE_SAVE_APIS
 static OVL_QUERY_INFO UnprofiledQueryInfo;
+static OVL_QUERY_NAMED_ATTRS SaveUnprofiledAttrQuery;
+
+/* The save comparison never enables lower batching. With that flag off,
+   the root-relative no-reparse query is only used by the new upper path. */
+static NTSTATUS NTAPI ProfileSaveUpperQuery(POBJECT_ATTRIBUTES Object, OVL_BASIC_ATTRIBUTES *Info) {
+  LONGLONG Start = CallbackName && g_BatchUpperParents && !g_BatchLowerParents &&
+                   Object->RootDirectory && (Object->Attributes & 0x1000) ? Begin() : 0;
+  NTSTATUS Status = SaveUnprofiledAttrQuery(Object, Info);
+  if (Start) {
+    BOOL Hit = Status == STATUS_SUCCESS &&
+               (Info->Attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ==
+                   FILE_ATTRIBUTE_DIRECTORY;
+    RecordNamedApi(Hit ? "upper chain hit" : "upper chain fallback", (ULONG)Status, Now() - Start);
+  }
+  return Status;
+}
 
 static NTSTATUS NTAPI ProfileQueryInfo(HANDLE Handle, PIO_STATUS_BLOCK Io,
                                       PVOID Info, ULONG Size, FILE_INFORMATION_CLASS Class) {
@@ -597,6 +617,10 @@ static NTSTATUS ProfileFsCreate(PWSTR Device, const FSP_FSCTL_VOLUME_PARAMS *Par
   if (NameReportPath && g_QueryInfo && g_QueryInfo != ProfileQueryInfo) {
     UnprofiledQueryInfo = g_QueryInfo;
     g_QueryInfo = ProfileQueryInfo;
+  }
+  if (NameReportPath && g_QueryNamedAttributes && g_QueryNamedAttributes != ProfileSaveUpperQuery) {
+    SaveUnprofiledAttrQuery = g_QueryNamedAttributes;
+    g_QueryNamedAttributes = ProfileSaveUpperQuery;
   }
 #endif
   Wrapped.Open = ProfileOpen;

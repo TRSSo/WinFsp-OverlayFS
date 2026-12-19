@@ -1,6 +1,6 @@
 # OverlayFS for WinFsp (ovlfs)
 
-简体中文 | [English](README_en.md) | [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/TRSSo/WinFsp-OverlayFS)
+> 简体中文 | [English](README_en.md) | [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/TRSSo/WinFsp-OverlayFS)
 
 这是一个基于 [WinFsp](https://winfsp.dev) 实现的 Windows OverlayFS 文件系统。它采用“上层可写 + 下层只读”的架构，类似于 Linux 下的 OverlayFS。
 

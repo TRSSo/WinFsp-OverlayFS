@@ -86,7 +86,7 @@ function Test-PackagedAppAsStandardUser($Root, $Seed, $Image, $OverlayExe, $Dwar
             }
         }
         if ($worker.ExitCode -ne 0) { throw "The standard-user filesystem smoke test failed (exit $($worker.ExitCode))" }
-        if ($rows.Count -ne 9) { throw 'The standard-user worker did not report all nine cases' }
+        if ($rows.Count -ne 10) { throw 'The standard-user worker did not report all ten cases' }
         if ((Get-FileHash -LiteralPath $Image).Hash -ne (Get-FileHash -LiteralPath (Join-Path $work 'application.dwarfs')).Hash) {
             throw 'The standard-user test altered the DwarFS image'
         }

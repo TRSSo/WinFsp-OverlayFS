@@ -76,6 +76,8 @@ ovlfs -u <上层目录> -l <下层目录> [-m <挂载点>] [选项]
 ovlfs -u C:\upper -l C:\lower -m O:
 ```
 
+集成程序可以把已挂载的 WinFsp 卷根路径（例如 `\\?\GLOBALROOT\Device\Volume{GUID}\`）传给 `-u` 或 `-l`。请保留末尾的反斜杠，且仅在该卷存活期间使用此路径。OverlayFS 不会为底层卷另行分配盘符，权限检查保持不变。
+
 ### 使用 DwarFS 作为下层
 
 Windows 上的 DwarFS 默认区分大小写、用户没有写入权限。作为 OverlayFS 的下层时，使用 [DwarFS 的挂载选项](https://github.com/mhx/dwarfs/blob/main/doc/dwarfs.md#options) `-o case_insensitive,uid=-1,gid=-1`，这样仅改目录大小写后仍可访问下层子文件、搭配 OverlayFS 时可写入已存在文件。镜像内同一目录不能存在仅大小写不同的重名条目。

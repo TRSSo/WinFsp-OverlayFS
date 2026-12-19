@@ -63,6 +63,84 @@ Add-Type -Namespace OverlayStandardUser -Name RenameNative -MemberDefinition @'
 public static extern bool MoveFileEx(string source, string target, uint flags);
 '@
 
+Add-Type -Namespace OverlayStandardUser -Name VolumeNative -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(string name,
+    uint access, uint share, System.IntPtr security, uint disposition, uint flags, System.IntPtr template);
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+public static extern uint GetFinalPathNameByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file,
+    System.Text.StringBuilder name, uint capacity, uint flags);
+[System.Runtime.InteropServices.DllImport("kernel32.dll")]
+public static extern uint GetLogicalDrives();
+'@
+
+function Test-UserMemfsDeviceRoot {
+    $memMount = Join-Path $root 'memfs-device-mount'
+    $view = Join-Path $root 'memfs-device-view'
+    $lower = [IO.Directory]::CreateDirectory((Join-Path $root 'memfs-device-lower')).FullName
+    $lowerFile = Join-Path $lower 'seed.txt'
+    $viewFile = Join-Path $view 'seed.txt'
+    [IO.File]::WriteAllText($lowerFile, 'seed')
+    $drives = [OverlayStandardUser.VolumeNative]::GetLogicalDrives()
+    $memfs = Start-Filesystem (Join-Path $driverBin 'memfs-x64.exe') @('-i', '-m', $memMount)
+    try {
+        # Publication of a directory mount does not imply the dispatcher is ready.
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            try {
+                $entries = [IO.Directory]::EnumerateFileSystemEntries($memMount).GetEnumerator()
+                try { $null = $entries.MoveNext() } finally { $entries.Dispose() }
+                break
+            } catch [IO.IOException] {
+                if ($memfs.HasExited -or $timer.ElapsedMilliseconds -ge 15000) { throw }
+                Start-Sleep -Milliseconds 25
+            }
+        } while ($true)
+        $h = [OverlayStandardUser.VolumeNative]::CreateFile($memMount, 0x80, 7,
+            [IntPtr]::Zero, 3, 0x02000000, [IntPtr]::Zero)
+        try {
+            if ($h.IsInvalid) { throw 'Could not open the MemFS directory mount.' }
+            $name = [Text.StringBuilder]::new(512)
+            $length = [OverlayStandardUser.VolumeNative]::GetFinalPathNameByHandle($h, $name, $name.Capacity, 2)
+            if ($length -eq 0 -or $length -ge $name.Capacity) { throw 'Could not resolve the MemFS NT volume name.' }
+        } finally { $h.Dispose() }
+        $device = $name.ToString().TrimEnd('\')
+        if ($device -notmatch '^\\Device\\Volume\{[0-9a-f-]+\}$') { throw 'Expected a WinFsp disk volume root.' }
+        $upper = '\\?\GLOBALROOT' + $device + '\'
+
+        $process = Start-Filesystem $overlay @('-l', $lower, '-u', $upper, '-m', $view)
+        try {
+            Wait-Path $viewFile $process
+            [IO.File]::AppendAllText($viewFile, '-upper')
+            $renamed = Join-Path $view 'renamed.txt'
+            [IO.File]::Move($viewFile, $renamed)
+            $upperFile = Join-Path $memMount 'renamed.txt'
+            if ([IO.File]::ReadAllText($renamed) -cne 'seed-upper' -or
+                [IO.File]::ReadAllText($upperFile) -cne 'seed-upper' -or
+                [IO.File]::ReadAllText($lowerFile) -cne 'seed' -or [IO.File]::Exists($viewFile)) {
+                throw 'Device-root upper did not preserve lower data and copy-up semantics.'
+            }
+            [IO.File]::Delete($renamed)
+            if ([IO.File]::Exists($renamed) -or [IO.File]::Exists($upperFile) -or
+                [OverlayStandardUser.VolumeNative]::GetLogicalDrives() -ne $drives) {
+                throw 'Delete failed or mounting unexpectedly allocated a drive letter.'
+            }
+        } finally { Stop-Filesystem $process }
+        Wait-Path $view $null -Unmounted -Directory
+
+        # The directory mount and the device path are aliases of the same volume.
+        $alias = Join-Path $root 'memfs-device-alias-check'
+        $process = Start-Filesystem $overlay @('-l', $memMount, '-u', $upper, '-m', $alias) -CaptureError
+        try {
+            if (!$process.WaitForExit(5000) -or $process.ExitCode -ne 1 -or
+                $process.StandardError.ReadToEnd() -notmatch '\b87\b' -or [IO.Directory]::Exists($alias)) {
+                throw 'OverlayFS did not reject the two aliases of one backing root.'
+            }
+        } finally { Stop-Filesystem $process }
+    } finally { Stop-Filesystem $memfs }
+    Wait-Path $memMount $null -Unmounted -Directory
+}
+
 function Test-UserOverlay($Lower, $Mode, $Label) {
     $upper = [IO.Directory]::CreateDirectory((Join-Path $root "$Label-$Mode-upper")).FullName
     $point = if ($Mode -eq 'Drive') { $testDrive } else { Join-Path $root "$Label-user-view" }
@@ -224,6 +302,7 @@ try {
     }
 
     Invoke-UserCase 'NTFS to NTFS' 'foreign owner rename rollback' { Test-ForeignOwnerRename }
+    Invoke-UserCase 'NTFS to MemFS' 'direct device root without a drive letter' { Test-UserMemfsDeviceRoot }
 
     $lower = "$imageDrive\"
     $lowerReady = [IO.Path]::Combine($lower, $leaf)

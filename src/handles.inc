@@ -69,10 +69,18 @@ static PWSTR NormalizeRootDir(PCWSTR In) {
                      wcsncmp(Full, L"\\\\.\\", 4) == 0;
   SIZE_T DriveOffset = Extended ? 4 : 0;
   SIZE_T Keep = n > DriveOffset + 2 && Full[DriveOffset + 1] == L':' ? DriveOffset + 3 : 2;
-  if (Extended && _wcsnicmp(Full + 4, L"Volume{", 7) == 0) {
-    PCWSTR End = wcschr(Full + 4, L'}');
-    if (End && End[1] == L'\\')
-      Keep = (End - Full) + 2;
+  if (Extended) {
+    PCWSTR Volume = Full + 4;
+    /* A WinFsp device root is also usable without a DOS drive letter. */
+    static const WCHAR DevicePrefix[] = L"GLOBALROOT\\Device\\";
+    const SIZE_T PrefixLength = ARRAYSIZE(DevicePrefix) - 1;
+    if (_wcsnicmp(Volume, DevicePrefix, PrefixLength) == 0)
+      Volume += PrefixLength;
+    if (_wcsnicmp(Volume, L"Volume{", 7) == 0) {
+      PCWSTR End = wcschr(Volume + 7, L'}');
+      if (End && End[1] == L'\\')
+        Keep = (End - Full) + 2;
+    }
   }
   while (n > Keep && Full[n - 1] == L'\\')
     Full[--n] = 0;

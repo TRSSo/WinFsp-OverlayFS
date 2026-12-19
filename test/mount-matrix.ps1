@@ -297,7 +297,25 @@ function Invoke-LayerCase([string] $Lower, [string] $Upper, [string] $Label,
                 if ($LASTEXITCODE -ne 0) { throw "Open and parent lookup failed their checks: $LASTEXITCODE" }
                 Assert-Content $mount 'open-lookup\seed.txt' 'lower parent'
                 [IO.File]::WriteAllText((Join-Path $mount 'open-lookup\new.txt'), 'new upper child')
-                Assert-Content $Upper 'open-lookup\new.txt' 'new upper child'
+                # Only this direct backing read can race the mounted writer's deferred close.
+                # Do not retry the write, change read sharing, or retry a content mismatch.
+                $readback = [Diagnostics.Stopwatch]::StartNew()
+                $readbackRetries = 0
+                while ($true) {
+                    try {
+                        Assert-Content $Upper 'open-lookup\new.txt' 'new upper child'
+                        break
+                    } catch {
+                        $failure = $_.Exception.GetBaseException()
+                        if ($failure -isnot [IO.IOException] -or ($failure.HResult -band 0xffff) -ne 32 -or
+                            $readback.ElapsedMilliseconds -ge 250) { throw }
+                        $readbackRetries++
+                        Start-Sleep -Milliseconds 10
+                    }
+                }
+                if ($readbackRetries) {
+                    Write-Host "Backing read recovered from sharing violation / $Label ($readbackRetries retries, $($readback.ElapsedMilliseconds) ms)"
+                }
                 Write-Host "PASS open and parent copy-up preserve backing errors / $Label"
                 $readOnlyDelete = Join-Path $mount 'legacy-readonly-delete.txt'
                 [IO.File]::WriteAllText($readOnlyDelete, 'read-only')
